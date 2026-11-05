@@ -3,23 +3,33 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
-from gitbit.exceptions import AuthError, DiskSpaceError, GitOperationError
+from gitbit.config import DEFAULT_EXCLUDED_REFS
+from gitbit.exceptions import (
+    AuthError,
+    DiskSpaceError,
+    GitOperationError,
+    PrerequisiteError,
+    RemoteRejectedError,
+)
 from gitbit.git_ops import (
-    MIN_FREE_GB,
+    PARTIAL_SUFFIX,
     _run_command,
     check_disk_space,
     clone_mirror,
+    ensure_git_version,
     fetch_mirror,
     gc_mirror,
+    git_version,
     lfs_available,
     lfs_fetch_all,
     lfs_push_all,
     push_mirror,
 )
+from gitbit.redact import register_secret
 
 
 # ---------------------------------------------------------------------------
@@ -185,51 +195,71 @@ class TestLfsAvailable:
 # ---------------------------------------------------------------------------
 
 
+def _ok(stdout: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess([], 0, stdout, "")
+
+
 class TestCloneMirror:
-    def test_calls_git_clone_mirror(self, mocker, tmp_path: Path) -> None:
+    def test_clones_into_partial_then_renames(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
-        local_dir = str(tmp_path / "repo.git")
-        clone_mirror(
-            "git@github.com:org/repo.git",
-            local_dir,
-            env={},
-            timeout=120,
-            dry_run=False,
-        )
+        local_dir = str(tmp_path / "repo")
+
+        def fake_run(cmd, **kwargs):
+            Path(cmd[-1]).mkdir()  # git creates the target directory
+            return _ok()
+
+        mock_run = mocker.patch("subprocess.run", side_effect=fake_run)
+        clone_mirror("git@h:o/r.git", local_dir, env={}, timeout=120, dry_run=False)
         args = mock_run.call_args[0][0]
-        assert args[0] == "git"
-        assert "--mirror" in args
-        assert local_dir in args
+        assert args[:3] == ["git", "clone", "--mirror"]
+        assert args[-1] == local_dir + PARTIAL_SUFFIX
+        assert Path(local_dir).is_dir()
+        assert not Path(local_dir + PARTIAL_SUFFIX).exists()
+
+    def test_leftover_partial_removed_before_attempt(self, mocker, tmp_path: Path) -> None:
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
+        local_dir = str(tmp_path / "repo")
+        leftover = Path(local_dir + PARTIAL_SUFFIX)
+        leftover.mkdir()
+        (leftover / "junk").write_text("x")
+
+        def fake_run(cmd, **kwargs):
+            assert not leftover.exists()  # cleaned before git runs
+            Path(cmd[-1]).mkdir()
+            return _ok()
+
+        mocker.patch("subprocess.run", side_effect=fake_run)
+        clone_mirror("git@h:o/r.git", local_dir, env={}, timeout=120, dry_run=False)
+        assert Path(local_dir).is_dir()
+
+    def test_failure_removes_partial_and_never_creates_mirror(
+        self, mocker, tmp_path: Path
+    ) -> None:
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
+        local_dir = str(tmp_path / "repo")
+
+        def fake_run(cmd, **kwargs):
+            Path(cmd[-1]).mkdir(exist_ok=True)
+            return subprocess.CompletedProcess(cmd, 128, "", "fatal: early EOF")
+
+        mock_run = mocker.patch("subprocess.run", side_effect=fake_run)
+        with pytest.raises(GitOperationError):
+            clone_mirror("git@h:o/r.git", local_dir, env={}, timeout=120, dry_run=False)
+        assert mock_run.call_count == 5  # retried
+        assert not Path(local_dir).exists()
+        assert not Path(local_dir + PARTIAL_SUFFIX).exists()
 
     def test_dry_run_does_not_call_subprocess(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
         mock_run = mocker.patch("subprocess.run")
-        local_dir = str(tmp_path / "repo.git")
-        clone_mirror(
-            "git@github.com:org/repo.git",
-            local_dir,
-            env={},
-            timeout=120,
-            dry_run=True,
-        )
+        clone_mirror("git@h:o/r.git", str(tmp_path / "r"), env={}, timeout=120, dry_run=True)
         mock_run.assert_not_called()
 
     def test_raises_disk_space_error_when_low_space(self, mocker, tmp_path: Path) -> None:
-        mocker.patch(
-            "shutil.disk_usage",
-            return_value=MagicMock(free=int(0.5 * 1024**3)),
-        )
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=int(0.5 * 1024**3)))
         mocker.patch("subprocess.run")
         with pytest.raises(DiskSpaceError):
-            clone_mirror(
-                "git@github.com:org/repo.git",
-                str(tmp_path / "repo.git"),
-                env={},
-                timeout=120,
-                dry_run=False,
-            )
+            clone_mirror("git@h:o/r.git", str(tmp_path / "r"), env={}, timeout=120, dry_run=False)
 
 
 # ---------------------------------------------------------------------------
@@ -238,18 +268,16 @@ class TestCloneMirror:
 
 
 class TestFetchMirror:
-    def test_calls_git_remote_update_prune(self, mocker, tmp_path: Path) -> None:
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
-        fetch_mirror(str(tmp_path), env={}, timeout=120, dry_run=False)
-        args = mock_run.call_args[0][0]
-        assert "remote" in args
-        assert "update" in args
-        assert "--prune" in args
+    def test_resets_url_then_force_fetches_all_refs(self, mocker, tmp_path: Path) -> None:
+        mock_run = mocker.patch("subprocess.run", return_value=_ok())
+        fetch_mirror(str(tmp_path), "https://h/g/p.git", env={}, timeout=120, dry_run=False)
+        first, second = (c[0][0] for c in mock_run.call_args_list)
+        assert first == ["git", "remote", "set-url", "origin", "https://h/g/p.git"]
+        assert second == ["git", "fetch", "--prune", "origin", "+refs/*:refs/*"]
 
     def test_dry_run_does_not_call_subprocess(self, mocker, tmp_path: Path) -> None:
         mock_run = mocker.patch("subprocess.run")
-        fetch_mirror(str(tmp_path), env={}, timeout=120, dry_run=True)
+        fetch_mirror(str(tmp_path), "https://h/g/p.git", env={}, timeout=120, dry_run=True)
         mock_run.assert_not_called()
 
 
@@ -259,97 +287,149 @@ class TestFetchMirror:
 
 
 class TestPushMirror:
-    def test_calls_git_push_mirror(self, mocker, tmp_path: Path) -> None:
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
-        push_mirror(
-            str(tmp_path),
-            "git@backup.example.com:mirrors/repo.git",
-            env={},
-            timeout=120,
-            dry_run=False,
-        )
+    def test_force_pushes_with_default_exclusions(self, mocker, tmp_path: Path) -> None:
+        mock_run = mocker.patch("subprocess.run", return_value=_ok())
+        push_mirror(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
         args = mock_run.call_args[0][0]
-        assert "push" in args
-        assert "--prune" in args
-        assert "refs/*" in args
-        assert "^refs/merge-requests/*" in args
+        assert args[:5] == ["git", "push", "--prune", "git@b:m/r.git", "+refs/*:refs/*"]
+        assert args[5:] == [f"^{p}" for p in DEFAULT_EXCLUDED_REFS]
+
+    def test_custom_exclusions(self, mocker, tmp_path: Path) -> None:
+        mock_run = mocker.patch("subprocess.run", return_value=_ok())
+        push_mirror(
+            str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False,
+            exclude_refs=["refs/x/*"],
+        )
+        assert mock_run.call_args[0][0][5:] == ["^refs/x/*"]
 
     def test_dry_run_does_not_call_subprocess(self, mocker, tmp_path: Path) -> None:
         mock_run = mocker.patch("subprocess.run")
-        push_mirror(
-            str(tmp_path),
-            "git@backup.example.com:mirrors/repo.git",
-            env={},
-            timeout=120,
-            dry_run=True,
-        )
+        push_mirror(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=True)
         mock_run.assert_not_called()
 
     def test_failure_raises_git_operation_error(self, mocker, tmp_path: Path) -> None:
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.return_value = subprocess.CompletedProcess([], 128, "", "fatal: error")
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess([], 128, "", "fatal: error"),
+        )
         with pytest.raises(GitOperationError):
-            push_mirror(
-                str(tmp_path),
-                "git@backup.example.com:mirrors/repo.git",
-                env={},
-                timeout=120,
-                dry_run=False,
-            )
+            push_mirror(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
+
+    @pytest.mark.parametrize("stderr", [
+        " ! [remote rejected] main -> main (pre-receive hook declined)",
+        "remote: GitLab: You are not allowed to force push code to a protected branch",
+        " ! [remote rejected] refs/keep-around/abc (deny updating a hidden ref)",
+        "remote: GitLab: LFS objects are missing. Ensure LFS is properly set up",
+    ])
+    def test_rejection_raises_without_retry(self, mocker, tmp_path: Path, stderr: str) -> None:
+        mock_run = mocker.patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", stderr)
+        )
+        with pytest.raises(RemoteRejectedError):
+            push_mirror(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
+        assert mock_run.call_count == 1
 
 
 # ---------------------------------------------------------------------------
-# lfs_fetch_all / lfs_push_all
+# lfs_fetch_all / lfs_push_all / ensure_lfs
 # ---------------------------------------------------------------------------
 
 
-class TestLfsFetchAll:
-    def test_skips_when_lfs_not_available(self, mocker, tmp_path: Path) -> None:
+class TestLfs:
+    def test_fetch_raises_when_lfs_not_available(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=False)
         mock_run = mocker.patch("subprocess.run")
-        lfs_fetch_all(str(tmp_path), env={}, timeout=120, dry_run=False)
+        with pytest.raises(PrerequisiteError, match="git-lfs"):
+            lfs_fetch_all(str(tmp_path), env={}, timeout=120, dry_run=False)
         mock_run.assert_not_called()
 
-    def test_calls_git_lfs_fetch_all_when_available(self, mocker, tmp_path: Path) -> None:
-        mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
-        lfs_fetch_all(str(tmp_path), env={}, timeout=120, dry_run=False)
-        args = mock_run.call_args[0][0]
-        assert "lfs" in args
-        assert "fetch" in args
-        assert "--all" in args
-
-
-class TestLfsPushAll:
-    def test_skips_when_lfs_not_available(self, mocker, tmp_path: Path) -> None:
+    def test_push_raises_when_lfs_not_available(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=False)
-        mock_run = mocker.patch("subprocess.run")
-        lfs_push_all(
-            str(tmp_path),
-            "git@backup.example.com:mirrors/repo.git",
-            env={},
-            timeout=120,
-            dry_run=False,
-        )
-        mock_run.assert_not_called()
+        with pytest.raises(PrerequisiteError):
+            lfs_push_all(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
 
-    def test_calls_git_lfs_push_all_when_available(self, mocker, tmp_path: Path) -> None:
+    def test_fetch_all_from_origin(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
-        lfs_push_all(
-            str(tmp_path),
-            "git@backup.example.com:mirrors/repo.git",
-            env={},
-            timeout=120,
-            dry_run=False,
+        mock_run = mocker.patch("subprocess.run", return_value=_ok())
+        lfs_fetch_all(str(tmp_path), env={}, timeout=120, dry_run=False)
+        assert mock_run.call_args[0][0] == ["git", "lfs", "fetch", "--all", "origin"]
+
+    def test_push_all_to_dest(self, mocker, tmp_path: Path) -> None:
+        mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
+        mock_run = mocker.patch("subprocess.run", return_value=_ok())
+        lfs_push_all(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
+        assert mock_run.call_args[0][0] == ["git", "lfs", "push", "--all", "git@b:m/r.git"]
+
+    def test_lfs_available_timeout_is_false(self, mocker) -> None:
+        mocker.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 10))
+        assert lfs_available() is False
+
+
+# ---------------------------------------------------------------------------
+# git version
+# ---------------------------------------------------------------------------
+
+
+class TestGitVersion:
+    def test_parses_version(self, mocker) -> None:
+        mocker.patch("subprocess.run", return_value=_ok("git version 2.43.0\n"))
+        assert git_version() == (2, 43, 0)
+
+    def test_parses_vendor_suffix_and_two_part_version(self, mocker) -> None:
+        mocker.patch("subprocess.run", return_value=_ok("git version 2.39 (Apple Git-143)\n"))
+        assert git_version() == (2, 39, 0)
+
+    def test_unparseable_raises(self, mocker) -> None:
+        mocker.patch("subprocess.run", return_value=_ok("something else"))
+        with pytest.raises(PrerequisiteError, match="parse"):
+            git_version()
+
+    def test_missing_git_raises(self, mocker) -> None:
+        mocker.patch("subprocess.run", side_effect=FileNotFoundError)
+        with pytest.raises(PrerequisiteError, match="not available"):
+            git_version()
+
+    def test_too_old_raises(self, mocker) -> None:
+        mocker.patch("subprocess.run", return_value=_ok("git version 2.30.9"))
+        with pytest.raises(PrerequisiteError, match="2.31 or later"):
+            ensure_git_version()
+
+    def test_new_enough_passes(self, mocker) -> None:
+        mocker.patch("subprocess.run", return_value=_ok("git version 2.31.0"))
+        ensure_git_version()
+
+    def test_real_git_is_supported(self) -> None:
+        ensure_git_version()  # the machine running the tests must satisfy it
+
+
+# ---------------------------------------------------------------------------
+# _run_command hardening
+# ---------------------------------------------------------------------------
+
+
+class TestRunCommandHardening:
+    def test_stdin_is_devnull(self, mocker) -> None:
+        mock_run = mocker.patch("subprocess.run", return_value=_ok())
+        _run_command(["git", "status"])
+        assert mock_run.call_args[1]["stdin"] is subprocess.DEVNULL
+
+    def test_registered_secret_never_in_error(self, mocker) -> None:
+        register_secret("glpat-never-leak-42")
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                [], 128, "", "fatal: unable to access 'https://oauth2:glpat-never-leak-42@h/'"
+            ),
         )
-        args = mock_run.call_args[0][0]
-        assert "lfs" in args
-        assert "push" in args
-        assert "--all" in args
+        with pytest.raises(GitOperationError) as exc:
+            _run_command(["git", "push", "https://oauth2:glpat-never-leak-42@h/g.git"])
+        assert "glpat-never-leak-42" not in str(exc.value)
+
+    def test_check_false_returns_nonzero_result(self, mocker) -> None:
+        mocker.patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "")
+        )
+        assert _run_command(["git", "grep"], check=False).returncode == 1
 
 
 # ---------------------------------------------------------------------------

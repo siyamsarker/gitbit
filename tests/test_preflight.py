@@ -1,0 +1,129 @@
+"""Tests for gitbit.preflight."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from gitbit.exceptions import PrerequisiteError
+from gitbit.preflight import run_preflight
+from tests.test_migrate import World
+
+
+@pytest.fixture()
+def world(tmp_path: Path, mocker: Any, monkeypatch: pytest.MonkeyPatch) -> World:
+    w = World(tmp_path, mocker, monkeypatch)
+    mocker.patch("gitbit.preflight.git_ops.ensure_git_version")
+    mocker.patch("gitbit.preflight.git_ops.lfs_available", return_value=True)
+    mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=10**12))
+    return w
+
+
+def run(world: World) -> list:
+    return run_preflight(world.ctx, world.cfg.projects)
+
+
+def messages(findings: list, level: str) -> list[str]:
+    return [f.message for f in findings if f.level == level]
+
+
+class TestInstance:
+    def test_clean_run_has_no_errors(self, world: World) -> None:
+        findings = run(world)
+        assert messages(findings, "error") == []
+        assert any("source GitLab 16.8.1, destination GitLab 16.10.0" in m
+                   for m in messages(findings, "info"))
+        assert any("will create g/app" in m for m in messages(findings, "info"))
+
+    def test_incompatible_versions(self, world: World) -> None:
+        world.ctx.dst_version = type(world.ctx.dst_version)(17, 5, 0)
+        assert any("minor versions ahead" in m for m in messages(run(world), "error"))
+
+    def test_non_admin_tokens(self, world: World) -> None:
+        world.dst.user["is_admin"] = False
+        assert any("destination token user" in m for m in messages(run(world), "error"))
+
+    def test_settings(self, world: World) -> None:
+        world.src.settings["project_export_enabled"] = False
+        world.dst.settings["import_sources"] = []
+        errors = messages(run(world), "error")
+        assert any("export is disabled" in m for m in errors)
+        assert any("not an enabled import source" in m for m in errors)
+
+    def test_ee_to_ce_warning(self, world: World) -> None:
+        world.src._version = "16.8.1-ee"
+        assert any("Enterprise Edition" in m for m in messages(run(world), "warning"))
+
+    def test_old_git(self, world: World, mocker: Any) -> None:
+        mocker.patch("gitbit.preflight.git_ops.ensure_git_version",
+                     side_effect=PrerequisiteError("git 2.31 or later is required"))
+        assert "git 2.31 or later is required" in messages(run(world), "error")
+
+    def test_git_lfs_missing(self, world: World, mocker: Any) -> None:
+        world.project.lfs = True
+        mocker.patch("gitbit.preflight.git_ops.lfs_available", return_value=False)
+        assert any("git-lfs is not installed" in m for m in messages(run(world), "error"))
+
+    @pytest.mark.parametrize("free, level", [(500, "error"), (1500, "warning"), (10**9, "info")])
+    def test_disk_space(self, world: World, mocker: Any, free: int, level: str) -> None:
+        mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=free))
+        assert any("work_dir free space" in m for m in messages(run(world), level))
+
+
+class TestProject:
+    def test_resolve_error_reported(self, world: World) -> None:
+        world.dst.namespaces.clear()
+        assert any("does not exist" in m for m in messages(run(world), "error"))
+
+    def test_destination_states(self, world: World) -> None:
+        existing = world.dst.add_project("g/app", empty_repo=True)
+        assert any("overwrite empty project" in m for m in messages(run(world), "info"))
+        existing["empty_repo"] = False
+        assert any("refusing to overwrite" in m for m in messages(run(world), "error"))
+        world.ctx.force_overwrite = True
+        assert any("WILL BE DESTROYED" in m for m in messages(run(world), "warning"))
+
+    def test_import_size_limit_and_archived(self, world: World) -> None:
+        world.dst.settings["max_import_size"] = 1  # MB
+        world.sp["statistics"]["storage_size"] = 5 * 1024 * 1024
+        world.sp["archived"] = True
+        findings = run(world)
+        assert any("max_import_size" in m for m in messages(findings, "warning"))
+        assert any("archived" in m for m in messages(findings, "info"))
+
+    def test_not_exported_data_counted(self, world: World) -> None:
+        world.src.set(world.sp, "variables", [{}, {}])
+        world.src.set(world.sp, "hooks", [{}])
+        warnings = messages(run(world), "warning")
+        assert any("2 CI/CD variables" in m and "1 webhooks" in m for m in warnings)
+
+    def test_count_errors_are_ignored(self, world: World, mocker: Any) -> None:
+        from gitbit.exceptions import GitLabAPIError
+
+        original = world.src.count
+
+        def count(path: str, params: Any = None) -> Any:
+            if path.endswith("/variables"):
+                raise GitLabAPIError("HTTP 403", status=403)
+            return original(path, params)
+
+        world.src.count = count  # type: ignore[method-assign]
+        assert messages(run(world), "error") == []
+
+    def test_member_mapping(self, world: World) -> None:
+        world.src.users_list = [
+            {"id": 1, "public_email": "a@x.com"},
+            {"id": 2, "public_email": ""},
+            {"id": 3, "public_email": "c@x.com"},
+        ]
+        world.dst.users_list = [{"email": "A@x.com"}]
+        world.src.set(world.sp, "members/all", [
+            {"id": 1, "username": "alice"}, {"id": 2, "username": "bob"},
+            {"id": 3, "username": "carol"},
+        ] + [{"id": 2, "username": f"u{i}"} for i in range(20)])
+        warning = next(m for m in messages(run(world), "warning") if "will NOT be mapped" in m)
+        assert "bob (no public email on source)" in warning
+        assert "carol (c@x.com not found on destination)" in warning
+        assert "alice" not in warning
+        assert warning.endswith(" …")

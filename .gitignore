@@ -60,3 +60,4 @@ MANIFEST
 .coverage*
 
 repos.json
+migrate.json

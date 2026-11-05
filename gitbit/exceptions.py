@@ -15,14 +15,25 @@ Each subclass represents a distinct failure category with different handling:
   GitOperationError — Transient git failure. Retried automatically (up to 5x).
   AuthError         — Credential failure. NOT retried; bad creds always fail.
   DiskSpaceError    — Pre-flight guard triggered. Free up disk before retrying.
+  PrerequisiteError — A required tool or capability is missing (git too old,
+                      git-lfs not installed). NOT retried.
+  LockError         — Another gitbit run holds the mirrors directory lock.
+  GitLabAPIError    — A GitLab REST API call failed or returned bad data.
+  MigrationError    — A GitLab project migration step failed a safety check.
 
 Exception hierarchy:
     GitMirrorError
     ├── ConfigError
     ├── GitOperationError
     ├── AuthError
-    └── DiskSpaceError
+    ├── DiskSpaceError
+    ├── PrerequisiteError
+    ├── RemoteRejectedError
+    ├── LockError
+    ├── GitLabAPIError
+    └── MigrationError
 """
+from __future__ import annotations
 
 
 class GitMirrorError(Exception):
@@ -89,4 +100,58 @@ class DiskSpaceError(GitMirrorError):
     corrupted mirror directory behind.
 
     Free up disk space and re-run; the clone will restart from scratch.
+    """
+
+
+class PrerequisiteError(GitMirrorError):
+    """Raised when a required tool or capability is missing on this machine.
+
+    Common causes:
+      - git is older than the minimum version gitbit requires.
+      - A repository is configured with lfs=true but git-lfs is not installed.
+      - A repository uses Git LFS but lfs=false in the config.
+
+    Never retried: the condition does not change between attempts. Silently
+    skipping the step instead would report success while data is missing.
+    """
+
+
+class RemoteRejectedError(GitMirrorError):
+    """Raised when the remote refuses some or all refs of a push.
+
+    Typical causes: a protected branch refuses a forced update or deletion,
+    a server-side hook declines the push, GitLab refuses an internal hidden
+    ref, or LFS objects referenced by the push are missing on the server.
+
+    Never retried: the server's answer does not change between attempts.
+    The message lists every rejected ref with the reason git reported.
+    """
+
+
+class LockError(GitMirrorError):
+    """Raised when another gitbit process already holds the mirrors directory lock.
+
+    Two concurrent runs against the same mirrors_dir would race on the same
+    bare repositories and can corrupt them. Wait for the other run to finish.
+    """
+
+
+class GitLabAPIError(GitMirrorError):
+    """Raised when a GitLab REST API request fails or returns unexpected data.
+
+    Carries the HTTP status code (None for network-level failures) so callers
+    can distinguish "not found" from permission and server errors.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class MigrationError(GitMirrorError):
+    """Raised when a GitLab project migration step fails or a safety check trips.
+
+    Examples: the destination project is not empty and --force-overwrite was
+    not given, the import finished with failed relations, or the source changed
+    while the migration was running.
     """

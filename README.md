@@ -2,13 +2,13 @@
 
 # Gitbit
 
-**Mirror Git repositories with full ref fidelity.**  
-Branches, tags, notes, and LFS objects — all of it, exactly as-is.
+**Mirror Git repositories with full ref fidelity — and migrate GitLab projects between servers.**  
+Branches, tags, notes, and LFS objects — all of it, exactly as-is, verified SHA by SHA.
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square)](https://www.python.org/downloads/)
 [![MIT License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000?style=flat-square)](https://github.com/psf/black)
-[![Version](https://img.shields.io/badge/version-0.3.4-informational?style=flat-square)](https://github.com/siyamsarker/gitbit)
+[![Version](https://img.shields.io/badge/version-0.4.0-informational?style=flat-square)](https://github.com/siyamsarker/gitbit)
 
 </div>
 
@@ -16,16 +16,18 @@ Branches, tags, notes, and LFS objects — all of it, exactly as-is.
 
 Gitbit is a command-line tool that mirrors Git repositories from a source host to a destination host — reliably, in bulk, and without manual intervention. It replicates every branch, tag, note, and internal ref, optionally including Git LFS objects. It was built for automated backup pipelines, cross-host repository replication, and disaster recovery setups where syncing only the default branch simply isn't good enough.
 
+It also migrates complete projects between two self-hosted GitLab servers (Community or Enterprise Edition) — code, history, issues, merge requests, wiki and more — using GitLab's own export/import, then proves the result with a ref-by-ref and data-count verification. See [GitLab Migration](#gitlab-migration).
+
 ## How it works
 
 ```
 Source repo                  Local mirror                   Destination repo
 (GitHub, GitLab, ...)        (~/.gitbit/mirrors/)           (backup host, another forge, ...)
 
-  git@github.com  ──── clone / fetch ────▶  /mirrors/ProjectA.git  ──── push --prune ────▶  git@backup.example.com
+  git@github.com  ──── clone / fetch ────▶  /mirrors/ProjectA  ──── force-push --prune ────▶  git@backup.example.com
 ```
 
-On the first run Gitbit clones the source as a bare mirror. Every run after that it fetches. Both the fetch and the push happen in parallel across all configured repositories.
+On the first run Gitbit clones the source as a bare mirror. Every run after that it fetches. The push makes the destination identical to the source: new refs are created, rewritten branches are force-updated, and refs deleted at the source are deleted at the destination (GitLab-internal refs excepted). Repositories are processed in parallel.
 
 ---
 
@@ -37,10 +39,12 @@ On the first run Gitbit clones the source as a bare mirror. Every run after that
 - [Quick Start](#quick-start)
 - [Configuration](#configuration)
 - [Commands](#commands)
+- [GitLab Migration](#gitlab-migration)
 - [Sync State](#sync-state)
 - [Log File](#log-file)
 - [Authentication](#authentication)
 - [Security](#security)
+- [Upgrading from 0.3.x](#upgrading-from-03x)
 - [Exit Codes](#exit-codes)
 - [Contributing](#contributing)
 - [License](#license)
@@ -51,14 +55,18 @@ On the first run Gitbit clones the source as a bare mirror. Every run after that
 
 | Capability | Detail |
 | :--- | :--- |
-| **Full ref mirroring** | Replicates every branch, tag, note, and internal ref via explicit refspecs |
-| **GitLab-safe push** | Excludes hidden refs (`refs/merge-requests/*`, `refs/pipelines/*`, etc.) that GitLab rejects on push |
-| **Git LFS support** | Optionally transfers all LFS objects alongside the repository |
-| **SSH & HTTPS auth** | SSH agent / key file, or HTTPS token injected from an environment variable |
+| **Full ref mirroring** | Every branch, tag, note and other ref; rewritten history is force-updated and deletions propagate |
+| **GitLab-safe push** | GitLab-internal hidden refs (`refs/merge-requests/*`, `refs/pipelines/*`, `refs/keep-around/*`, …) are never pushed or pruned; the list is configurable |
+| **GitLab project migration** | `preflight` → `migrate` → `verify`: export/import of complete projects between GitLab servers, with safety guards |
+| **Verification** | Compares every ref SHA by SHA and GitLab data counts (issues, MRs, releases, wiki, labels, …) |
+| **Git LFS support** | Transfers all LFS objects (before the refs, as GitLab requires); a missing `git-lfs` or undeclared LFS usage is an error, never a silent skip |
+| **SSH & HTTPS auth** | SSH key / agent, or HTTPS tokens from environment variables — separate credentials for source and destination |
 | **Parallel execution** | Processes multiple repositories concurrently with a configurable worker limit |
 | **Automatic retries** | Exponential backoff with jitter on transient network failures (up to 5 attempts) |
 | **Auth fail-fast** | Wrong key or expired token fails in one attempt — never wastes all five retries |
 | **Disk space guard** | Pre-flight check before cloning to prevent partial writes on full disks |
+| **Atomic clones** | Clones land in a temporary directory and are renamed into place only when complete |
+| **Run lock** | Two runs can never work on the same mirrors directory at the same time |
 | **Dry-run mode** | Prints every git command without executing — safe for testing configuration |
 | **Config validation** | Checks env vars, SSH key paths, and config structure without touching the network |
 | **Mirror status** | Shows each repo's local mirror size and last-modified time at a glance |
@@ -69,9 +77,10 @@ On the first run Gitbit clones the source as a bare mirror. Every run after that
 
 ## Requirements
 
-- **Python** 3.9 or later
-- **Git** 2.29 or later — required for negative refspec support (`^refs/...`) used to exclude GitLab-internal hidden refs during push
-- **git-lfs** _(optional)_ — only needed when mirroring repositories that contain LFS objects ([installation guide](https://git-lfs.com/))
+- **Python** 3.9 or later (3.10+ with OpenSSL recommended for production; the macOS system Python 3.9 uses LibreSSL)
+- **Git** 2.31 or later — needed for negative refspecs (`^refs/...`, 2.29+) and for passing credentials through the environment (`GIT_CONFIG_COUNT`, 2.31+). Gitbit checks this before every run.
+- **git-lfs** — required for every repository configured with `"lfs": true` ([installation guide](https://git-lfs.com/)). Gitbit fails such a repository if git-lfs is missing.
+- A POSIX system (Linux or macOS) for production use: the run lock uses `flock`.
 
 ---
 
@@ -249,11 +258,12 @@ $EDITOR repos.json
       "lfs":    true
     },
     {
-      "name":   "RepoB",
-      "source": "https://gitlab.com/team/RepoB.git",
-      "dest":   "https://git.example.com/team/RepoB.git",
-      "auth":   { "type": "https", "token_env": "GITLAB_TOKEN" },
-      "lfs":    false
+      "name":        "RepoB",
+      "source":      "https://old-gitlab.example.com/team/RepoB.git",
+      "dest":        "https://new-gitlab.example.com/team/RepoB.git",
+      "source_auth": { "type": "https", "token_env": "OLD_GITLAB_TOKEN" },
+      "dest_auth":   { "type": "https", "token_env": "NEW_GITLAB_TOKEN" },
+      "lfs":         false
     }
   ]
 }
@@ -267,16 +277,19 @@ $EDITOR repos.json
 | `timeout` | integer | `300` | Max seconds per git operation |
 | `verbose` | boolean | `false` | Enable DEBUG-level logging |
 | `mirrors_dir` | string | `~/.gitbit/mirrors` | Directory where bare mirror clones are stored |
+| `exclude_refs` | list | GitLab hidden refs | Ref patterns never pushed and never pruned (`refs/merge-requests/*`, `refs/pipelines/*`, `refs/environments/*`, `refs/keep-around/*`, `refs/tmp/*`) |
 
 ### `repos[]` options
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `name` | string | Yes | Unique label used as the local mirror folder name |
-| `source` | string | Yes | Source repository URL (SSH or HTTPS) |
+| `name` | string | Yes | Unique label used as the local mirror folder name. Letters, digits, space and `_.@+-`; must not start with `.` |
+| `source` | string | Yes | Source repository URL (SSH or HTTPS). Never put a token in the URL — `validate` reports it as an error |
 | `dest` | string | Yes | Destination repository URL (SSH or HTTPS) |
-| `auth` | object | No | Authentication config (see [Authentication](#authentication)) |
-| `lfs` | boolean | No | Transfer Git LFS objects — default `false` |
+| `auth` | object | No | Authentication for both source and destination (see [Authentication](#authentication)) |
+| `source_auth` | object | No | Authentication for the source only (overrides `auth`) |
+| `dest_auth` | object | No | Authentication for the destination only (overrides `auth`) |
+| `lfs` | boolean | No | Transfer Git LFS objects — default `false`. If the repository tracks LFS files and this is `false`, the repository fails instead of losing the files |
 
 ---
 
@@ -290,7 +303,10 @@ All commands accept `-h` or `--help` for detailed usage.
 gitbit sync-all -c repos.json [OPTIONS]
 ```
 
-Runs the complete mirroring pipeline for every repository in the config: clone or fetch from source, optionally fetch LFS objects, then push all refs to the destination.
+Runs the complete mirroring pipeline for every repository in the config: clone or fetch from source, fetch LFS objects (if enabled), push LFS objects, then force-push every ref to the destination and prune refs deleted at the source.
+
+> [!WARNING]
+> The destination is made identical to the source. Branches that exist only on the destination are deleted, and branches rewritten on the source are force-updated. A protected branch that refuses this is reported as a failure — Gitbit never changes branch protection.
 
 | Option | Description |
 | :--- | :--- |
@@ -329,8 +345,9 @@ Verifies your configuration before touching anything on the network. Checks:
 
 - Valid JSON syntax and schema
 - Duplicate repository names
-- HTTPS token environment variables (must be set and non-empty)
+- HTTPS token environment variables (must be set and non-empty) — for both source and destination auth
 - SSH private key files (must exist on disk)
+- Tokens embedded in `source`/`dest` URLs (error: they would be stored on disk)
 - `mirrors_dir` accessibility (warning only if the directory doesn't exist yet)
 
 Exits `0` if there are no errors. Warnings do not affect the exit code.
@@ -401,6 +418,138 @@ Mirrors a single repository without a config file. Credentials are picked up fro
 
 ---
 
+## GitLab Migration
+
+Move complete projects from one self-hosted GitLab server to another — for example from an old Community Edition server to a new one. Gitbit drives GitLab's own **project export/import** (which carries the GitLab data) and adds the safety checks and verification around it.
+
+### What is migrated
+
+| Migrated (by GitLab's project export/import) | **Not** migrated — GitLab does not export these |
+| :--- | :--- |
+| Repository: every branch, tag, commit, note | CI/CD variables |
+| Project wiki and snippets | Webhooks and integrations |
+| Git LFS objects, uploads (attachments), designs | Deploy keys, encrypted tokens (e.g. project access tokens) |
+| Issues, merge requests (diffs, comments, reviewers), commit comments | Container registry images, packages |
+| Labels, milestones, releases, issue boards, time tracking | Job artifacts and job logs, pipeline triggers |
+| Pipeline history (archived) and pipeline schedules (inactive, without variables) | Secure files, pipeline schedule variables |
+| Protected branches and tags, push rules, project settings | Links between issues and merge requests |
+| Direct members (see [user mapping](#user-mapping)) | Group-level data (create groups yourself) |
+
+The authoritative list is GitLab's [Import and export settings](https://docs.gitlab.com/user/project/settings/import_export/) page for your version. `gitbit preflight` counts the not-exported items per project (CI/CD variables, webhooks, deploy keys, registry repositories, packages, …) so you know exactly what to recreate by hand.
+
+### Requirements on the servers
+
+- **Versions:** GitLab can import an export only if the destination runs the **same version or at most two minor versions newer** than the source (13.0 accepts 13.0, 12.10 and 12.9). If your servers are further apart, upgrade the old server along GitLab's [upgrade path](https://docs.gitlab.com/update/upgrade_paths/) first. `preflight` checks this and refuses to continue otherwise.
+- **Admin tokens:** a personal access token with the `api` scope from an **administrator** on each server.
+- **Settings:** project export enabled on the source; **GitLab export** enabled as an import source on the destination (*Admin > Settings > General > Import and export settings*). Check the destination's *Maximum import size*.
+- **Groups:** the destination group(s) must already exist.
+
+### User mapping
+
+GitLab maps authors of issues, comments and merge requests on import only when the import runs as an **administrator**, the user **already exists** on the destination, and the user's **public email** on the source matches their primary email on the destination. Otherwise the contribution is attributed to the importing admin. `preflight` lists every project member who will not map, so you can create the accounts or set public emails first.
+
+Also per GitLab's documentation: members with the Owner role are imported as Maintainers, and protected branch/tag access levels are kept only when an administrator (or top-level group Owner) runs the import — another reason to use admin tokens.
+
+### `migrate.json`
+
+```json
+{
+  "global": {
+    "parallel":      2,
+    "timeout":       3600,
+    "stage_timeout": 21600,
+    "poll_interval": 10,
+    "api_timeout":   600,
+    "work_dir":      "~/.gitbit/migration"
+  },
+  "gitlab": {
+    "source": { "url": "https://old-gitlab.example.com", "token_env": "OLD_GITLAB_TOKEN" },
+    "dest":   { "url": "https://new-gitlab.example.com", "token_env": "NEW_GITLAB_TOKEN",
+                "ca_bundle": "~/certs/internal-ca.pem" }
+  },
+  "projects": [
+    { "source_path": "backend/billing-service" },
+    { "source_path": "mobile/rider-app", "lfs": true },
+    { "source_path": "legacy/old-name", "dest_path": "platform/new-name", "wiki": false }
+  ]
+}
+```
+
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `global.parallel` | `2` | Projects migrated at the same time (1–8). Exports and imports run on the servers' background workers — keep it low |
+| `global.timeout` | `3600` | Seconds allowed for one git operation |
+| `global.stage_timeout` | `21600` | Seconds to wait for one export or import to finish |
+| `global.poll_interval` | `10` | Seconds between status checks |
+| `global.api_timeout` | `600` | Seconds to wait for a GitLab API response (including after a large upload) |
+| `global.work_dir` | `~/.gitbit/migration` | Export archives (kept as a backup), local mirrors, reports |
+| `global.exclude_refs` | GitLab hidden refs | As for `repos.json` |
+| `gitlab.*.url` | — | Server base URL (no `/api/v4`) |
+| `gitlab.*.token_env` | — | Environment variable holding the admin token |
+| `gitlab.*.username` / `ca_bundle` | `oauth2` / — | As in [HTTPS authentication](#https-token-based) |
+| `projects[].source_path` | — | Full path on the old server, e.g. `group/subgroup/project` |
+| `projects[].dest_path` | `source_path` | Full path on the new server |
+| `projects[].lfs` | `false` | Required (`true`) if the project stores LFS objects — the project fails otherwise |
+| `projects[].wiki` | `true` | Mirror and verify the wiki repository |
+
+`--only` and `--exclude` accept the project path (`group/app`).
+
+### Runbook
+
+```bash
+export OLD_GITLAB_TOKEN=glpat-...   # admin token, api scope, old server
+export NEW_GITLAB_TOKEN=glpat-...   # admin token, api scope, new server
+
+# 1. Read-only checks. Fix every [error]; read every [warn].
+gitbit preflight -c migrate.json
+
+# 2. Pilot: one small project and one project with LFS + wiki.
+gitbit migrate -c migrate.json --only group/small-app --only group/lfs-app
+gitbit verify  -c migrate.json --only group/small-app --only group/lfs-app
+#    ...and check them in the new server's UI.
+
+# 3. Freeze the old server: announce it and stop pushes and edits. CE has no
+#    maintenance mode, so enforce it yourself (e.g. temporarily remove write
+#    access). Gitbit's freeze check fails any project that changes anyway.
+
+# 4. Migrate everything, then verify everything.
+gitbit migrate -c migrate.json
+gitbit verify  -c migrate.json --report final-verification.json
+
+# 5. Re-run only what failed after fixing the cause.
+gitbit migrate -c migrate.json --retry-failed
+```
+
+### What `migrate` does for each project
+
+1. **Resolve** — the source project exists, the destination group exists, and LFS usage matches the `lfs` setting.
+2. **Snapshot** — records every source ref (repository and wiki) and the newest project event.
+3. **Overwrite guard** — a destination project at the same path is only replaced if it is **empty** (no commits, issues or merge requests). A non-empty one stops the project unless you pass `--force-overwrite`, which **destroys** its data.
+4. **Export** — schedules a fresh export, waits, downloads the archive into `work_dir/exports/` (kept as a backup), checks gzip integrity, rejects an archive older than the export request, and checks the archive's git bundle contains exactly the source's branches and tags.
+5. **Import** — uploads with `overwrite=true` and waits. Any `failed_relations` reported by GitLab (data GitLab could not import) **fails the project**.
+6. **Git parity sync** — mirrors the repository and wiki from source to destination with the Git engine (LFS first, forced refs, prune). After a frozen export this changes nothing.
+7. **Verify** — see below; the report is written to `work_dir/reports/<project>.json`.
+8. **Freeze check** — takes the snapshot again. A new ref change or a new event on the source **fails the project**: something changed during the migration and must be migrated again.
+
+`migrate` runs `preflight` first and stops on any error, asks for confirmation (skip with `--yes`), and supports `--only`, `--exclude`, `--retry-failed`, `--fail-fast` and `--parallel`. `--dry-run` runs pre-flight and the read-only resolve step, and prints what would happen without exporting or importing anything.
+
+### `verify`
+
+Read-only. For each project it checks:
+
+| Check | Fails the project when |
+| :--- | :--- |
+| Repository and wiki refs | Any ref is missing, extra, or points to a different commit (GitLab-internal namespaces excluded) |
+| Default branch, name, description | They differ |
+| Issues, merge requests, releases, snippets, wiki pages | The counts differ |
+| Labels, milestones | A source title is missing on the destination |
+| Local mirrors | `git fsck --full` finds corruption |
+| Visibility, archived flag, LFS storage size | Reported as **warnings** (GitLab may cap visibility; statistics update asynchronously) |
+
+It prints one line per project, writes a JSON report (`--report FILE`, default `work_dir/reports/verify-<time>.json`) and exits `1` if anything failed.
+
+---
+
 ## Sync State
 
 Gitbit writes the outcome of every `sync-all`, `import-all`, and `export-all` run to:
@@ -463,7 +612,7 @@ Reads `~/.gitbit/logs/gitbit.log` and all rotated backups. No config file requir
 | :--- | :--- | :--- |
 | `-n N` / `--tail N` | `100` | Show the last N entries; `0` shows all |
 | `--level LEVEL` | — | Minimum level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `--command CMD` | — | Filter by command: `sync-all`, `import-all`, `export-all`, `sync`, `validate`, `status` |
+| `--command CMD` | — | Filter by command: `sync-all`, `import-all`, `export-all`, `sync`, `validate`, `status`, `preflight`, `migrate`, `verify` |
 | `--repo NAME` | — | Show only entries mentioning this repository |
 | `--since EXPR` | — | Entries from: `30m`, `2h`, `7d`, `2026-05-08`, `2026-05-08T10:30:00` |
 | `-f` / `--follow` | off | Stream new entries live — Ctrl-C to stop |
@@ -511,28 +660,35 @@ gitbit logs -f --command sync-all --level ERROR
 
 ### SSH
 
-Gitbit sets `GIT_SSH_COMMAND` to force use of the specified key, with `StrictHostKeyChecking=accept-new` and `BatchMode=yes` for fully non-interactive operation. Key paths support `~` and environment variable expansion.
+Gitbit sets `GIT_SSH_COMMAND` to force use of the specified key (`-i <key> -o IdentitiesOnly=yes`, so a key loaded in your ssh-agent can never authenticate as a different user), with `StrictHostKeyChecking=accept-new` and `BatchMode=yes` for fully non-interactive operation. Key paths support `~` and environment variable expansion.
 
 ```json
 { "type": "ssh", "private_key": "~/.ssh/id_deploy" }
 ```
 
-If no `auth` block is provided, Gitbit inherits the SSH agent and default keys from the calling environment — no configuration required for standard setups.
+If no `auth` block is provided, Gitbit inherits the SSH agent and default keys from the calling environment, still in `BatchMode` so nothing can hang on a prompt.
 
 ### HTTPS (token-based)
 
-Export the environment variable referenced by `token_env` before running:
+Export the environment variable referenced by `token_env` before running (use a different variable per server):
 
 ```bash
-export GITHUB_TOKEN=ghp_xxxxxxxxxxxx
+export OLD_GITLAB_TOKEN=glpat-xxxxxxxxxxxx
+export NEW_GITLAB_TOKEN=glpat-yyyyyyyyyyyy
 gitbit sync-all -c repos.json
 ```
 
 ```json
-{ "type": "https", "token_env": "GITHUB_TOKEN" }
+{ "type": "https", "token_env": "OLD_GITLAB_TOKEN" }
 ```
 
-The token is read from the environment at runtime, injected into the URL as `oauth2:<token>@host`, and never written to disk or printed in logs.
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `token_env` | — | Environment variable holding the token (required for `https`) |
+| `username` | `oauth2` | Username sent with the token. GitLab accepts `oauth2` for personal access tokens |
+| `ca_bundle` | — | PEM file of CAs to trust, for servers using an internal or self-signed certificate. TLS verification is never disabled |
+
+The token is handed to git through a credential helper defined in environment variables for that one git process. It never appears in a URL, on a command line (`ps`), in the mirror's `.git/config`, or in logs.
 
 ---
 
@@ -542,10 +698,25 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 
 - **No shell injection** — all subprocess calls use list arguments; `shell=True` is never used.
 - **SSH key quoting** — key paths are shell-quoted via `shlex.quote()` before insertion into `GIT_SSH_COMMAND`, preventing issues with spaces or special characters.
-- **Credential isolation** — HTTPS tokens are read from environment variables at runtime, not stored in the config file.
-- **Log sanitisation** — tokens are stripped from every log message; they never appear in `--verbose` output.
-- **Auth fail-fast** — authentication errors (wrong key, expired token, HTTP 401/403) bypass the retry loop entirely. A bad credential fails in one attempt, not five.
-- **Config hygiene** — `repos.json` is in `.gitignore` by default. Do not commit it to version control.
+- **Tokens never touch URLs or disk** — HTTPS tokens are read from environment variables and passed to git through an environment-scoped credential helper, never through URLs or command-line arguments, so they are never stored in a mirror's `.git/config`. API tokens are sent in the `PRIVATE-TOKEN` header.
+- **Redaction backstop** — every token Gitbit reads is registered as a secret and masked (`***`) in log lines, error messages, tracebacks and the state file, even if git or a server echoes it back.
+- **No interactive prompts** — stdin is closed and `GIT_TERMINAL_PROMPT=0` / SSH `BatchMode` are always set, so a bad credential fails immediately instead of hanging.
+- **Owner-only files** — the state file, log files, lock files and verification reports are created with mode `0600`.
+- **TLS always verified** — for both git and the GitLab API; use `ca_bundle` for internal CAs.
+- **Path safety** — repository names cannot contain path separators or start with `.`, so they can never escape `mirrors_dir`; export archives are never extracted to disk.
+- **Fail-fast on permanent errors** — authentication failures, refused pushes (protected branch, declined hook, hidden ref, missing LFS objects) and missing prerequisites are not retried.
+- **Config hygiene** — `repos.json` and `migrate.json` are in `.gitignore` by default. Do not commit them to version control.
+
+---
+
+## Upgrading from 0.3.x
+
+- **Rotate HTTPS tokens used with 0.3.x.** Older versions embedded the token in the clone URL. It was saved in each mirror's `.git/config`, and a failed push printed it into `~/.gitbit/logs/gitbit.log` and `~/.gitbit/state.json`. 0.4.0 replaces the stored URL with the clean URL on the next fetch, but you should rotate those tokens and delete old log files.
+- **Pushes are now forced.** 0.3.x pushed without `+`, so a branch rewritten on the source was rejected and the destination silently kept the old history. 0.4.0 makes the destination identical to the source.
+- **LFS problems are now errors.** `"lfs": true` without git-lfs installed, or a repository that tracks LFS files with `"lfs": false`, now fails the repository instead of reporting success with missing files.
+- **Default `mirrors_dir` fixed.** When `mirrors_dir` was omitted, 0.3.x created mirrors in a literal `./~/.gitbit/mirrors` folder under the current directory. 0.4.0 uses your real home directory; existing repositories are cloned again there on the next run (no data is lost, the old folder can be deleted).
+- **Git 2.31+ is required** (was 2.29).
+- **Separate credentials:** `source_auth` / `dest_auth` are new; `auth` still works and applies to both.
 
 ---
 
@@ -554,7 +725,7 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 | Code | Meaning |
 | :--- | :--- |
 | `0` | All repositories processed successfully |
-| `1` | One or more repositories failed, or invalid input was provided |
+| `1` | One or more repositories failed, invalid input was provided, pre-flight found a blocking error, or verification found a mismatch |
 
 Failed repositories are reported in the summary and do not interrupt processing of the rest of the batch.
 

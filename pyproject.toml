@@ -1,29 +1,33 @@
 [project]
 name = "gitbit"
-version = "0.3.5"
-description = "Mirror Git repositories with full ref fidelity — branches, tags, notes, and LFS."
+version = "0.4.0"
+description = "Mirror Git repositories with full ref fidelity and migrate GitLab projects between servers."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
 authors = [{ name = "Siyam Sarker" }]
-keywords = ["git", "mirror", "backup", "devops", "lfs"]
+keywords = ["git", "mirror", "backup", "devops", "lfs", "gitlab", "migration"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
+    "Operating System :: POSIX",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Version Control :: Git",
 ]
 dependencies = [
     "click>=8.1",
     "pydantic>=2.0",
     "tenacity>=8.2",
+    "requests>=2.31",
+    "requests-toolbelt>=1.0",
 ]
 
 [project.scripts]
@@ -34,6 +38,8 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "pytest-mock>=3.0",
+    "responses>=0.23",
+    "types-requests>=2.31",
     "mypy>=1.0",
     "flake8>=6.0",
     "black>=23.0",
@@ -53,8 +59,14 @@ profile = "black"
 line_length = 100
 
 [tool.mypy]
-python_version = "3.9"
+# mypy only type-checks for Python 3.10+; runtime support for 3.9 is covered
+# by running the test suite on 3.9.
+python_version = "3.10"
 strict = true
+
+[[tool.mypy.overrides]]
+module = ["requests_toolbelt.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

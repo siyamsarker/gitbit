@@ -2,13 +2,19 @@
 Authentication helpers for gitbit.
 
 This module handles credential setup for both supported auth methods so that
-every other module can stay credential-agnostic — they just call build_auth_env()
-and inject_https_token() without knowing the details.
+every other module can stay credential-agnostic — they just call
+build_auth_env() and pass the returned environment to git.
+
+Every environment returned by build_auth_env() sets GIT_TERMINAL_PROMPT=0 so
+git never blocks waiting for a username or password on a terminal.
 
 SSH authentication
 ------------------
-gitbit sets the GIT_SSH_COMMAND environment variable to point git at a specific
-private key file. The options used are:
+gitbit sets the GIT_SSH_COMMAND environment variable. The options used are:
+
+  -i <key> -o IdentitiesOnly=yes   (only when private_key is configured)
+      Use exactly this key. Without IdentitiesOnly, keys loaded in an
+      ssh-agent are offered first and could authenticate as a different user.
 
   -o StrictHostKeyChecking=accept-new
       Automatically accepts a host key the first time it is seen, but rejects
@@ -17,24 +23,28 @@ private key file. The options used are:
 
   -o BatchMode=yes
       Disables all interactive prompts. If the key fails, git exits immediately
-      instead of asking for a passphrase. Required for non-interactive use.
-
-If no private key is configured, GIT_SSH_COMMAND is left unset and git falls
-back to the SSH agent and default key files (~/.ssh/id_rsa, etc.).
+      instead of asking for a passphrase. Always set, even without a key file.
 
 HTTPS authentication
 --------------------
-Tokens are injected directly into the URL in OAuth2 format:
-    https://oauth2:<token>@host/org/repo.git
+The token is read from the environment variable named by token_env and is
+never placed in a URL or on a command line. Instead, the git process receives:
 
-This is the format accepted by GitHub, GitLab, Gitea, and most other platforms
-for personal access token (PAT) authentication. The token is read from an
-environment variable at call time and never stored in the config file or logs.
+  GITBIT_GIT_TOKEN=<token>
+  GIT_CONFIG_COUNT/KEY/VALUE entries that set
+      credential.helper=            (reset: ignore helpers from git config files)
+      credential.helper=!<inline helper that prints username and $GITBIT_GIT_TOKEN>
+
+git and git-lfs both ask this helper for credentials, so the token never lands
+in the mirror's .git/config, in `ps` output, or in git's error messages.
+Requires git 2.31+ (GIT_CONFIG_COUNT support).
 
 Credential safety
 -----------------
   - shlex.quote() prevents shell injection via unusual key path characters.
     GIT_SSH_COMMAND is a shell string (not a list), so quoting is mandatory.
+  - Every token read is registered with redact.register_secret(), so it is
+    masked if git or a server ever echoes it back.
   - safe_url() strips credentials before any URL is passed to a logger.
   - No credential value is ever written to disk by this module.
 """
@@ -46,102 +56,108 @@ from urllib.parse import urlparse, urlunparse
 
 from .config import AuthConfig
 from .exceptions import AuthError
+from .redact import register_secret
+
+# Environment variable that carries the HTTPS token to the credential helper.
+TOKEN_ENV_VAR = "GITBIT_GIT_TOKEN"
+
+# Inline git credential helper. git runs it via the shell with the action
+# ("get", "store" or "erase") as $1; only "get" should answer.
+_CREDENTIAL_HELPER = (
+    '!f() { test "$1" = get || exit 0; '
+    'echo "username=${GITBIT_GIT_USERNAME}"; '
+    'echo "password=${GITBIT_GIT_TOKEN}"; }; f'
+)
+
+_SSH_BATCH_OPTS = "-o StrictHostKeyChecking=accept-new -o BatchMode=yes"
 
 
-def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[str, str]:
-    """Build the subprocess environment dictionary for git credential setup.
-
-    Returns a copy of base_env with SSH credentials configured when applicable.
-    HTTPS auth does not modify the environment — token injection into the URL
-    is handled separately by inject_https_token().
-
-    Args:
-        auth:     Authentication configuration from the repo config, or None.
-                  When None, the function returns base_env unchanged and git
-                  uses the ambient SSH agent and default key files.
-        base_env: The base environment to copy and augment. Should be
-                  os.environ.copy() from the calling thread so each thread
-                  gets its own copy and they do not share state.
-
-    Returns:
-        A new dict based on base_env. For SSH auth with a private_key configured,
-        GIT_SSH_COMMAND is added to force git to use that specific key file with
-        non-interactive options. All other cases return the dict unchanged.
-    """
-    env = base_env.copy()
-    if auth is None:
-        return env
-    if auth.type == "ssh":
-        if auth.private_key:
-            # shlex.quote() is required here because GIT_SSH_COMMAND is
-            # interpreted as a shell string by the SSH binary. A key path
-            # containing spaces or special characters would otherwise break
-            # the command. We never use shell=True in subprocess calls, but
-            # this string is still parsed by the shell that git invokes for SSH.
-            env["GIT_SSH_COMMAND"] = (
-                f"ssh -i {shlex.quote(auth.private_key)} -o StrictHostKeyChecking=accept-new"
-                " -o BatchMode=yes"
-            )
-    return env
-
-
-def inject_https_token(url: str, auth: AuthConfig | None) -> str:
-    """Inject an OAuth2 bearer token into an HTTPS repository URL.
-
-    Transforms the URL from the unauthenticated form:
-        https://github.com/org/repo.git
-    into the token-authenticated form:
-        https://oauth2:<token>@github.com/org/repo.git
-
-    The token is read from the environment variable named by auth.token_env
-    at call time. It is embedded in the URL netloc so git passes it to the
-    remote via HTTP Basic Auth (username=oauth2, password=<token>), which is
-    the standard PAT authentication mechanism for most Git hosting platforms.
-
-    The returned URL must be passed to safe_url() before logging to prevent
-    the token from appearing in log output.
+def read_token(auth: AuthConfig) -> str:
+    """Read the HTTPS token named by auth.token_env and register it as a secret.
 
     Args:
-        url:  The original repository URL. Returned unchanged if the URL is
-              not HTTP/HTTPS, or if auth is None or auth.type is 'ssh'.
-        auth: Authentication configuration. Must have type='https' and a
-              non-None token_env value that names a set environment variable.
+        auth: An HTTPS AuthConfig.
 
     Returns:
-        URL string with the OAuth2 token embedded in the netloc for HTTPS repos.
-        Returns url unchanged for SSH repos, non-HTTP URLs, or when auth is None.
+        The token value.
 
     Raises:
-        AuthError: If auth.token_env is None (token source not configured).
-        AuthError: If the environment variable named by token_env is not set
-                   or resolves to an empty string.
+        AuthError: If token_env is not configured, or the environment variable
+                   it names is unset or empty.
     """
-    if auth is None or auth.type != "https":
-        return url
     if auth.token_env is None:
         raise AuthError("https auth requires token_env to be set")
     token = os.environ.get(auth.token_env)
     if not token:
         raise AuthError(f"Environment variable '{auth.token_env}' is not set or empty")
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return url
-    # urlparse separates hostname and port into distinct attributes, so we must
-    # reconstruct the host string manually before building the new netloc.
-    # Omitting the port here would silently strip non-standard ports (e.g. :8080).
-    host = parsed.hostname or ""
-    if parsed.port:
-        host = f"{host}:{parsed.port}"
-    netloc = f"oauth2:{token}@{host}"
-    return urlunparse(parsed._replace(netloc=netloc))
+    register_secret(token)
+    return token
+
+
+def _add_git_config(env: dict[str, str], key: str, value: str) -> None:
+    """Append one GIT_CONFIG_KEY_n/VALUE_n pair, preserving any existing entries."""
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        count = 0
+    env[f"GIT_CONFIG_KEY_{count}"] = key
+    env[f"GIT_CONFIG_VALUE_{count}"] = value
+    env["GIT_CONFIG_COUNT"] = str(count + 1)
+
+
+def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[str, str]:
+    """Build the subprocess environment dictionary for a git command.
+
+    Args:
+        auth:     Authentication configuration for the remote this git command
+                  talks to, or None to use ambient credentials (SSH agent,
+                  default keys).
+        base_env: The base environment to copy and augment. Should be
+                  os.environ.copy() from the calling thread so each thread
+                  gets its own copy and they do not share state.
+
+    Returns:
+        A new dict based on base_env with GIT_TERMINAL_PROMPT=0 and SSH batch
+        options always set, plus the key file (SSH) or the credential helper
+        and token (HTTPS) when configured.
+
+    Raises:
+        AuthError: For HTTPS auth whose token variable is missing or empty.
+    """
+    env = base_env.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    if auth is not None and auth.type == "ssh" and auth.private_key:
+        # shlex.quote() is required here because GIT_SSH_COMMAND is
+        # interpreted as a shell string by git. A key path containing spaces
+        # or special characters would otherwise break the command.
+        env["GIT_SSH_COMMAND"] = (
+            f"ssh -i {shlex.quote(auth.private_key)} -o IdentitiesOnly=yes {_SSH_BATCH_OPTS}"
+        )
+    else:
+        # Keep any user-provided ssh command but never allow it to prompt.
+        env["GIT_SSH_COMMAND"] = f"{env.get('GIT_SSH_COMMAND', 'ssh')} {_SSH_BATCH_OPTS}"
+
+    if auth is not None and auth.ca_bundle:
+        # Honoured by both git and git-lfs.
+        env["GIT_SSL_CAINFO"] = auth.ca_bundle
+
+    if auth is not None and auth.type == "https":
+        env[TOKEN_ENV_VAR] = read_token(auth)
+        env["GITBIT_GIT_USERNAME"] = auth.username
+        # An empty helper value clears helpers configured in system/global git
+        # config, so only the token from this run is ever used.
+        _add_git_config(env, "credential.helper", "")
+        _add_git_config(env, "credential.helper", _CREDENTIAL_HELPER)
+    return env
 
 
 def safe_url(url: str) -> str:
     """Strip credentials from a URL so it is safe to include in log messages.
 
-    After inject_https_token() embeds a token in a URL, that URL must never
-    be passed directly to any logger. This function removes the username and
-    password from the netloc while preserving the host, port, path, and query.
+    gitbit never embeds tokens in URLs itself, but a user-supplied URL may
+    contain credentials. This function removes the username and password from
+    the netloc while preserving the host, port, path, and query.
 
     Example:
         Input:  https://oauth2:ghp_secret@github.com:443/org/repo.git

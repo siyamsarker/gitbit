@@ -19,16 +19,19 @@ For 'gitbit sync-all':
     CLI
     └── run_parallel(sync_repo, repos, ...)
         └── sync_repo(repo, ...)
-            ├── import_repo(repo, ...)   → git clone --mirror  (first run)
-            │                              git remote update   (subsequent runs)
-            │                              git lfs fetch --all (if lfs=True)
-            └── export_repo(repo, ...)  → git push --mirror
-                                          git lfs push --all  (if lfs=True)
+            ├── import_repo(repo, ...)   → git clone --mirror        (first run)
+            │                              git fetch --prune origin  (later runs)
+            │                              git lfs fetch --all       (if lfs=True)
+            └── export_repo(repo, ...)  → git lfs push --all        (if lfs=True)
+                                          git push --prune '+refs/*:refs/*'
+                                                   minus GitLab hidden refs
 
 Thread safety
 -------------
 Each import_repo() / export_repo() call copies os.environ before modifying it
 (via build_auth_env), so threads do not share environment dictionaries.
+The source remote uses repo.get_source_auth(), the destination remote uses
+repo.get_dest_auth(); tokens never appear in URLs (see auth.py).
 
 Error handling strategy
 -----------------------
@@ -44,14 +47,21 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Protocol, Sequence
 
-from .auth import build_auth_env, inject_https_token, safe_url
-from .config import RepoConfig
-from .exceptions import GitMirrorError
+from .auth import build_auth_env, safe_url
+from .config import DEFAULT_EXCLUDED_REFS, RepoConfig
+from .exceptions import GitMirrorError, PrerequisiteError
 from . import git_ops
 
 logger = logging.getLogger(__name__)
+
+
+class _Named(Protocol):
+    """Anything run_parallel can process: RepoConfig or MigrationProject."""
+
+    @property
+    def name(self) -> str: ...
 
 
 @dataclass
@@ -88,7 +98,7 @@ class RepoStatus:
     Attributes:
         name:          Repository name (from RepoConfig.name).
         mirror_path:   Absolute path to the expected bare mirror directory
-                       (<mirrors_dir>/<name>.git). This path is set regardless
+                       (<mirrors_dir>/<name>). This path is set regardless
                        of whether it actually exists on disk.
         present:       True if the mirror directory exists on disk.
         size_mb:       Total size of all files under the mirror directory in
@@ -215,7 +225,9 @@ def import_repo(
         to fetch all new refs and remove deleted ones. No re-clone is needed.
 
     After cloning or fetching, if repo.lfs is True, also runs git lfs fetch --all
-    to download all binary LFS objects from the source.
+    to download all binary LFS objects from the source. If repo.lfs is False
+    but a branch or tag tip tracks files with LFS, the import FAILS: pushing
+    such a mirror without its LFS objects would lose file contents.
 
     Auth is set up per-call: build_auth_env() returns a new dict so each thread
     in a parallel batch has its own copy of the environment.
@@ -233,20 +245,16 @@ def import_repo(
         RepoResult(success=False, message=str(e)) if any GitMirrorError is raised.
     """
     local_dir = _mirrors_path(mirrors_dir, repo.name)
-
-    # Each thread gets its own copy of the environment to avoid race conditions
-    # when build_auth_env() adds GIT_SSH_COMMAND.
-    base_env = os.environ.copy()
-    env = build_auth_env(repo.auth, base_env)
-
-    # Inject the token into the source URL now. The token-embedded URL is only
-    # passed to subprocess args — safe_url() is used whenever the URL is logged.
-    src_url = inject_https_token(repo.source, repo.auth)
+    src_url = repo.source
 
     try:
+        # Each thread gets its own copy of the environment to avoid race
+        # conditions when build_auth_env() adds credentials.
+        env = build_auth_env(repo.get_source_auth(), os.environ.copy())
+
         if Path(local_dir).exists():
             logger.info("[%s] Fetching updates into existing mirror", repo.name)
-            git_ops.fetch_mirror(local_dir, env=env, timeout=timeout, dry_run=dry_run)
+            git_ops.fetch_mirror(local_dir, src_url, env=env, timeout=timeout, dry_run=dry_run)
         else:
             logger.info("[%s] Cloning mirror from %s", repo.name, safe_url(src_url))
             # Create the mirrors_dir parent if this is the first-ever import.
@@ -257,6 +265,11 @@ def import_repo(
         if repo.lfs:
             logger.info("[%s] Fetching LFS objects", repo.name)
             git_ops.lfs_fetch_all(local_dir, env=env, timeout=timeout, dry_run=dry_run)
+        elif not dry_run and git_ops.uses_lfs(local_dir):
+            raise PrerequisiteError(
+                "repository tracks files with Git LFS but lfs=false; set \"lfs\": true "
+                "or the LFS file contents will not be mirrored"
+            )
 
         return RepoResult(name=repo.name, success=True, message="import ok")
 
@@ -271,6 +284,7 @@ def export_repo(
     *,
     timeout: int,
     dry_run: bool,
+    exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
 ) -> RepoResult:
     """Push a local mirror to the destination repository.
 
@@ -283,8 +297,10 @@ def export_repo(
     the full command sequence (clone, fetch, push) for documentation purposes
     even when no local mirrors exist yet.
 
-    After pushing refs via --mirror, if repo.lfs is True, also runs
-    git lfs push --all to transfer all LFS object binaries to the destination.
+    If repo.lfs is True, git lfs push --all runs FIRST so the destination has
+    every LFS object before the refs that reference them arrive (GitLab rejects
+    pushes whose LFS objects are missing). Then all refs are pushed with a
+    forced, pruning mirror refspec that skips exclude_refs.
 
     Args:
         repo:        Repository configuration (destination URL, auth, lfs flag).
@@ -292,6 +308,7 @@ def export_repo(
         timeout:     Maximum seconds allowed for any single git operation.
         dry_run:     When True, log all commands without executing them, and
                      skip the local mirror existence check.
+        exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
 
     Returns:
         RepoResult(success=True) on completion.
@@ -310,19 +327,26 @@ def export_repo(
             message=f"Local mirror not found at {local_dir}; run import-all first",
         )
 
-    base_env = os.environ.copy()
-    dest_env = build_auth_env(repo.auth, base_env)
-    dest_url = inject_https_token(repo.dest, repo.auth)
+    dest_url = repo.dest
 
     try:
-        logger.info("[%s] Pushing mirror to %s", repo.name, safe_url(dest_url))
-        git_ops.push_mirror(local_dir, dest_url, env=dest_env, timeout=timeout, dry_run=dry_run)
+        dest_env = build_auth_env(repo.get_dest_auth(), os.environ.copy())
 
         if repo.lfs:
             logger.info("[%s] Pushing LFS objects", repo.name)
             git_ops.lfs_push_all(
                 local_dir, dest_url, env=dest_env, timeout=timeout, dry_run=dry_run
             )
+
+        logger.info("[%s] Pushing mirror to %s", repo.name, safe_url(dest_url))
+        git_ops.push_mirror(
+            local_dir,
+            dest_url,
+            env=dest_env,
+            timeout=timeout,
+            dry_run=dry_run,
+            exclude_refs=exclude_refs,
+        )
 
         return RepoResult(name=repo.name, success=True, message="export ok")
 
@@ -337,6 +361,7 @@ def sync_repo(
     *,
     timeout: int,
     dry_run: bool,
+    exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
 ) -> RepoResult:
     """Run a complete import → export cycle for a single repository.
 
@@ -351,6 +376,7 @@ def sync_repo(
         mirrors_dir: Root directory where all mirrors are stored.
         timeout:     Maximum seconds allowed for any single git operation.
         dry_run:     When True, log all commands without executing them.
+        exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
 
     Returns:
         The export RepoResult on success.
@@ -361,18 +387,21 @@ def sync_repo(
         # Short-circuit: skip export when import failed. The import result
         # already contains the error message the caller needs to report.
         return result
-    return export_repo(repo, mirrors_dir, timeout=timeout, dry_run=dry_run)
+    return export_repo(
+        repo, mirrors_dir, timeout=timeout, dry_run=dry_run, exclude_refs=exclude_refs
+    )
 
 
 def run_parallel(
     operation: Callable[..., RepoResult],
-    repos: list[RepoConfig],
+    repos: Sequence[_Named],
     mirrors_dir: str,
     *,
     workers: int,
     timeout: int,
     dry_run: bool,
     fail_fast: bool = False,
+    extra_kwargs: Optional[dict[str, Any]] = None,
 ) -> list[RepoResult]:
     """Execute a sync operation on multiple repositories concurrently.
 
@@ -388,7 +417,8 @@ def run_parallel(
     When fail_fast=True, processing stops after the first failure. Futures
     that have not yet started are cancelled and appear in the result list
     with a "skipped — fail-fast triggered" message. Already-running futures
-    are allowed to complete naturally (they cannot be interrupted mid-git).
+    are allowed to complete naturally (they cannot be interrupted mid-git)
+    and their real results are still collected and reported.
 
     Unexpected exceptions from futures (bugs in operation code, not git
     failures — those are captured inside import/export_repo) are caught and
@@ -408,12 +438,15 @@ def run_parallel(
         dry_run:     Forwarded verbatim to operation.
         fail_fast:   When True, stop processing after the first failure and
                      mark all pending (not yet started) futures as skipped.
+        extra_kwargs: Additional keyword arguments forwarded to every
+                     operation call (e.g. exclude_refs for export/sync).
 
     Returns:
-        List of RepoResult, one per repo, in completion order (not input order).
-        The list has the same length as repos.
+        List of RepoResult, exactly one per repo, in completion order (not
+        input order). The list always has the same length as repos.
     """
     results: list[RepoResult] = []
+    extra = extra_kwargs or {}
     failed_repo: str | None = None  # name of the first repo that triggered fail-fast
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -421,10 +454,14 @@ def run_parallel(
         # attribute results (and exceptions) to the correct repo name even after
         # the futures complete out of order.
         futures = {
-            pool.submit(operation, repo, mirrors_dir, timeout=timeout, dry_run=dry_run): repo
+            pool.submit(
+                operation, repo, mirrors_dir, timeout=timeout, dry_run=dry_run, **extra
+            ): repo
             for repo in repos
         }
         for future in as_completed(futures):
+            if future.cancelled():
+                continue  # Already recorded as "skipped" when it was cancelled.
             repo = futures[future]
             try:
                 result = future.result()
@@ -442,8 +479,8 @@ def run_parallel(
                 # First failure while fail-fast is active: cancel all pending
                 # futures (those not yet picked up by a worker thread) and add
                 # a "skipped" result for each one. Futures already running
-                # cannot be cancelled — they will complete but we break before
-                # processing their as_completed() iteration.
+                # cannot be cancelled — the loop keeps going so their real
+                # results are still recorded.
                 failed_repo = result.name
                 logger.warning(
                     "Fail-fast triggered by [%s] — cancelling remaining repos.",
@@ -458,7 +495,6 @@ def run_parallel(
                             success=False,
                             message=f"skipped — fail-fast triggered by [{failed_repo}]",
                         ))
-                break
 
     return results
 

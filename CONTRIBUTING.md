@@ -10,7 +10,7 @@ cd gitbit
 pip install -e ".[dev]"
 ```
 
-This installs gitbit in editable mode along with all development dependencies (pytest, mypy, flake8, black, isort).
+This installs gitbit in editable mode along with all development dependencies (pytest, responses, mypy, flake8, black, isort).
 
 ## Running the tests
 
@@ -18,7 +18,11 @@ This installs gitbit in editable mode along with all development dependencies (p
 python -m pytest
 ```
 
-The test suite runs with coverage enabled by default (configured in `pyproject.toml`). All 100+ tests must pass and coverage must remain at 99%+ before a PR is merged.
+The test suite runs with coverage enabled by default (configured in `pyproject.toml`). All tests must pass and coverage must remain at 100% before a PR is merged.
+
+- `tests/test_git_integration.py` runs real `git` against local repositories to prove mirror semantics (forced updates, pruning, hidden-ref exclusion, credential hygiene). Prefer real-git tests over subprocess mocks for anything that changes what is pushed or fetched.
+- GitLab API calls are tested with [`responses`](https://github.com/getsentry/responses); migration logic uses the in-memory fake in `tests/fake_gitlab.py`.
+- An autouse fixture in `tests/conftest.py` points `HOME`, the state file and the log file at a temporary directory, so tests never touch your real `~/.gitbit`.
 
 ## Code style
 

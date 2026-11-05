@@ -12,59 +12,80 @@ Security guarantees
       with shell=True. This prevents shell injection attacks even if a URL or
       path contains shell metacharacters.
 
-  Credential redaction
-      The redact_args parameter in _run_command() replaces specified argument
-      positions with '***' in debug log output. Use it for any argument that
-      may contain a token or password embedded in a URL.
+  No credentials in URLs
+      Tokens are supplied through an env-scoped credential helper (auth.py),
+      so URLs passed here are clean and nothing secret is stored in a mirror's
+      .git/config. As a backstop every message is passed through
+      redact.redact(), and redact_args masks given argument positions.
+
+  No interactive prompts
+      stdin is /dev/null, and auth.build_auth_env() sets GIT_TERMINAL_PROMPT=0
+      and SSH BatchMode, so a missing credential fails fast instead of hanging.
 
 Reliability guarantees
 ----------------------
   Retry with exponential backoff + jitter (_retryable_run)
-      Network operations (clone, fetch, push, LFS) go through _retryable_run(),
-      which retries GitOperationError up to 5 times. Wait time starts at 4s,
-      doubles each attempt up to 60s, with 0-3s random jitter to prevent
-      thundering-herd when many repos fail simultaneously.
+      Network operations (clone, fetch, push, LFS) retry GitOperationError up
+      to 5 times. Wait time starts at 4s, doubles each attempt up to 60s, with
+      0-3s random jitter to prevent thundering-herd when many repos fail.
 
-  Auth failure fast-fail
-      If git's stderr matches any pattern in _AUTH_FAILURE_PATTERNS, an AuthError
-      is raised instead of GitOperationError. The retry decorator only catches
-      GitOperationError, so auth failures propagate immediately without retrying.
-      This is intentional: a bad credential never succeeds on retry, and retrying
-      could trigger rate limits or temporary account locks.
+  Fast-fail for errors that never succeed on retry
+      AuthError (bad credentials), RemoteRejectedError (protected branch,
+      declined hook, hidden ref) and PrerequisiteError (git/git-lfs missing)
+      are siblings of GitOperationError, so the retry decorator ignores them.
+
+  Atomic clones
+      clone_mirror() clones into '<dir>.partial' and renames it into place only
+      after git succeeds. An interrupted clone never looks like a valid mirror.
 
   Disk space pre-flight
-      check_disk_space() is called before git clone --mirror. If the target
-      filesystem has less than MIN_FREE_GB free, a DiskSpaceError is raised
-      before any data transfer starts, preventing partial clones.
+      check_disk_space() is called before git clone --mirror.
 
-Public API (called by sync.py)
--------------------------------
-  clone_mirror()     — git clone --mirror
-  fetch_mirror()     — git remote update --prune
-  push_mirror()      — git push --prune refs/* (excludes GitLab hidden refs)
-  lfs_fetch_all()    — git lfs fetch --all
-  lfs_push_all()     — git lfs push --all
-  gc_mirror()        — git gc --auto (best-effort, non-fatal)
-  check_disk_space() — pre-flight disk space guard
-  lfs_available()    — probe whether git-lfs is installed
+Public API (called by sync.py / verify.py)
+-------------------------------------------
+  ensure_git_version() — require git >= MIN_GIT_VERSION
+  clone_mirror()       — git clone --mirror (atomic)
+  fetch_mirror()       — git fetch --prune origin '+refs/*:refs/*'
+  push_mirror()        — git push --prune '+refs/*:refs/*' minus excluded refs
+  ensure_lfs()         — require git-lfs
+  lfs_fetch_all()      — git lfs fetch --all origin
+  lfs_push_all()       — git lfs push --all <dest>
+  uses_lfs()           — detect LFS filters at branch/tag tips
+  ls_remote()          — refs advertised by a remote
+  local_refs()         — refs stored in a local mirror
+  fsck_mirror()        — git fsck --full --no-dangling
+  gc_mirror()          — git gc --auto (best-effort, non-fatal)
+  check_disk_space()   — pre-flight disk space guard
+  lfs_available()      — probe whether git-lfs is installed
 """
 from __future__ import annotations
 
 import logging
+import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any, Callable, Sequence, TypeVar
 
 from tenacity import (
+    Retrying,
     before_sleep_log,
-    retry,
     retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
     wait_random,
 )
 
-from .exceptions import AuthError, DiskSpaceError, GitOperationError
+from .config import DEFAULT_EXCLUDED_REFS
+from .exceptions import (
+    AuthError,
+    DiskSpaceError,
+    GitOperationError,
+    PrerequisiteError,
+    RemoteRejectedError,
+)
+from .redact import redact
 
 logger = logging.getLogger(__name__)
 
@@ -72,9 +93,20 @@ logger = logging.getLogger(__name__)
 # 1 GB is a conservative lower bound; real repositories vary widely in size.
 MIN_FREE_GB = 1.0
 
+# GIT_CONFIG_COUNT (used to pass the credential helper without touching any
+# config file) was added in git 2.31. Negative refspecs need 2.29.
+MIN_GIT_VERSION = (2, 31)
+
+# Refspec that maps every ref to the same name; '+' forces non-fast-forward
+# updates so the destination always ends up identical to the source.
+MIRROR_REFSPEC = "+refs/*:refs/*"
+
+# Suffix of the temporary directory a clone is written to before it is
+# renamed into place.
+PARTIAL_SUFFIX = ".partial"
+
 # Lowercase substrings matched against git's stderr to classify a failure as
 # an authentication error rather than a generic/transient git error.
-# Auth errors bypass retry logic — see _retryable_run() for details.
 _AUTH_FAILURE_PATTERNS = (
     "authentication failed",
     "permission denied (publickey",
@@ -87,6 +119,34 @@ _AUTH_FAILURE_PATTERNS = (
     "the requested url returned error: 403",
 )
 
+# Lowercase substrings that mean the remote received the push and refused it.
+# Retrying cannot change the outcome, so these fail immediately.
+_REJECTION_PATTERNS = (
+    "[remote rejected]",
+    "! [rejected]",
+    "pre-receive hook declined",
+    "deny updating a hidden ref",
+    "protected branch",
+    "lfs objects are missing",
+)
+
+_GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
+
+_RETRY_POLICY: dict[str, Any] = dict(
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=2, min=4, max=60) + wait_random(0, 3),
+    retry=retry_if_exception_type(GitOperationError),
+    before_sleep=before_sleep_log(logger, logging.WARNING),
+    reraise=True,
+)
+
+_T = TypeVar("_T")
+
+
+def _with_retry(fn: Callable[[], _T]) -> _T:
+    """Call fn under _RETRY_POLICY (retries GitOperationError only)."""
+    return Retrying(**_RETRY_POLICY)(fn)
+
 
 def _run_command(
     cmd: list[str],
@@ -96,47 +156,42 @@ def _run_command(
     timeout: int = 300,
     dry_run: bool = False,
     redact_args: set[int] | None = None,
+    check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a git command as a subprocess and return the completed result.
 
     This is the lowest-level command runner. All git calls in this module pass
     through here. It enforces the non-negotiable invariants:
 
-      - shell=False at all times.
-      - Sensitive argument values are replaced with '***' in log output.
+      - shell=False at all times; stdin is /dev/null.
+      - Sensitive values are masked in log output and exception messages.
       - In dry-run mode the command is logged but never executed.
-      - Non-zero exit codes raise AuthError (for auth failures) or
-        GitOperationError (for everything else).
+      - Non-zero exit codes raise AuthError (auth failures), RemoteRejectedError
+        (refused pushes) or GitOperationError (everything else).
       - Timeouts and missing executables are wrapped into GitOperationError.
 
     Args:
-        cmd:         The command and arguments as a list, e.g.
-                     ['git', 'clone', '--mirror', 'https://...', '/path/to/dir'].
-                     Never pass a single shell string.
-        cwd:         Working directory for the subprocess. Defaults to the
-                     current process working directory when None.
-        env:         Full environment dict for the subprocess. When None,
-                     the subprocess inherits the current process environment.
-                     Pass os.environ.copy() (possibly augmented by build_auth_env)
-                     to control the exact environment the git process sees.
+        cmd:         The command and arguments as a list. Never a shell string.
+        cwd:         Working directory for the subprocess.
+        env:         Full environment dict for the subprocess. When None, the
+                     subprocess inherits the current process environment.
         timeout:     Seconds to wait before killing the process and raising
                      GitOperationError. Defaults to 300 s (5 minutes).
         dry_run:     When True, log the command at INFO level and return a
                      synthetic success result without spawning a process.
-        redact_args: Set of zero-based argument indices to replace with '***'
-                     in log output. Use to prevent secrets (e.g. tokens embedded
-                     in URLs) from appearing in debug traces.
+        redact_args: Zero-based argument indices to replace with '***' in
+                     log output and error messages.
+        check:       When False, a non-zero exit code is returned to the
+                     caller instead of raising.
 
     Returns:
-        subprocess.CompletedProcess with stdout and stderr captured as decoded
-        strings (text=True).
+        subprocess.CompletedProcess with stdout and stderr as decoded strings.
 
     Raises:
-        AuthError:         If git exits non-zero and its stderr matches any
-                           pattern in _AUTH_FAILURE_PATTERNS.
-        GitOperationError: If git exits non-zero for any other reason, if the
-                           operation exceeds the timeout, or if the git
-                           executable is not found on PATH.
+        AuthError:           Non-zero exit and stderr matches an auth pattern.
+        RemoteRejectedError: Non-zero exit and the remote refused the push.
+        GitOperationError:   Any other non-zero exit, a timeout, or a missing
+                             executable.
     """
     # Build a display-safe copy of the command by masking sensitive argument
     # positions. This copy is only used for logging; the original cmd is passed
@@ -146,10 +201,11 @@ def _run_command(
         for i in redact_args:
             if i < len(display_cmd):
                 display_cmd[i] = "***"
-    logger.debug("Running: %s (cwd=%s)", " ".join(display_cmd), cwd)
+    display = redact(" ".join(display_cmd))
+    logger.debug("Running: %s (cwd=%s)", display, cwd)
 
     if dry_run:
-        logger.info("[DRY-RUN] Would run: %s", " ".join(display_cmd))
+        logger.info("[DRY-RUN] Would run: %s", display)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     try:
@@ -157,34 +213,57 @@ def _run_command(
             cmd,
             cwd=cwd,
             env=env,
-            capture_output=True,   # Capture stdout and stderr separately
-            text=True,             # Decode output as UTF-8 strings
+            stdin=subprocess.DEVNULL,  # Never let git read from the terminal
+            capture_output=True,       # Capture stdout and stderr separately
+            text=True,                 # Decode output as UTF-8 strings
+            errors="replace",          # Never crash on non-UTF-8 ref names/output
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as e:
-        raise GitOperationError(
-            f"Command timed out after {timeout}s: {' '.join(display_cmd)}"
-        ) from e
+        raise GitOperationError(f"Command timed out after {timeout}s: {display}") from e
     except FileNotFoundError as e:
         raise GitOperationError(f"Executable not found: {cmd[0]}") from e
 
-    if result.returncode != 0:
-        stderr_lower = result.stderr.lower()
-        # Check for auth patterns before raising the generic error. AuthError
-        # is a sibling of GitOperationError (not a subclass), so the tenacity
-        # retry decorator in _retryable_run() will NOT catch it — the error
-        # propagates immediately, skipping all retry attempts.
+    if result.returncode != 0 and check:
+        stderr = redact(result.stderr.strip())
+        stderr_lower = stderr.lower()
+        detail = f"(exit {result.returncode}): {display}\nstderr: {stderr}"
+        # AuthError and RemoteRejectedError are siblings of GitOperationError
+        # (not subclasses), so the retry policy does NOT catch them — they
+        # propagate immediately, skipping all retry attempts.
         if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
-            raise AuthError(
-                f"Authentication failed (exit {result.returncode}): {' '.join(display_cmd)}\n"
-                f"stderr: {result.stderr.strip()}"
-            )
-        raise GitOperationError(
-            f"Command failed (exit {result.returncode}): {' '.join(display_cmd)}\n"
-            f"stderr: {result.stderr.strip()}"
-        )
+            raise AuthError(f"Authentication failed {detail}")
+        if any(p in stderr_lower for p in _REJECTION_PATTERNS):
+            raise RemoteRejectedError(f"Remote rejected the push {detail}")
+        raise GitOperationError(f"Command failed {detail}")
 
     return result
+
+
+def git_version() -> tuple[int, int, int]:
+    """Return the installed git version as (major, minor, patch).
+
+    Raises:
+        PrerequisiteError: If git is missing or its version cannot be parsed.
+    """
+    try:
+        out = _run_command(["git", "--version"], timeout=30).stdout
+    except GitOperationError as e:
+        raise PrerequisiteError(f"git is not available: {e}") from e
+    m = _GIT_VERSION_RE.search(out)
+    if not m:
+        raise PrerequisiteError(f"Could not parse git version from: {out.strip()!r}")
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def ensure_git_version(minimum: tuple[int, int] = MIN_GIT_VERSION) -> None:
+    """Raise PrerequisiteError unless the installed git is at least `minimum`."""
+    found = git_version()
+    if found[:2] < minimum:
+        raise PrerequisiteError(
+            f"git {minimum[0]}.{minimum[1]} or later is required, found "
+            f"{'.'.join(map(str, found))}"
+        )
 
 
 def check_disk_space(path: str, min_gb: float = MIN_FREE_GB) -> None:
@@ -217,19 +296,32 @@ def check_disk_space(path: str, min_gb: float = MIN_FREE_GB) -> None:
 def lfs_available() -> bool:
     """Check whether git-lfs is installed and functional on this system.
 
-    Runs 'git lfs version' with a 10-second timeout and inspects the exit code.
-    Called as a guard before any LFS operation — if git-lfs is absent, LFS
-    steps are skipped with a warning rather than failing hard.
-
     Returns:
         True if 'git lfs version' exits 0. False if the command is not found,
         times out, or returns a non-zero exit code.
     """
     try:
-        result = subprocess.run(["git", "lfs", "version"], capture_output=True, timeout=10)
+        result = subprocess.run(
+            ["git", "lfs", "version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+        )
         return result.returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
+
+
+def ensure_lfs() -> None:
+    """Raise PrerequisiteError if git-lfs is not installed.
+
+    LFS steps must never be skipped silently: a mirror without its LFS objects
+    would be reported as successful while file contents are missing.
+    """
+    if not lfs_available():
+        raise PrerequisiteError(
+            "git-lfs is required for this repository (lfs=true) but is not installed"
+        )
 
 
 def _retryable_run(
@@ -243,11 +335,6 @@ def _retryable_run(
 ) -> subprocess.CompletedProcess[str]:
     """Wrap _run_command with tenacity retry logic for transient failures.
 
-    Uses tenacity to retry on GitOperationError up to 5 times. The wait
-    strategy combines exponential backoff (doubles from 4s to 60s) with
-    random jitter (0-3s) to avoid all workers retrying at the same moment
-    when a flaky remote affects multiple repos simultaneously.
-
     Retry schedule (approximate, before jitter):
       Attempt 1: immediate
       Attempt 2: ~4s wait
@@ -255,45 +342,21 @@ def _retryable_run(
       Attempt 4: ~16s wait
       Attempt 5: ~32s wait (capped at 60s)
 
-    AuthError is intentionally NOT in the retry condition. It is a sibling
-    class of GitOperationError, not a subclass, so tenacity's
-    retry_if_exception_type(GitOperationError) does not catch it. Auth failures
-    propagate immediately after the first attempt.
-
-    Args:
-        cmd:         The git command list to execute.
-        cwd:         Working directory for the subprocess.
-        env:         Subprocess environment dict.
-        timeout:     Maximum seconds per attempt.
-        dry_run:     When True, log without executing.
-        redact_args: Argument indices to mask in log output.
-
-    Returns:
-        subprocess.CompletedProcess on success (possibly after retries).
+    Only GitOperationError is retried. AuthError, RemoteRejectedError and
+    PrerequisiteError propagate immediately after the first attempt.
 
     Raises:
-        AuthError:         Immediately on the first auth failure.
+        AuthError / RemoteRejectedError: Immediately on the first occurrence.
         GitOperationError: After all 5 retry attempts have been exhausted.
     """
-
-    @retry(
-        stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=2, min=4, max=60) + wait_random(0, 3),
-        retry=retry_if_exception_type(GitOperationError),
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-    )
-    def _inner() -> subprocess.CompletedProcess[str]:
-        return _run_command(
-            cmd,
-            cwd=cwd,
-            env=env,
-            timeout=timeout,
-            dry_run=dry_run,
-            redact_args=redact_args,
-        )
-
-    return _inner()
+    return _with_retry(lambda: _run_command(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        dry_run=dry_run,
+        redact_args=redact_args,
+    ))
 
 
 def clone_mirror(
@@ -307,19 +370,13 @@ def clone_mirror(
     """Clone a remote repository as a bare mirror into a local directory.
 
     Performs a disk space pre-flight check, then runs:
-        git clone --mirror <src_url> <local_dir>
+        git clone --mirror <src_url> <local_dir>.partial
+    and renames '<local_dir>.partial' to local_dir once git succeeds.
 
-    The --mirror flag creates a bare clone and configures the remote so that
-    'git remote update' can later fetch all updated refs. Importantly, it
-    replicates every ref — branches, tags, notes, and replace refs — not just
-    the default branch. The resulting directory ends with '.git' by convention.
-
-    Args:
-        src_url:   Source repository URL (may contain injected HTTPS credentials).
-        local_dir: Absolute path for the new bare mirror directory.
-        env:       Subprocess environment dict (with GIT_SSH_COMMAND if using SSH).
-        timeout:   Maximum seconds before aborting with GitOperationError.
-        dry_run:   When True, log the command without executing it.
+    The --mirror flag creates a bare clone of every ref — branches, tags,
+    notes, replace refs and host-specific refs — not just the default branch.
+    Any '.partial' directory left by an interrupted earlier attempt is deleted
+    before each attempt, so a killed clone can always be retried.
 
     Raises:
         DiskSpaceError:    If free space at local_dir is below MIN_FREE_GB.
@@ -327,43 +384,57 @@ def clone_mirror(
         GitOperationError: If git clone fails after all retry attempts.
     """
     check_disk_space(local_dir, MIN_FREE_GB)
-    _retryable_run(
-        ["git", "clone", "--mirror", src_url, local_dir],
-        env=env,
-        timeout=timeout,
-        dry_run=dry_run,
-    )
+    partial = local_dir + PARTIAL_SUFFIX
+    cmd = ["git", "clone", "--mirror", src_url, partial]
+    if dry_run:
+        _run_command(cmd, env=env, timeout=timeout, dry_run=True)
+        return
+
+    def _attempt() -> None:
+        shutil.rmtree(partial, ignore_errors=True)
+        _run_command(cmd, env=env, timeout=timeout)
+
+    try:
+        _with_retry(_attempt)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    os.rename(partial, local_dir)
 
 
 def fetch_mirror(
     local_dir: str,
+    src_url: str,
     *,
     env: dict[str, str],
     timeout: int,
     dry_run: bool,
 ) -> None:
-    """Update an existing bare mirror by fetching all changes from the remote.
+    """Update an existing bare mirror with every ref from the source.
 
     Runs from within the mirror directory:
-        git remote update --prune
+        git remote set-url origin <src_url>
+        git fetch --prune origin '+refs/*:refs/*'
 
-    'git remote update' fetches all refs from all configured remotes (a mirror
-    clone has exactly one remote, 'origin'). The --prune flag removes any local
-    refs that no longer exist on the remote, keeping the mirror in sync with
-    branch deletions and tag removals on the source.
-
-    Args:
-        local_dir: Path to the existing bare mirror directory (.git directory).
-        env:       Subprocess environment dict (with GIT_SSH_COMMAND if using SSH).
-        timeout:   Maximum seconds before aborting with GitOperationError.
-        dry_run:   When True, log the command without executing it.
+    set-url keeps the mirror pointed at the URL currently in the config (and
+    replaces any credential-bearing URL written by older gitbit versions).
+    The forced refspec plus --prune makes every local ref — including tags —
+    exactly match the source: new refs are added, rewritten refs are updated,
+    deleted refs are removed.
 
     Raises:
         AuthError:         If git reports an authentication failure.
         GitOperationError: If the fetch fails after all retry attempts.
     """
+    _run_command(
+        ["git", "remote", "set-url", "origin", src_url],
+        cwd=local_dir,
+        env=env,
+        timeout=60,
+        dry_run=dry_run,
+    )
     _retryable_run(
-        ["git", "remote", "update", "--prune"],
+        ["git", "fetch", "--prune", "origin", MIRROR_REFSPEC],
         cwd=local_dir,
         env=env,
         timeout=timeout,
@@ -378,42 +449,30 @@ def push_mirror(
     env: dict[str, str],
     timeout: int,
     dry_run: bool,
+    exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
 ) -> None:
-    """Push all standard refs from a local mirror to a destination repository.
+    """Push every ref from a local mirror to a destination, forcing updates.
 
     Runs from within the mirror directory:
-        git push --prune <dest_url> refs/* ^refs/merge-requests/* \
-            ^refs/pipelines/* ^refs/environments/* ^refs/keep-around/*
+        git push --prune <dest_url> '+refs/*:refs/*' '^refs/merge-requests/*' ...
 
-    Uses explicit refspecs with negative exclusions (requires Git 2.29+) instead
-    of --mirror. This is functionally equivalent for standard ref namespaces but
-    skips GitLab-internal hidden refs (merge-requests, pipelines, environments,
-    keep-around) that GitLab rejects with "deny updating a hidden ref" when pushed
-    to a destination repository.
+    Equivalent to 'git push --mirror' except that refs matching exclude_refs
+    are neither pushed nor pruned. By default these are GitLab's internal
+    hidden namespaces, which GitLab rejects with "deny updating a hidden ref"
+    and manages itself on the destination. Negative refspecs need git 2.29+.
 
-    --prune ensures refs deleted on the source are also removed from the
-    destination, preserving the same deletion semantics as --mirror.
-
-    Args:
-        local_dir: Path to the local bare mirror directory.
-        dest_url:  Destination repository URL (may contain injected credentials).
-        env:       Subprocess environment dict (with GIT_SSH_COMMAND if using SSH).
-        timeout:   Maximum seconds before aborting with GitOperationError.
-        dry_run:   When True, log the command without executing it.
+    '+' forces non-fast-forward updates (history rewritten on the source) and
+    --prune deletes destination refs that no longer exist in the mirror, so the
+    destination ends up identical to the source.
 
     Raises:
-        AuthError:         If git reports an authentication failure.
-        GitOperationError: If git push fails after all retry attempts.
+        AuthError:           If git reports an authentication failure.
+        RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
+        GitOperationError:   If git push fails after all retry attempts.
     """
     _retryable_run(
-        [
-            "git", "push", "--prune", dest_url,
-            "refs/*",
-            "^refs/merge-requests/*",
-            "^refs/pipelines/*",
-            "^refs/environments/*",
-            "^refs/keep-around/*",
-        ],
+        ["git", "push", "--prune", dest_url, MIRROR_REFSPEC]
+        + [f"^{pattern}" for pattern in exclude_refs],
         cwd=local_dir,
         env=env,
         timeout=timeout,
@@ -428,34 +487,19 @@ def lfs_fetch_all(
     timeout: int,
     dry_run: bool,
 ) -> None:
-    """Download all Git LFS objects from the remote source into the local mirror.
+    """Download every Git LFS object referenced by any ref from the source.
 
     Runs from within the mirror directory:
-        git lfs fetch --all
-
-    The --all flag fetches every LFS object referenced by any ref in the
-    repository, not just objects reachable from HEAD. This is necessary for a
-    complete mirror that must be able to reconstruct any historical commit.
-
-    This function is a no-op with a WARNING log if git-lfs is not installed on
-    the system. The calling code (import_repo) only calls this when repo.lfs=True,
-    so users who do not use LFS never see this warning.
-
-    Args:
-        local_dir: Path to the local bare mirror directory.
-        env:       Subprocess environment dict (with GIT_SSH_COMMAND if using SSH).
-        timeout:   Maximum seconds before aborting with GitOperationError.
-        dry_run:   When True, log the command without executing it.
+        git lfs fetch --all origin
 
     Raises:
+        PrerequisiteError: If git-lfs is not installed.
         AuthError:         If git reports an authentication failure.
         GitOperationError: If the LFS fetch fails after all retry attempts.
     """
-    if not lfs_available():
-        logger.warning("git-lfs not found, skipping LFS fetch")
-        return
+    ensure_lfs()
     _retryable_run(
-        ["git", "lfs", "fetch", "--all"],
+        ["git", "lfs", "fetch", "--all", "origin"],
         cwd=local_dir,
         env=env,
         timeout=timeout,
@@ -471,32 +515,20 @@ def lfs_push_all(
     timeout: int,
     dry_run: bool,
 ) -> None:
-    """Push all Git LFS objects from the local mirror to a destination.
+    """Upload every Git LFS object in the local mirror to the destination.
 
     Runs from within the mirror directory:
         git lfs push --all <dest_url>
 
-    Transfers the binary content of every LFS object stored in the local
-    mirror's LFS cache to the destination's LFS server. This should be called
-    after push_mirror() so the destination already has the ref structure that
-    the LFS objects are associated with.
-
-    This function is a no-op with a WARNING log if git-lfs is not installed.
-
-    Args:
-        local_dir: Path to the local bare mirror directory.
-        dest_url:  Destination repository URL (may contain injected credentials).
-        env:       Subprocess environment dict (with GIT_SSH_COMMAND if using SSH).
-        timeout:   Maximum seconds before aborting with GitOperationError.
-        dry_run:   When True, log the command without executing it.
+    Must run BEFORE push_mirror(): GitLab rejects a ref push that references
+    LFS objects the server does not have yet ("LFS objects are missing").
 
     Raises:
+        PrerequisiteError: If git-lfs is not installed.
         AuthError:         If git reports an authentication failure.
         GitOperationError: If the LFS push fails after all retry attempts.
     """
-    if not lfs_available():
-        logger.warning("git-lfs not found, skipping LFS push")
-        return
+    ensure_lfs()
     _retryable_run(
         ["git", "lfs", "push", "--all", dest_url],
         cwd=local_dir,
@@ -506,24 +538,95 @@ def lfs_push_all(
     )
 
 
+def local_refs(local_dir: str) -> dict[str, str]:
+    """Return {refname: object id} for every ref stored in a local mirror."""
+    out = _run_command(
+        ["git", "for-each-ref", "--format=%(objectname) %(refname)"],
+        cwd=local_dir,
+        timeout=300,
+    ).stdout
+    refs: dict[str, str] = {}
+    for line in out.splitlines():
+        sha, _, name = line.partition(" ")
+        refs[name] = sha
+    return refs
+
+
+def ls_remote(url: str, *, env: dict[str, str], timeout: int) -> dict[str, str]:
+    """Return {refname: object id} for every ref a remote advertises.
+
+    Peeled tag entries ('refs/tags/x^{}') and the symbolic 'HEAD' entry are
+    left out, so the result is directly comparable with local_refs().
+    """
+    out = _retryable_run(["git", "ls-remote", url], env=env, timeout=timeout).stdout
+    refs: dict[str, str] = {}
+    for line in out.splitlines():
+        sha, _, name = line.partition("\t")
+        if name.startswith("refs/") and not name.endswith("^{}"):
+            refs[name] = sha
+    return refs
+
+
+def uses_lfs(local_dir: str) -> bool:
+    """Detect whether a mirror uses Git LFS at any branch or tag tip.
+
+    Searches every .gitattributes file at the tip of each branch and each tag
+    that points to a commit for a 'filter=lfs' attribute. This catches every
+    repository that currently tracks files with LFS; a repository that used
+    LFS only in old history is not detected (GitLab-side statistics cover that
+    case in the migrate workflow).
+    """
+    out = _run_command(
+        [
+            "git", "for-each-ref",
+            "--format=%(objectname) %(objecttype) %(*objecttype)",
+            "refs/heads", "refs/tags",
+        ],
+        cwd=local_dir,
+        timeout=300,
+    ).stdout
+    tips = sorted({
+        parts[0]
+        for parts in (line.split(" ") for line in out.splitlines())
+        if "commit" in parts[1:]
+    })
+    # Search in chunks to stay well below OS argument-length limits.
+    for i in range(0, len(tips), 200):
+        result = _run_command(
+            ["git", "grep", "-q", "-I", "-e", "filter=lfs", *tips[i:i + 200],
+             "--", ".gitattributes", ":(glob)**/.gitattributes"],
+            cwd=local_dir,
+            timeout=300,
+            check=False,
+        )
+        if result.returncode == 0:
+            return True
+        if result.returncode != 1:  # 1 = no match; anything else is an error
+            raise GitOperationError(
+                f"git grep failed (exit {result.returncode}): {redact(result.stderr.strip())}"
+            )
+    return False
+
+
+def fsck_mirror(local_dir: str, *, timeout: int) -> None:
+    """Verify the integrity of every object in a local mirror.
+
+    Runs: git fsck --full --no-dangling
+
+    Raises:
+        GitOperationError: If git reports corrupt or missing objects.
+    """
+    _run_command(["git", "fsck", "--full", "--no-dangling"], cwd=local_dir, timeout=timeout)
+
+
 def gc_mirror(local_dir: str, *, timeout: int = 120) -> None:
     """Run garbage collection on a local mirror to reclaim disk space.
 
     Runs from within the mirror directory:
         git gc --auto
 
-    The --auto flag instructs git to only run full GC if internal heuristics
-    determine the repository has accumulated enough loose objects or packfiles
-    to warrant it. This makes the call cheap when run frequently (e.g. after
-    every sync) and effective when the repo genuinely needs compaction.
-
     Failures are caught, logged at WARNING level, and silently swallowed. GC
     is a housekeeping step; its failure must never abort or fail a sync pipeline.
-
-    Args:
-        local_dir: Path to the local bare mirror directory.
-        timeout:   Maximum seconds before giving up. Defaults to 120 seconds.
-                   GC is not retried — a single best-effort attempt is made.
     """
     try:
         _run_command(["git", "gc", "--auto"], cwd=local_dir, timeout=timeout)

@@ -1,0 +1,277 @@
+"""Tests for gitbit.gitlab_api (HTTP mocked with `responses`)."""
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import requests
+import responses
+
+from gitbit.exceptions import GitLabAPIError
+from gitbit.gitlab_api import GitLabClient, Version, client_for
+
+BASE = "https://gl.example.com"
+API = f"{BASE}/api/v4"
+
+
+@pytest.fixture()
+def sleeps() -> list:
+    return []
+
+
+@pytest.fixture()
+def client(sleeps: list) -> GitLabClient:
+    return GitLabClient(BASE + "/", "glpat-api-token-xyz", sleep=sleeps.append)
+
+
+class TestVersion:
+    @pytest.mark.parametrize("text, expected", [
+        ("13.12.15", Version(13, 12, 15)),
+        ("16.8.1-ee", Version(16, 8, 1)),
+        ("17.0", Version(17, 0, 0)),
+    ])
+    def test_parse(self, text: str, expected: Version) -> None:
+        assert Version.parse(text) == expected
+
+    def test_parse_invalid(self) -> None:
+        with pytest.raises(GitLabAPIError, match="Unrecognised"):
+            Version.parse("unknown")
+
+    def test_ordering_and_str(self) -> None:
+        assert Version(13, 12, 15) < Version(14, 0, 0)
+        assert str(Version(16, 8, 1)) == "16.8.1"
+
+
+class TestTransport:
+    @responses.activate
+    def test_sends_private_token_header(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/version", json={"version": "16.8.1-ee"})
+        assert client.version() == Version(16, 8, 1)
+        assert client.raw_version() == "16.8.1-ee"
+        assert responses.calls[0].request.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
+
+    def test_tls_verification_settings(self) -> None:
+        assert GitLabClient(BASE, "tok-1234")._session.verify is True
+        assert GitLabClient(BASE, "tok-1234", ca_bundle="/ca.pem")._session.verify == "/ca.pem"
+
+    @responses.activate
+    def test_get_retries_5xx_then_succeeds(self, client: GitLabClient, sleeps: list) -> None:
+        responses.get(f"{API}/user", status=503)
+        responses.get(f"{API}/user", status=502)
+        responses.get(f"{API}/user", json={"username": "root", "is_admin": True})
+        assert client.current_user()["is_admin"] is True
+        assert sleeps == [2, 4]
+
+    @responses.activate
+    def test_retry_after_header_is_honoured(self, client: GitLabClient, sleeps: list) -> None:
+        responses.get(f"{API}/user", status=429, headers={"Retry-After": "17"})
+        responses.get(f"{API}/user", json={})
+        client.current_user()
+        assert sleeps == [17]
+
+    @responses.activate
+    def test_get_gives_up_after_max_attempts(self, client: GitLabClient, sleeps: list) -> None:
+        responses.get(f"{API}/user", status=500)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert exc.value.status == 500
+        assert len(responses.calls) == 6
+
+    @responses.activate
+    def test_post_not_retried_on_5xx(self, client: GitLabClient) -> None:
+        responses.post(f"{API}/projects/5/export", status=500)
+        with pytest.raises(GitLabAPIError):
+            client.schedule_export(5)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_post_retried_on_429(self, client: GitLabClient) -> None:
+        responses.post(f"{API}/projects/5/export", status=429)
+        responses.post(f"{API}/projects/5/export", status=202)
+        client.schedule_export(5)
+        assert len(responses.calls) == 2
+
+    @responses.activate
+    def test_connection_error_retried_for_get_only(
+        self, client: GitLabClient, sleeps: list
+    ) -> None:
+        responses.get(f"{API}/user", body=requests.ConnectionError("reset"))
+        responses.get(f"{API}/user", json={"username": "u"})
+        assert client.current_user()["username"] == "u"
+        responses.post(f"{API}/projects/1/export", body=requests.ConnectionError("reset"))
+        with pytest.raises(GitLabAPIError, match="failed"):
+            client.schedule_export(1)
+
+    @responses.activate
+    def test_error_message_redacts_token(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=401, body="bad token glpat-api-token-xyz")
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert "glpat-api-token-xyz" not in str(exc.value)
+        assert exc.value.status == 401
+
+    @responses.activate
+    def test_not_found_returns_none(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/projects/g%2Fsub%2Fapp", status=404)
+        assert client.project("g/sub/app") is None
+
+    @responses.activate
+    def test_project_with_statistics(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/projects/g%2Fapp", json={"id": 3})
+        assert client.project("g/app", statistics=True) == {"id": 3}
+        assert "statistics=true" in responses.calls[0].request.url
+
+    @responses.activate
+    def test_namespace_and_settings(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/namespaces/g%2Fsub", json={"id": 9})
+        responses.get(f"{API}/application/settings", json={"import_sources": []})
+        assert client.namespace("g/sub") == {"id": 9}
+        assert client.app_settings() == {"import_sources": []}
+
+
+class TestPagination:
+    @responses.activate
+    def test_paginate_follows_next_page(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": "2"})
+        responses.get(f"{API}/users", json=[{"id": 2}], headers={"X-Next-Page": ""})
+        assert [u["id"] for u in client.users()] == [1, 2]
+        assert "page=2" in responses.calls[1].request.url
+
+    @responses.activate
+    def test_count_uses_x_total(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/projects/1/issues", json=[{}], headers={"X-Total": "1234"})
+        assert client.count("/projects/1/issues", {"state": "all"}) == 1234
+        assert "per_page=1" in responses.calls[0].request.url
+
+    @responses.activate
+    def test_count_without_x_total_pages_through(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/projects/1/issues", json=[{}])  # probe, no X-Total
+        responses.get(f"{API}/projects/1/issues", json=[{}] * 100, headers={"X-Next-Page": "2"})
+        responses.get(f"{API}/projects/1/issues", json=[{}] * 7)
+        assert client.count("/projects/1/issues") == 107
+
+    @responses.activate
+    def test_count_missing_endpoint_is_none(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/projects/1/secure_files", status=404)
+        assert client.count("/projects/1/secure_files") is None
+
+
+class TestExport:
+    @responses.activate
+    def test_schedule_returns_server_time(self, client: GitLabClient) -> None:
+        responses.post(
+            f"{API}/projects/7/export", status=202,
+            headers={"Date": "Wed, 29 Oct 2026 10:00:00 GMT"},
+        )
+        assert client.schedule_export(7) == 1793268000.0
+
+    @responses.activate
+    def test_schedule_without_date(self, client: GitLabClient) -> None:
+        responses.post(f"{API}/projects/7/export", status=202)
+        # `responses` adds no Date header unless asked.
+        assert client.schedule_export(7) is None
+
+    @responses.activate
+    def test_export_status(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/projects/7/export", json={"export_status": "started"})
+        assert client.export_status(7) == "started"
+
+    @responses.activate
+    def test_download_streams_to_file(self, client: GitLabClient, tmp_path: Path) -> None:
+        body = b"x" * 10_000
+        responses.get(f"{API}/projects/7/export/download", body=body,
+                      headers={"Content-Length": str(len(body))})
+        dest = tmp_path / "a.tar.gz"
+        assert client.download_export(7, str(dest)) == len(body)
+        assert dest.read_bytes() == body
+        assert not (tmp_path / "a.tar.gz.part").exists()
+
+    @responses.activate
+    def test_truncated_download_rejected(self, client: GitLabClient, tmp_path: Path) -> None:
+        responses.get(f"{API}/projects/7/export/download", body=b"abc",
+                      headers={"Content-Length": "999"}, auto_calculate_content_length=False)
+        dest = tmp_path / "a.tar.gz"
+        with pytest.raises(GitLabAPIError, match="download failed"):
+            client.download_export(7, str(dest))
+        assert not dest.exists()
+        assert not (tmp_path / "a.tar.gz.part").exists()
+
+    @responses.activate
+    def test_short_body_rejected_by_length_check(
+        self, client: GitLabClient, tmp_path: Path, mocker
+    ) -> None:
+        responses.get(f"{API}/projects/7/export/download", body=b"abc",
+                      headers={"Content-Length": "3"})
+        # Simulate a transport that silently stops early.
+        mocker.patch.object(requests.Response, "iter_content", return_value=iter([b"ab"]))
+        dest = tmp_path / "a.tar.gz"
+        with pytest.raises(GitLabAPIError, match="truncated: got 2 of 3"):
+            client.download_export(7, str(dest))
+        assert not dest.exists()
+        assert not (tmp_path / "a.tar.gz.part").exists()
+
+    @responses.activate
+    def test_write_error_raises(self, client: GitLabClient, tmp_path: Path) -> None:
+        responses.get(f"{API}/projects/7/export/download", body=b"abc")
+        with pytest.raises(GitLabAPIError, match="download failed"):
+            client.download_export(7, str(tmp_path / "missing-dir" / "a.tar.gz"))
+
+
+class TestImport:
+    def _archive(self, tmp_path: Path) -> str:
+        p = tmp_path / "export.tar.gz"
+        p.write_bytes(b"archive-bytes")
+        return str(p)
+
+    @pytest.mark.parametrize("version, field", [
+        (Version(16, 11, 0), "namespace"),
+        (Version(18, 7, 0), "namespace_path"),
+    ])
+    @responses.activate
+    def test_upload_fields(
+        self, client: GitLabClient, tmp_path: Path, version: Version, field: str
+    ) -> None:
+        responses.post(f"{API}/projects/import", status=201, json={"id": 42})
+        result = client.import_project(
+            self._archive(tmp_path), namespace="g/sub", path="app", name="App",
+            overwrite=True, server_version=version,
+        )
+        assert result == {"id": 42}
+        req = responses.calls[0].request
+        body = req.body.read() if hasattr(req.body, "read") else req.body
+        body = body if isinstance(body, bytes) else body.to_string()
+        assert f'name="{field}"'.encode() in body
+        assert b"g/sub" in body
+        assert b'name="overwrite"\r\n\r\ntrue' in body
+        assert b"archive-bytes" in body
+
+    @responses.activate
+    def test_upload_retried_on_429_with_fresh_body(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        responses.post(f"{API}/projects/import", status=429)
+        responses.post(f"{API}/projects/import", status=201, json={"id": 1})
+        client.import_project(
+            self._archive(tmp_path), namespace="g", path="a", name="a",
+            overwrite=False, server_version=Version(16, 0),
+        )
+        assert len(responses.calls) == 2
+
+    @responses.activate
+    def test_import_status(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/projects/42/import", json={"import_status": "finished"})
+        assert client.import_status(42)["import_status"] == "finished"
+
+
+class TestClientFor:
+    def test_missing_token_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("NOPE", raising=False)
+        with pytest.raises(GitLabAPIError, match="NOPE"):
+            client_for(SimpleNamespace(url=BASE, token_env="NOPE", ca_bundle=None))
+
+    def test_builds_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TOK", "glpat-client-for")
+        c = client_for(SimpleNamespace(url=BASE, token_env="TOK", ca_bundle="/ca.pem"))
+        assert c.api == API
+        assert c._session.verify == "/ca.pem"

@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+from gitbit import __version__
+
 PROJECT_ROOT = Path(__file__).parent.parent
 
 
@@ -35,5 +37,4 @@ class TestModuleEntryPoint:
             cwd=PROJECT_ROOT,
         )
         assert result.returncode == 0
-        # version string appears somewhere (stdout or stderr)
-        assert "0.3" in result.stdout or "0.3" in result.stderr
+        assert __version__ in result.stdout + result.stderr

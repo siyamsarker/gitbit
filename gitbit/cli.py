@@ -14,6 +14,9 @@ Command overview
   validate    Check the config file offline — no network, no git calls.
   status      Show local mirror state (size, last-modified) — no network.
   logs        View and filter the persistent activity log.
+  preflight   Read-only GitLab migration checks (versions, admin, settings, data).
+  migrate     GitLab → GitLab project migration (export/import + git parity + verify).
+  verify      Compare migrated projects SHA by SHA and by GitLab data counts.
 
 Architecture notes
 ------------------
@@ -35,6 +38,7 @@ Architecture notes
 """
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
@@ -43,14 +47,47 @@ import time
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Any, Callable, Protocol, TypeVar, cast
 
 import click
+from pydantic import ValidationError
 
 from . import __version__
-from .config import RepoConfig, load_config, validate_config
+from . import git_ops
+from .config import (
+    Config,
+    MigrationConfig,
+    MigrationProject,
+    RepoConfig,
+    load_config,
+    load_migration_config,
+    validate_config,
+)
 from .exceptions import GitMirrorError
+from .lock import run_lock
+from .migrate import MigrationContext, build_context, migrate_project, verify_project
+from .preflight import Finding, run_preflight
+from .redact import RedactingFilter
 from .state import STATE_FILE, get_failed_repos, load_state, record_results, save_state
-from .sync import export_repo, get_repo_status, import_repo, print_summary, run_parallel, sync_repo
+from .verify import Check, VerifyReport, write_report
+from .sync import (
+    RepoResult,
+    export_repo,
+    get_repo_status,
+    import_repo,
+    print_summary,
+    run_parallel,
+    sync_repo,
+)
+
+
+class _HasName(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+# Anything selectable by name: RepoConfig or MigrationProject.
+_Named = TypeVar("_Named", bound=_HasName)
 
 
 # Shared Click context settings: support both -h and --help, and allow longer
@@ -83,6 +120,14 @@ _LEVEL_VALUES: dict[str, int] = {
 }
 
 
+class _PrivateRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that creates log files readable by the owner only (0600)."""
+
+    def _open(self) -> io.TextIOWrapper:
+        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        return cast(io.TextIOWrapper, os.fdopen(fd, self.mode, encoding=self.encoding))
+
+
 class _CommandFilter(logging.Filter):
     """Inject the active command name into every log record for the file handler."""
 
@@ -91,7 +136,7 @@ class _CommandFilter(logging.Filter):
         self._command = command
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.command = self._command  # type: ignore[attr-defined]
+        record.command = self._command
         return True
 
 
@@ -118,7 +163,7 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
     ))
 
     _LOG_DIR.mkdir(parents=True, exist_ok=True)
-    file_handler = RotatingFileHandler(
+    file_handler = _PrivateRotatingFileHandler(
         _LOG_FILE,
         maxBytes=_LOG_MAX_BYTES,
         backupCount=_LOG_BACKUP_COUNT,
@@ -136,6 +181,10 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
     # callHandlers(). Attaching to the handler ensures _CommandFilter.filter()
     # is called for every record the handler processes, regardless of origin.
     file_handler.addFilter(_CommandFilter(command))
+
+    # Backstop: mask every registered secret (tokens) in both outputs.
+    console_handler.addFilter(RedactingFilter())
+    file_handler.addFilter(RedactingFilter())
 
     root = logging.getLogger()
     root.setLevel(level)
@@ -198,6 +247,11 @@ class _GitbitGroup(click.Group):
             "",
             section("Single Repository"),
             cmd_row("sync",       short("sync")),
+            "",
+            section("GitLab Migration"),
+            cmd_row("preflight",  short("preflight")),
+            cmd_row("migrate",    short("migrate")),
+            cmd_row("verify",     short("verify")),
             "",
             section("Inspect & Verify"),
             cmd_row("validate",   short("validate")),
@@ -329,12 +383,12 @@ def _format_sync_age(iso_str: str | None) -> str:
 
 
 def _select_repos(
-    repos: list[RepoConfig],
+    repos: list[_Named],
     only: tuple[str, ...],
     exclude: tuple[str, ...],
     retry_failed: bool,
-    state: dict,
-) -> list[RepoConfig] | None:
+    state: dict[str, Any],
+) -> list[_Named] | None:
     """Filter the repo list according to --only, --exclude, and --retry-failed.
 
     Validates mutual exclusivity of the flags and that named repos exist in the
@@ -412,6 +466,95 @@ def _select_repos(
     return repos
 
 
+def _run_batch(
+    command: str,
+    operation: Callable[..., RepoResult],
+    config_path: str,
+    dry_run: bool,
+    parallel: int | None,
+    timeout: int | None,
+    verbose: bool,
+    only: tuple[str, ...],
+    exclude: tuple[str, ...],
+    fail_fast: bool,
+    retry_failed: bool,
+) -> None:
+    """Shared body of sync-all, import-all and export-all.
+
+    Loads the config, takes the mirrors_dir run lock, checks the git version,
+    selects repos (--only/--exclude/--retry-failed), runs `operation` on them
+    in parallel, prints the summary, records state, and exits 1 if any repo
+    failed so the caller (cron, CI, etc.) can detect errors.
+    """
+    _setup_logging(verbose, command)
+    try:
+        cfg = load_config(config_path)
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+    try:
+        git_ops.ensure_git_version()
+        # Hold the lock for the whole run, including the state read/write, so
+        # two concurrent runs can neither race on mirrors nor clobber state.
+        with run_lock(cfg.global_config.mirrors_dir):
+            results = _run_selected(
+                command, operation, cfg, dry_run, parallel, timeout,
+                only, exclude, fail_fast, retry_failed,
+            )
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+    if any(not r.success for r in results):
+        sys.exit(1)
+
+
+def _run_selected(
+    command: str,
+    operation: Callable[..., RepoResult],
+    cfg: Config,
+    dry_run: bool,
+    parallel: int | None,
+    timeout: int | None,
+    only: tuple[str, ...],
+    exclude: tuple[str, ...],
+    fail_fast: bool,
+    retry_failed: bool,
+) -> list[RepoResult]:
+    """Select repos, run the batch and persist results. Exits on bad selection."""
+    state = load_state(STATE_FILE)
+    selected = _select_repos(cfg.repos, only, exclude, retry_failed, state)
+    if selected is None:
+        sys.exit(1)
+    if not selected:
+        sys.exit(0)
+
+    # CLI flags override config values when provided; fall back to config defaults.
+    workers = parallel or cfg.global_config.parallel
+    secs = timeout or cfg.global_config.timeout
+    # import_repo never pushes, so it takes no exclude_refs.
+    extra = (
+        {} if operation is import_repo
+        else {"exclude_refs": cfg.global_config.exclude_refs}
+    )
+
+    results = run_parallel(
+        operation,
+        selected,
+        cfg.global_config.mirrors_dir,
+        workers=workers,
+        timeout=secs,
+        dry_run=dry_run,
+        fail_fast=fail_fast,
+        extra_kwargs=extra,
+    )
+    print_summary(results)
+    record_results(state, results, command)
+    save_state(state, STATE_FILE)
+    return results
+
+
 # ---------------------------------------------------------------------------
 # sync-all
 # ---------------------------------------------------------------------------
@@ -444,46 +587,17 @@ def sync_all(
     For each repository defined in the config file:
       1. Clone the source (or fetch updates if already cloned).
       2. Optionally fetch all Git LFS objects.
-      3. Push all refs to the destination using --mirror.
+      3. Push LFS objects (if enabled), then force-push every ref to the
+         destination, pruning deleted refs. GitLab hidden refs are skipped.
 
     Repositories are processed in parallel up to the --parallel limit.
     Failed repositories are reported in the summary but do not stop others
     unless --fail-fast is set.
     """
-    _setup_logging(verbose, "sync-all")
-    try:
-        cfg = load_config(config_path)
-    except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-
-    state = load_state()
-    selected = _select_repos(cfg.repos, only, exclude, retry_failed, state)
-    if selected is None:
-        sys.exit(1)
-    if not selected:
-        sys.exit(0)
-
-    # CLI flags override config values when provided; fall back to config defaults.
-    workers = parallel or cfg.global_config.parallel
-    secs = timeout or cfg.global_config.timeout
-
-    results = run_parallel(
-        sync_repo,
-        selected,
-        cfg.global_config.mirrors_dir,
-        workers=workers,
-        timeout=secs,
-        dry_run=dry_run,
-        fail_fast=fail_fast,
+    _run_batch(
+        "sync-all", sync_repo, config_path, dry_run, parallel, timeout, verbose,
+        only, exclude, fail_fast, retry_failed,
     )
-    print_summary(results)
-    record_results(state, results, "sync-all")
-    save_state(state)
-
-    # Exit 1 if any repo failed so the caller (cron, CI, etc.) can detect errors.
-    if any(not r.success for r in results):
-        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -522,38 +636,10 @@ def import_all(
     Does NOT push to destinations. Use 'export-all' as a follow-up step,
     or use 'sync-all' to do both in one command.
     """
-    _setup_logging(verbose, "import-all")
-    try:
-        cfg = load_config(config_path)
-    except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-
-    state = load_state()
-    selected = _select_repos(cfg.repos, only, exclude, retry_failed, state)
-    if selected is None:
-        sys.exit(1)
-    if not selected:
-        sys.exit(0)
-
-    workers = parallel or cfg.global_config.parallel
-    secs = timeout or cfg.global_config.timeout
-
-    results = run_parallel(
-        import_repo,
-        selected,
-        cfg.global_config.mirrors_dir,
-        workers=workers,
-        timeout=secs,
-        dry_run=dry_run,
-        fail_fast=fail_fast,
+    _run_batch(
+        "import-all", import_repo, config_path, dry_run, parallel, timeout, verbose,
+        only, exclude, fail_fast, retry_failed,
     )
-    print_summary(results)
-    record_results(state, results, "import-all")
-    save_state(state)
-
-    if any(not r.success for r in results):
-        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -585,44 +671,17 @@ def export_all(
     """Push all local mirrors to their configured destinations.
 
     \b
-    Pushes every ref from the local mirror to the destination using
-    git push --mirror. Does NOT fetch from sources first.
+    Force-pushes every ref from the local mirror to the destination and
+    prunes refs deleted at the source (GitLab hidden refs are skipped).
+    Does NOT fetch from sources first.
 
     Requires local mirrors to exist — run 'import-all' beforehand,
     or use 'sync-all' to fetch and push in a single step.
     """
-    _setup_logging(verbose, "export-all")
-    try:
-        cfg = load_config(config_path)
-    except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-
-    state = load_state()
-    selected = _select_repos(cfg.repos, only, exclude, retry_failed, state)
-    if selected is None:
-        sys.exit(1)
-    if not selected:
-        sys.exit(0)
-
-    workers = parallel or cfg.global_config.parallel
-    secs = timeout or cfg.global_config.timeout
-
-    results = run_parallel(
-        export_repo,
-        selected,
-        cfg.global_config.mirrors_dir,
-        workers=workers,
-        timeout=secs,
-        dry_run=dry_run,
-        fail_fast=fail_fast,
+    _run_batch(
+        "export-all", export_repo, config_path, dry_run, parallel, timeout, verbose,
+        only, exclude, fail_fast, retry_failed,
     )
-    print_summary(results)
-    record_results(state, results, "export-all")
-    save_state(state)
-
-    if any(not r.success for r in results):
-        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -692,13 +751,246 @@ def sync_single(
 
     # Build a minimal RepoConfig with no auth block — credentials come from
     # the ambient SSH agent or environment, which git uses by default.
-    repo = RepoConfig(name=name, source=source, dest=dest, lfs=lfs)
-    result = sync_repo(repo, mirrors_dir, timeout=secs, dry_run=dry_run)
+    try:
+        repo = RepoConfig(name=name, source=source, dest=dest, lfs=lfs)
+    except ValidationError as e:
+        click.echo(f"Error: {e.errors()[0]['msg']}", err=True)
+        sys.exit(1)
+
+    try:
+        git_ops.ensure_git_version()
+        with run_lock(mirrors_dir):
+            result = sync_repo(repo, mirrors_dir, timeout=secs, dry_run=dry_run)
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
 
     if result.success:
         click.echo(f"Success: {result.message}")
     else:
         click.echo(f"Failed: {result.message}", err=True)
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# GitLab migration: preflight / migrate / verify
+# ---------------------------------------------------------------------------
+
+_force_overwrite_option = click.option(
+    "--force-overwrite",
+    is_flag=True,
+    default=False,
+    help=(
+        "Allow overwriting destination projects that already contain data. "
+        "Their existing data is DESTROYED."
+    ),
+)
+
+
+def _load_migration(
+    config_path: str, force_overwrite: bool
+) -> tuple[MigrationConfig, MigrationContext]:
+    """Load migrate.json and connect to both servers; exit 1 on any error."""
+    try:
+        cfg = load_migration_config(config_path)
+        return cfg, build_context(cfg, force_overwrite=force_overwrite)
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+
+def _project_names(values: tuple[str, ...]) -> tuple[str, ...]:
+    """Accept 'group/sub/app' as well as the internal 'group__sub__app' name."""
+    return tuple(v.strip("/").replace("/", "__") for v in values)
+
+
+def _print_findings(findings: list[Finding]) -> int:
+    """Print pre-flight findings grouped by scope; return the number of errors."""
+    tags = {"error": "[error]", "warning": "[warn] ", "info": "[info] "}
+    scope = None
+    for f in findings:
+        if f.scope != scope:
+            scope = f.scope
+            click.echo(f"\n  {scope}")
+        click.echo(f"    {tags[f.level]}  {f.message}")
+    errors = sum(1 for f in findings if f.level == "error")
+    warnings = sum(1 for f in findings if f.level == "warning")
+    click.echo(f"\n  {errors} error(s), {warnings} warning(s)")
+    return errors
+
+
+def _preflight_or_exit(ctx: MigrationContext, projects: list[MigrationProject]) -> None:
+    """Run preflight, print the findings, and exit 1 if any error was found."""
+    try:
+        findings = run_preflight(ctx, projects)
+    except GitMirrorError as e:
+        click.echo(f"Error: pre-flight could not complete: {e}", err=True)
+        sys.exit(1)
+    if _print_findings(findings):
+        click.echo("Pre-flight found blocking errors; nothing was changed.", err=True)
+        sys.exit(1)
+
+
+@main.command("preflight")
+@_config_option
+@_verbose_option
+@_only_option
+@_exclude_option
+@_force_overwrite_option
+def preflight_cmd(
+    config_path: str,
+    verbose: bool,
+    only: tuple[str, ...],
+    exclude: tuple[str, ...],
+    force_overwrite: bool,
+) -> None:
+    """Check a GitLab migration without changing anything.
+
+    \b
+    Verifies server versions and export/import compatibility, admin tokens,
+    export/import settings, local git and git-lfs, disk space, each source
+    project and destination path, LFS usage, data GitLab does not export,
+    and members whose contributions will not map to the same user.
+    Exits 1 if anything would block 'gitbit migrate'.
+    """
+    _setup_logging(verbose, "preflight")
+    cfg, ctx = _load_migration(config_path, force_overwrite)
+    selected = _select_repos(
+        cfg.projects, _project_names(only), _project_names(exclude), False, {}
+    )
+    if selected is None:
+        sys.exit(1)
+    click.echo(f"Pre-flight for {len(selected)} project(s) from {config_path}")
+    _preflight_or_exit(ctx, selected)
+    click.echo("Pre-flight passed.")
+
+
+@main.command("migrate")
+@_config_option
+@_dry_run_option
+@_parallel_option
+@_verbose_option
+@_only_option
+@_exclude_option
+@_fail_fast_option
+@_retry_failed_option
+@_force_overwrite_option
+@click.option("--yes", "-y", is_flag=True, default=False, help="Do not ask for confirmation.")
+def migrate_cmd(
+    config_path: str,
+    dry_run: bool,
+    parallel: int | None,
+    verbose: bool,
+    only: tuple[str, ...],
+    exclude: tuple[str, ...],
+    fail_fast: bool,
+    retry_failed: bool,
+    force_overwrite: bool,
+    yes: bool,
+) -> None:
+    """Migrate GitLab projects with all their data to another GitLab.
+
+    \b
+    Runs pre-flight first and stops on any error. Then, per project:
+      export -> download + integrity check -> import (overwrite=true)
+      -> git parity sync (repo + wiki, LFS) -> verify -> freeze check.
+    The source must be frozen (no pushes or edits) while this runs.
+    """
+    _setup_logging(verbose, "migrate")
+    cfg, ctx = _load_migration(config_path, force_overwrite)
+    work_dir = cfg.global_config.work_dir
+    try:
+        with run_lock(work_dir):
+            state = load_state(STATE_FILE)
+            selected = _select_repos(
+                cfg.projects, _project_names(only), _project_names(exclude), retry_failed, state
+            )
+            if selected is None:
+                sys.exit(1)
+            if not selected:
+                sys.exit(0)
+            _preflight_or_exit(ctx, selected)
+            if not dry_run and not yes:
+                click.confirm(
+                    f"\nMigrate {len(selected)} project(s) from {cfg.gitlab.source.url} to "
+                    f"{cfg.gitlab.dest.url}? Destination projects at the same paths are "
+                    "overwritten, and the source must be frozen",
+                    abort=True,
+                )
+            results = run_parallel(
+                migrate_project,
+                selected,
+                cfg.global_config.mirrors_dir,
+                workers=parallel or cfg.global_config.parallel,
+                timeout=cfg.global_config.timeout,
+                dry_run=dry_run,
+                fail_fast=fail_fast,
+                extra_kwargs={"ctx": ctx},
+            )
+            print_summary(results)
+            if not dry_run:
+                record_results(state, results, "migrate")
+                save_state(state, STATE_FILE)
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    if not dry_run:
+        click.echo(f"Reports and export archives: {work_dir}")
+    if any(not r.success for r in results):
+        sys.exit(1)
+
+
+@main.command("verify")
+@_config_option
+@_verbose_option
+@_only_option
+@_exclude_option
+@click.option(
+    "--report",
+    "report_path",
+    default=None,
+    metavar="FILE",
+    help="Write the JSON report here (default: <work_dir>/reports/verify-<time>.json).",
+)
+def verify_cmd(
+    config_path: str,
+    verbose: bool,
+    only: tuple[str, ...],
+    exclude: tuple[str, ...],
+    report_path: str | None,
+) -> None:
+    """Verify migrated projects SHA by SHA and by GitLab data counts.
+
+    \b
+    Read-only. Compares source and destination branches, tags and all other
+    refs (repo and wiki), default branch, name, description, issue / merge
+    request / release / snippet / wiki page counts, labels and milestones,
+    and runs git fsck on local mirrors. Exits 1 on any mismatch.
+    """
+    _setup_logging(verbose, "verify")
+    cfg, ctx = _load_migration(config_path, False)
+    selected = _select_repos(
+        cfg.projects, _project_names(only), _project_names(exclude), False, {}
+    )
+    if selected is None:
+        sys.exit(1)
+    reports: list[VerifyReport] = []
+    for project in selected:
+        try:
+            report = verify_project(ctx, project)
+        except GitMirrorError as e:
+            report = VerifyReport(project.name, project.source_path, project.target_path)
+            report.checks.append(Check("verify", False, str(e)))
+        reports.append(report)
+        tag = "OK  " if report.ok else "FAIL"
+        click.echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")
+    path = report_path or os.path.join(
+        cfg.global_config.work_dir, "reports",
+        f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json",
+    )
+    write_report(reports, path)
+    click.echo(f"\nReport: {path}")
+    if not all(r.ok for r in reports):
         sys.exit(1)
 
 
@@ -812,7 +1104,7 @@ def status_cmd(config_path: str, verbose: bool) -> None:
         sys.exit(1)
 
     # Load persistent sync state to populate LAST SYNC / STATUS columns.
-    state = load_state()
+    state = load_state(STATE_FILE)
     repo_state = state.get("repos", {})
 
     # Collect status for every repo by walking their local mirror directories.
@@ -832,7 +1124,8 @@ def status_cmd(config_path: str, verbose: bool) -> None:
     name_w = max(len(s.name) for s in statuses) + 2
 
     click.echo(
-        f"  {'NAME':<{name_w}}  {'MIRROR':<9}  {'SIZE':<11}  {'LAST MODIFIED':<22}  {'LAST SYNC':<12}  STATUS"
+        f"  {'NAME':<{name_w}}  {'MIRROR':<9}  {'SIZE':<11}  {'LAST MODIFIED':<22}"
+        f"  {'LAST SYNC':<12}  STATUS"
     )
     click.echo(
         f"  {'-' * name_w}  {'-' * 9}  {'-' * 11}  {'-' * 22}  {'-' * 12}  {'-' * 7}"
@@ -849,11 +1142,13 @@ def status_cmd(config_path: str, verbose: bool) -> None:
             # last_modified is None only for empty directories; normally it is set.
             modified = _format_age(s.last_modified) if s.last_modified else "—"
             click.echo(
-                f"  {s.name:<{name_w}}  {'present':<9}  {size:<11}  {modified:<22}  {last_sync:<12}  {sync_status}"
+                f"  {s.name:<{name_w}}  {'present':<9}  {size:<11}  {modified:<22}"
+                f"  {last_sync:<12}  {sync_status}"
             )
         else:
             click.echo(
-                f"  {s.name:<{name_w}}  {'missing':<9}  {'—':<11}  {'—':<22}  {last_sync:<12}  {sync_status}"
+                f"  {s.name:<{name_w}}  {'missing':<9}  {'—':<11}  {'—':<22}"
+                f"  {last_sync:<12}  {sync_status}"
             )
 
     click.echo()

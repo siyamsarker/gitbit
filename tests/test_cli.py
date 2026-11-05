@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
 
+from gitbit import __version__
 from gitbit.cli import main
 from gitbit.sync import RepoResult
 
@@ -53,7 +54,7 @@ class TestMainGroup:
         runner = CliRunner()
         result = runner.invoke(main, ["--version"])
         assert result.exit_code == 0
-        assert "0.3.4" in result.output
+        assert __version__ in result.output
 
     def test_help_flag(self):
         runner = CliRunner()
@@ -529,7 +530,7 @@ class TestCommandFilter:
         loggers (e.g. worker threads) have %(command)s injected before formatting."""
         import logging
         from logging.handlers import RotatingFileHandler
-        from gitbit.cli import _setup_logging, _CommandFilter
+        from gitbit.cli import _setup_logging
 
         _setup_logging(verbose=False, command="test-cmd")
         root = logging.getLogger()
@@ -1138,3 +1139,95 @@ class TestLogsCmd:
         assert result.exit_code == 0
         assert existing_line in result.output
         assert new_line in result.output
+
+
+# ---------------------------------------------------------------------------
+# Safety guards shared by the batch commands and `sync`
+# ---------------------------------------------------------------------------
+
+
+class TestBatchGuards:
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
+    def test_old_git_exits_one(self, tmp_path, command):
+        from gitbit.exceptions import PrerequisiteError
+
+        config = _make_config_file(tmp_path)
+        with patch(
+            "gitbit.cli.git_ops.ensure_git_version",
+            side_effect=PrerequisiteError("git 2.31 or later is required"),
+        ), patch("gitbit.cli.run_parallel") as mock_rp:
+            result = CliRunner().invoke(main, [command, "-c", config])
+        assert result.exit_code == 1
+        assert "2.31" in result.output
+        mock_rp.assert_not_called()
+
+    def test_concurrent_run_is_refused(self, tmp_path):
+        from gitbit.lock import run_lock
+
+        config = _make_config_file(tmp_path)
+        with run_lock(str(tmp_path / "mirrors")), patch("gitbit.cli.run_parallel") as mock_rp:
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 1
+        assert "Another gitbit run" in result.output
+        mock_rp.assert_not_called()
+
+    def test_exclude_refs_forwarded_to_sync(self, tmp_path):
+        config = _make_config_file(tmp_path)
+        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
+            "gitbit.cli.print_summary"
+        ):
+            CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert "refs/merge-requests/*" in mock_rp.call_args[1]["extra_kwargs"]["exclude_refs"]
+
+    def test_import_gets_no_exclude_refs(self, tmp_path):
+        config = _make_config_file(tmp_path)
+        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
+            "gitbit.cli.print_summary"
+        ):
+            CliRunner().invoke(main, ["import-all", "-c", config])
+        assert mock_rp.call_args[1]["extra_kwargs"] == {}
+
+    def test_sync_invalid_name_exits_one(self):
+        result = CliRunner().invoke(
+            main, ["sync", "--source", "s", "--dest", "d", "--name", "../x"]
+        )
+        assert result.exit_code == 1
+        assert "invalid repo name" in result.output
+
+    def test_sync_lock_or_git_error_exits_one(self, tmp_path):
+        from gitbit.exceptions import PrerequisiteError
+
+        with patch(
+            "gitbit.cli.git_ops.ensure_git_version",
+            side_effect=PrerequisiteError("too old"),
+        ):
+            result = CliRunner().invoke(
+                main,
+                ["sync", "--source", "s", "--dest", "d", "--mirrors-dir", str(tmp_path)],
+            )
+        assert result.exit_code == 1
+        assert "too old" in result.output
+
+    def test_log_file_is_owner_only(self, tmp_path):
+        from gitbit import cli
+
+        config = _make_config_file(tmp_path)
+        with patch("gitbit.cli.run_parallel", return_value=[_ok()]), patch(
+            "gitbit.cli.print_summary"
+        ):
+            CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert oct(cli._LOG_FILE.stat().st_mode & 0o777) == "0o600"
+
+    def test_secrets_redacted_in_log_file(self, tmp_path):
+        import logging
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+
+        register_secret("glpat-cli-log-secret")
+        cli._setup_logging(False, "test")
+        logging.getLogger("gitbit.sync").error("push failed glpat-cli-log-secret")
+        for h in logging.getLogger().handlers:
+            h.flush()
+        assert "glpat-cli-log-secret" not in cli._LOG_FILE.read_text()
+        assert "push failed ***" in cli._LOG_FILE.read_text()

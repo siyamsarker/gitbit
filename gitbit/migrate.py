@@ -1,0 +1,479 @@
+"""
+GitLab → GitLab project migration orchestration.
+
+For each project, migrate_project() runs these steps and stops at the first
+failure (the failure is recorded; nothing is assumed to have worked):
+
+  1. Resolve   — source project exists; destination group exists; LFS usage
+                 on the source matches the project's 'lfs' setting.
+  2. Snapshot  — every source ref (repo and wiki) and the newest project event
+                 (every push, comment, issue/MR action creates an event).
+  3. Guard     — an existing destination project is only overwritten when it
+                 is empty (no commits, issues or merge requests), unless
+                 --force-overwrite is given.
+  4. Export    — schedule, wait, stream the archive to disk (kept as a
+                 backup), check its integrity, and check its git bundle has
+                 exactly the source branches and tags from the snapshot.
+  5. Import    — upload with overwrite=true, wait, and fail on any failed
+                 relation reported by GitLab.
+  6. Parity    — mirror the repo (and wiki) from source to destination with
+                 the git engine (LFS first, forced refs, prune, hidden refs
+                 excluded). During a freeze this changes nothing.
+  7. Verify    — verify.api_checks() plus SHA-by-SHA ref comparison.
+  8. Freeze    — take the snapshot again; any new ref change or new event on
+                 the source fails the project ("source modified during migration").
+"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Callable, Optional
+
+from . import git_ops
+from .archive import check_archive
+from .auth import build_auth_env
+from .config import MigrationConfig, MigrationProject, RepoConfig
+from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
+from .gitlab_api import GitLabClient, Version
+from .sync import RepoResult, sync_repo
+from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
+
+logger = logging.getLogger(__name__)
+
+# While an older export file exists GitLab reports it as 'finished' until the
+# new export is picked up; poll quickly for this long to observe the switch.
+_EXPORT_SWITCH_WINDOW = 30.0
+
+# An export that has not started after this long is treated as failed.
+_EXPORT_START_TIMEOUT = 600.0
+
+# Allowed clock difference between the GitLab API node and the node that
+# writes export files when judging whether an archive is fresh.
+_CLOCK_SKEW = 120.0
+
+_EXPORT_RUNNING = ("queued", "started", "regeneration_in_progress")
+
+# Download attempts for a finished export archive.
+_DOWNLOAD_ATTEMPTS = 3
+
+
+@dataclass
+class MigrationContext:
+    """Everything a migration step needs, shared by all worker threads."""
+
+    cfg: MigrationConfig
+    src: GitLabClient
+    dst: GitLabClient
+    src_version: Version
+    dst_version: Version
+    force_overwrite: bool = False
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+
+    @property
+    def work_dir(self) -> str:
+        return self.cfg.global_config.work_dir
+
+    def path(self, *parts: str) -> str:
+        """Return a path inside work_dir, creating its parent directory."""
+        full = os.path.join(self.work_dir, *parts)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        return full
+
+
+@dataclass
+class Snapshot:
+    """Source state captured before (and re-captured after) a migration."""
+
+    repo_refs: dict[str, str]
+    wiki_refs: dict[str, str]
+    last_event_id: Optional[int]
+
+
+@dataclass
+class ProjectPlan:
+    """Result of the read-only resolve step for one project."""
+
+    source: dict[str, Any]
+    dest: Optional[dict[str, Any]]
+    namespace: str
+    path: str
+    dest_is_empty: Optional[bool] = None
+    notes: list[str] = field(default_factory=list)
+
+
+def _heads_and_tags(refs: dict[str, str]) -> dict[str, str]:
+    return {r: s for r, s in refs.items() if r.startswith(("refs/heads/", "refs/tags/"))}
+
+
+def _ls(url: str, auth: Any, timeout: int) -> dict[str, str]:
+    env = build_auth_env(auth, os.environ.copy())
+    return git_ops.ls_remote(url, env=env, timeout=timeout)
+
+
+def dest_is_empty(dst: GitLabClient, project: dict[str, Any]) -> bool:
+    """True if a destination project has no commits, issues or merge requests."""
+    pid = project["id"]
+    return (
+        bool(project.get("empty_repo"))
+        and not dst.count(f"/projects/{pid}/issues", {"state": "all", "scope": "all"})
+        and not dst.count(f"/projects/{pid}/merge_requests", {"state": "all", "scope": "all"})
+    )
+
+
+def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
+    """Read-only checks for one project; raises MigrationError if it cannot proceed."""
+    source = ctx.src.project(project.source_path, statistics=True)
+    if source is None:
+        raise MigrationError(f"source project '{project.source_path}' not found")
+    lfs_size = (source.get("statistics") or {}).get("lfs_objects_size") or 0
+    if lfs_size and not project.lfs:
+        raise MigrationError(
+            f"source project stores {lfs_size} bytes of Git LFS objects but lfs=false; "
+            "set \"lfs\": true for this project"
+        )
+    namespace, _, path = project.target_path.rpartition("/")
+    if ctx.dst.namespace(namespace) is None:
+        raise MigrationError(
+            f"destination group '{namespace}' does not exist; create it on the new server first"
+        )
+    dest = ctx.dst.project(project.target_path)
+    plan = ProjectPlan(source=source, dest=dest, namespace=namespace, path=path)
+    if dest is not None:
+        plan.dest_is_empty = dest_is_empty(ctx.dst, dest)
+    return plan
+
+
+def snapshot(ctx: MigrationContext, project: MigrationProject) -> Snapshot:
+    """Capture the source refs (repo and wiki) and the newest project event.
+
+    Events are used rather than last_activity_at because GitLab updates
+    last_activity_at at most about once an hour, so it can miss changes.
+    """
+    gl = ctx.cfg.gitlab.source
+    timeout = ctx.cfg.global_config.timeout
+    repo_refs = _ls(gl.git_url(project.source_path), gl.auth(), timeout)
+    wiki_refs: dict[str, str] = {}
+    if project.wiki:
+        try:
+            wiki_refs = _ls(gl.git_url(project.source_path, wiki=True), gl.auth(), timeout)
+        except GitOperationError:
+            # GitLab has no wiki repository until the first page is created.
+            # Only accept that if the API agrees the wiki has no pages.
+            source = ctx.src.project(project.source_path)
+            pages = ctx.src.get_or_none(f"/projects/{source['id']}/wikis") if source else None
+            if pages:
+                raise
+    source = ctx.src.project(project.source_path)
+    if source is None:
+        raise MigrationError(f"source project '{project.source_path}' disappeared")
+    events = ctx.src.get(f"/projects/{source['id']}/events", {"per_page": 1, "sort": "desc"})
+    return Snapshot(repo_refs, wiki_refs, int(events[0]["id"]) if events else None)
+
+
+def _wait(
+    ctx: MigrationContext,
+    label: str,
+    poll: Callable[[], str],
+    done: Callable[[str, float], bool],
+    failed: Callable[[str, float], Optional[str]],
+) -> None:
+    """Poll until done() is true; raise MigrationError on failure or timeout."""
+    start = ctx.clock()
+    interval = ctx.cfg.global_config.poll_interval
+    while True:
+        status = poll()
+        elapsed = ctx.clock() - start
+        reason = failed(status, elapsed)
+        if reason:
+            raise MigrationError(f"{label} failed: {reason}")
+        if done(status, elapsed):
+            return
+        if elapsed > ctx.cfg.global_config.stage_timeout:
+            raise MigrationError(
+                f"{label} did not finish within {ctx.cfg.global_config.stage_timeout}s "
+                f"(last status: {status})"
+            )
+        ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else interval)
+
+
+def export_project(
+    ctx: MigrationContext, project: MigrationProject, source_id: int
+) -> tuple[str, Optional[float]]:
+    """Export a source project and download the archive.
+
+    Returns:
+        (archive path, server time when the export was scheduled or None).
+    """
+    before = ctx.src.export_status(source_id)
+    scheduled_at = ctx.src.schedule_export(source_id)
+    saw_running = False
+
+    def done(status: str, elapsed: float) -> bool:
+        nonlocal saw_running
+        if status in _EXPORT_RUNNING:
+            saw_running = True
+            return False
+        if status != "finished":
+            return False
+        # With an older export present, 'finished' may still describe the old
+        # file until the new job is picked up. Accept it once the new job was
+        # seen running, or after the switch window; check_export() then rejects
+        # the archive if its files predate scheduled_at.
+        return saw_running or before != "finished" or elapsed >= _EXPORT_SWITCH_WINDOW
+
+    def failed(status: str, elapsed: float) -> Optional[str]:
+        if status == "none" and (saw_running or elapsed > _EXPORT_START_TIMEOUT):
+            return "GitLab reports no export (the export job failed or never started; " \
+                   "check the source server's Sidekiq logs)"
+        return None
+
+    _wait(ctx, f"export of {project.source_path}", lambda: ctx.src.export_status(source_id),
+          done, failed)
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    archive = ctx.path("exports", f"{project.name}-{stamp}.tar.gz")
+    for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        try:
+            size = ctx.src.download_export(source_id, archive)
+            break
+        except GitLabAPIError as e:
+            # The finished export stays on the server, so downloading again is safe.
+            if attempt == _DOWNLOAD_ATTEMPTS:
+                raise
+            logger.warning("[%s] Export download failed (%s); retrying", project.name, e)
+            ctx.sleep(10.0 * attempt)
+    logger.info("[%s] Export downloaded: %s (%.1f MB)", project.name, archive, size / 1e6)
+    return archive, scheduled_at
+
+
+def check_export(archive: str, snap: Snapshot, scheduled_at: Optional[float]) -> None:
+    """Verify archive integrity, freshness, and that its bundles match the snapshot."""
+    info = check_archive(archive)
+    if scheduled_at is None:
+        logger.warning("Server sent no Date header; archive freshness relies on content checks")
+    elif info.newest_mtime < scheduled_at - _CLOCK_SKEW:
+        raise MigrationError(
+            "export archive predates the export request (newest file "
+            f"{datetime.fromtimestamp(info.newest_mtime).isoformat()}); GitLab returned an "
+            "older export, so the new export probably failed — check the source Sidekiq logs"
+        )
+    for label, bundle_refs, live_refs in (
+        ("repository", info.repo_refs, snap.repo_refs),
+        ("wiki", info.wiki_refs, snap.wiki_refs),
+    ):
+        check = compare_refs(label, _heads_and_tags(live_refs), _heads_and_tags(bundle_refs), [])
+        if not check.ok:
+            raise MigrationError(
+                f"export archive {label} does not match the source ({check.detail}); "
+                "the archive is stale or incomplete"
+            )
+
+
+def import_project(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan, archive: str
+) -> dict[str, Any]:
+    """Import the archive into the destination and wait; return the new project."""
+    try:
+        created = ctx.dst.import_project(
+            archive,
+            namespace=plan.namespace,
+            path=plan.path,
+            name=str(plan.source.get("name") or plan.path),
+            overwrite=True,
+            server_version=ctx.dst_version,
+        )
+    except GitLabAPIError as e:
+        raise MigrationError(
+            f"import upload failed: {e}. The server may still have started the import: "
+            f"check '{project.target_path}' on the destination before re-running this "
+            "project (a partly imported project needs --force-overwrite)"
+        ) from e
+    pid = int(created["id"])
+    last: dict[str, Any] = {}
+
+    def poll() -> str:
+        nonlocal last
+        last = ctx.dst.import_status(pid)
+        return str(last.get("import_status"))
+
+    _wait(
+        ctx, f"import of {project.target_path}", poll,
+        lambda status, _: status == "finished",
+        lambda status, _: (last.get("import_error") or "unknown error")
+        if status == "failed" else None,
+    )
+    relations = last.get("failed_relations") or []
+    if relations:
+        detail = "; ".join(
+            f"{r.get('relation_name')}: {r.get('exception_class')}: {r.get('exception_message')}"
+            for r in relations[:20]
+        )
+        raise MigrationError(
+            f"import finished with {len(relations)} failed relation(s) — data was NOT fully "
+            f"imported: {detail}"
+        )
+    # Look the result up by path: that is what users (and verify) see. With
+    # overwrite, GitLab may finish the import under a different project ID.
+    dest = ctx.dst.project(project.target_path, statistics=True)
+    if dest is None:
+        raise MigrationError(
+            f"import reported success but no project exists at '{project.target_path}'"
+        )
+    if int(dest["id"]) != pid:
+        logger.info("[%s] Import finished as project ID %s (upload returned %s)",
+                    project.name, dest["id"], pid)
+    return dest
+
+
+def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot) -> None:
+    """Mirror repo (and wiki) from source to destination with the git engine."""
+    g = ctx.cfg.global_config
+    src, dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
+    targets = [(project.name, False)]
+    if snap.wiki_refs:
+        targets.append((f"{project.name}__wiki", True))
+    for name, wiki in targets:
+        repo = RepoConfig(
+            name=name,
+            source=src.git_url(project.source_path, wiki=wiki),
+            dest=dst.git_url(project.target_path, wiki=wiki),
+            source_auth=src.auth(),
+            dest_auth=dst.auth(),
+            lfs=project.lfs and not wiki,
+        )
+        result = sync_repo(
+            repo, g.mirrors_dir, timeout=g.timeout, dry_run=False, exclude_refs=g.exclude_refs
+        )
+        if not result.success:
+            raise MigrationError(f"git parity sync of {name} failed: {result.message}")
+
+
+def verify_project(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    source: Optional[dict[str, Any]] = None,
+    dest: Optional[dict[str, Any]] = None,
+) -> VerifyReport:
+    """Compare the source and destination projects; never raises for mismatches."""
+    report = VerifyReport(project.name, project.source_path, project.target_path)
+    g = ctx.cfg.global_config
+    gl_src, gl_dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
+    source = source or ctx.src.project(project.source_path, statistics=True)
+    dest = dest or ctx.dst.project(project.target_path, statistics=True)
+    if source is None or dest is None:
+        missing = "source" if source is None else "destination"
+        report.checks.append(Check("exists", False, f"{missing} project not found"))
+        return report
+
+    targets = [("repo_refs", False)]
+    if project.wiki:
+        targets.append(("wiki_refs", True))
+    for label, wiki in targets:
+        try:
+            src_refs = _ls(gl_src.git_url(project.source_path, wiki=wiki), gl_src.auth(), g.timeout)
+        except GitOperationError:
+            if not wiki:
+                raise
+            src_refs = {}
+        try:
+            dst_refs = _ls(gl_dst.git_url(project.target_path, wiki=wiki), gl_dst.auth(), g.timeout)
+        except GitOperationError:
+            if not wiki:
+                raise
+            dst_refs = {}
+        report.checks.append(compare_refs(label, src_refs, dst_refs, g.exclude_refs))
+
+    report.checks.extend(api_checks(ctx.src, ctx.dst, source, dest))
+    for suffix in ("", "__wiki"):
+        check = fsck_check(os.path.join(g.mirrors_dir, project.name + suffix), timeout=g.timeout)
+        if check:
+            report.checks.append(check)
+    return report
+
+
+def freeze_check(before: Snapshot, after: Snapshot) -> None:
+    """Raise MigrationError if the source changed while the migration ran."""
+    changes = []
+    for label, a, b in (("repository", before.repo_refs, after.repo_refs),
+                        ("wiki", before.wiki_refs, after.wiki_refs)):
+        if a != b:
+            changes.append(f"{label} refs changed")
+    if before.last_event_id != after.last_event_id:
+        changes.append(
+            f"new project activity (event {before.last_event_id} -> {after.last_event_id})"
+        )
+    if changes:
+        raise MigrationError(
+            "source modified during migration (" + ", ".join(changes) + "); enforce the "
+            "freeze and run 'gitbit migrate --retry-failed' to migrate it again"
+        )
+
+
+def migrate_project(
+    project: MigrationProject,
+    mirrors_dir: str,
+    *,
+    timeout: int,
+    dry_run: bool,
+    ctx: MigrationContext,
+) -> RepoResult:
+    """Run every migration step for one project (signature fits run_parallel)."""
+    name = project.name
+    try:
+        logger.info("[%s] Resolving %s -> %s", name, project.source_path, project.target_path)
+        plan = resolve(ctx, project)
+        if plan.dest is not None and not plan.dest_is_empty and not ctx.force_overwrite:
+            raise MigrationError(
+                f"destination project '{project.target_path}' already contains data; "
+                "refusing to overwrite it (use --force-overwrite only if that data may be "
+                "destroyed)"
+            )
+        action = "overwrite existing" if plan.dest is not None else "create"
+        if dry_run:
+            return RepoResult(
+                name, True,
+                f"dry-run: would export {project.source_path} and import it into "
+                f"{project.target_path} ({action}), then mirror git refs and verify",
+            )
+
+        before = snapshot(ctx, project)
+        logger.info("[%s] Exporting from source", name)
+        archive, scheduled_at = export_project(ctx, project, int(plan.source["id"]))
+        check_export(archive, before, scheduled_at)
+        logger.info("[%s] Importing into destination (%s)", name, action)
+        dest = import_project(ctx, project, plan, archive)
+        logger.info("[%s] Git parity sync", name)
+        parity_sync(ctx, project, before)
+        logger.info("[%s] Verifying", name)
+        report = verify_project(ctx, project, dest=dest)
+        write_report([report], ctx.path("reports", f"{name}.json"))
+        if not report.ok:
+            raise MigrationError(f"verification failed: {report.summary()}")
+        freeze_check(before, snapshot(ctx, project))
+        return RepoResult(name, True, f"migrated; {report.summary()}")
+    except GitMirrorError as e:
+        logger.error("[%s] Migration failed: %s", name, e)
+        return RepoResult(name, False, str(e))
+
+
+def build_context(
+    cfg: MigrationConfig,
+    *,
+    force_overwrite: bool = False,
+    client_factory: Optional[Callable[[Any], GitLabClient]] = None,
+) -> MigrationContext:
+    """Connect to both servers and read their versions."""
+    from .gitlab_api import client_for
+
+    timeout = cfg.global_config.api_timeout
+    factory = client_factory or (lambda server: client_for(server, timeout=timeout))
+    src = factory(cfg.gitlab.source)
+    dst = factory(cfg.gitlab.dest)
+    try:
+        src_version, dst_version = src.version(), dst.version()
+    except GitLabAPIError as e:
+        raise MigrationError(f"cannot read GitLab versions: {e}") from e
+    return MigrationContext(cfg, src, dst, src_version, dst_version, force_overwrite)

@@ -6,7 +6,6 @@ import logging
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 
 from gitbit.state import get_failed_repos, load_state, record_results, save_state
 from gitbit.sync import RepoResult

@@ -1,0 +1,23 @@
+{
+  "global": {
+    "parallel": 2,
+    "timeout": 3600,
+    "stage_timeout": 21600,
+    "poll_interval": 10,
+    "api_timeout": 600,
+    "work_dir": "~/.gitbit/migration"
+  },
+  "gitlab": {
+    "source": {"url": "https://old-gitlab.example.com", "token_env": "OLD_GITLAB_TOKEN"},
+    "dest": {
+      "url": "https://new-gitlab.example.com",
+      "token_env": "NEW_GITLAB_TOKEN",
+      "ca_bundle": "~/certs/internal-ca.pem"
+    }
+  },
+  "projects": [
+    {"source_path": "backend/billing-service"},
+    {"source_path": "mobile/rider-app", "lfs": true},
+    {"source_path": "legacy/old-name", "dest_path": "platform/new-name", "wiki": false}
+  ]
+}

@@ -1,0 +1,237 @@
+"""
+Read-only pre-flight checks for a GitLab → GitLab migration.
+
+run_preflight() never changes anything on either server. It returns a list of
+Findings; any finding with level 'error' blocks `gitbit migrate`.
+
+Instance checks: both tokens work and belong to administrators; server
+versions and export/import compatibility (compat.py); project export enabled
+on the source; 'GitLab export' import source enabled on the destination;
+EE → CE data loss warning; local git and git-lfs; free disk space.
+
+Project checks: source project exists; destination group exists; destination
+project absent / empty / non-empty; LFS usage versus the 'lfs' setting;
+import size limit; data GitLab does not export (counted where the API allows);
+project members who will not be mapped to the same user on the destination.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from . import git_ops
+from .compat import check_compatibility
+from .config import MigrationProject
+from .exceptions import GitMirrorError
+from .migrate import MigrationContext, resolve
+
+logger = logging.getLogger(__name__)
+
+# Data that GitLab's project export does not include, per GitLab's docs
+# (https://docs.gitlab.com/user/project/settings/import_export/), with the
+# API endpoint used to count it where one exists.
+NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
+    ("CI/CD variables", "/variables"),
+    ("webhooks", "/hooks"),
+    ("deploy keys", "/deploy_keys"),
+    ("pipeline triggers", "/triggers"),
+    ("container registry repositories", "/registry/repositories"),
+    ("packages", "/packages"),
+    ("secure files", "/secure_files"),
+    ("project access tokens", "/access_tokens"),
+    ("pipeline schedules (variables are not exported)", "/pipeline_schedules"),
+    ("CI/CD job artifacts and traces", None),
+    ("links between issues and merge requests", None),
+)
+
+
+@dataclass
+class Finding:
+    """One pre-flight result."""
+
+    level: str      # "error" | "warning" | "info"
+    scope: str      # "instance" or a project name
+    message: str
+
+
+def _instance_checks(
+    ctx: MigrationContext, raw_versions: tuple[str, str]
+) -> tuple[list[Finding], int]:
+    """Instance-level findings and the destination import size limit in bytes (0 = none)."""
+    out: list[Finding] = []
+    src_raw, dst_raw = raw_versions
+    out.append(Finding(
+        "info", "instance", f"source GitLab {src_raw}, destination GitLab {dst_raw}"
+    ))
+    reason = check_compatibility(ctx.src_version, ctx.dst_version)
+    if reason:
+        out.append(Finding("error", "instance", reason))
+    if src_raw.endswith("-ee") and not dst_raw.endswith("-ee"):
+        out.append(Finding(
+            "warning", "instance",
+            "source is Enterprise Edition and destination is not; EE-only data is lost on import",
+        ))
+
+    for label, client in (("source", ctx.src), ("destination", ctx.dst)):
+        user = client.current_user()
+        if not user.get("is_admin"):
+            out.append(Finding(
+                "error", "instance",
+                f"{label} token user '{user.get('username')}' is not an administrator "
+                "(required to export/import with correct user mapping)",
+            ))
+
+    src_settings = ctx.src.app_settings()
+    if src_settings.get("project_export_enabled") is False:
+        out.append(Finding("error", "instance",
+                           "project export is disabled on the source (Admin > Settings)"))
+    dst_settings = ctx.dst.app_settings()
+    if "gitlab_project" not in (dst_settings.get("import_sources") or []):
+        out.append(Finding(
+            "error", "instance",
+            "'GitLab export' is not an enabled import source on the destination "
+            "(Admin > Settings > General > Import and export settings)",
+        ))
+    max_import_bytes = int(dst_settings.get("max_import_size") or 0) * 1024 * 1024
+
+    try:
+        git_ops.ensure_git_version()
+    except GitMirrorError as e:
+        out.append(Finding("error", "instance", str(e)))
+    return out, max_import_bytes
+
+
+def _members_findings(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    source: dict[str, Any],
+    src_users: dict[int, dict[str, Any]],
+    dst_emails: set[str],
+) -> list[Finding]:
+    out: list[Finding] = []
+    unmapped: list[str] = []
+    for member in ctx.src.paginate(f"/projects/{source['id']}/members/all"):
+        user = src_users.get(member["id"], {})
+        public_email = (user.get("public_email") or "").strip().lower()
+        if not public_email:
+            unmapped.append(f"{member.get('username')} (no public email on source)")
+        elif public_email not in dst_emails:
+            unmapped.append(f"{member.get('username')} ({public_email} not found on destination)")
+    if unmapped:
+        out.append(Finding(
+            "warning", project.name,
+            f"{len(unmapped)} member(s) will NOT be mapped; their contributions will be "
+            "attributed to the importing admin: " + ", ".join(unmapped[:20])
+            + (" …" if len(unmapped) > 20 else ""),
+        ))
+    return out
+
+
+def _project_checks(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    src_users: dict[int, dict[str, Any]],
+    dst_emails: set[str],
+    max_import_bytes: int,
+) -> tuple[list[Finding], int]:
+    """Return findings for one project and its estimated storage size in bytes."""
+    try:
+        plan = resolve(ctx, project)
+    except GitMirrorError as e:
+        return [Finding("error", project.name, str(e))], 0
+    out: list[Finding] = []
+    stats = plan.source.get("statistics") or {}
+    size = int(stats.get("storage_size") or 0)
+
+    if plan.dest is None:
+        out.append(Finding("info", project.name, f"will create {project.target_path}"))
+    elif plan.dest_is_empty:
+        out.append(Finding("info", project.name,
+                           f"will overwrite empty project {project.target_path}"))
+    elif ctx.force_overwrite:
+        out.append(Finding("warning", project.name,
+                           f"{project.target_path} contains data and WILL BE DESTROYED "
+                           "(--force-overwrite)"))
+    else:
+        out.append(Finding("error", project.name,
+                           f"{project.target_path} already contains data; refusing to overwrite"))
+
+    if max_import_bytes and size > max_import_bytes:
+        out.append(Finding(
+            "warning", project.name,
+            f"project storage is {size / 1e6:.0f} MB and the destination max_import_size is "
+            f"{max_import_bytes / 1e6:.0f} MB; the import may be rejected if the archive "
+            "exceeds it",
+        ))
+    if plan.source.get("archived"):
+        out.append(Finding("info", project.name, "source project is archived"))
+
+    pid = plan.source["id"]
+    not_exported = []
+    for label, suffix in NOT_EXPORTED:
+        if suffix is None:
+            continue
+        try:
+            count = ctx.src.count(f"/projects/{pid}{suffix}")
+        except GitMirrorError:
+            count = None
+        if count:
+            not_exported.append(f"{count} {label}")
+    if not_exported:
+        out.append(Finding(
+            "warning", project.name,
+            "NOT included in GitLab exports — recreate manually on the destination: "
+            + ", ".join(not_exported),
+        ))
+    out.extend(_members_findings(ctx, project, plan.source, src_users, dst_emails))
+    return out, size
+
+
+def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> list[Finding]:
+    """Run every read-only check; return all findings (errors block migration)."""
+    findings, max_import_bytes = _instance_checks(
+        ctx, (ctx.src.raw_version(), ctx.dst.raw_version())
+    )
+
+    needs_lfs = any(p.lfs for p in projects)
+    if needs_lfs and not git_ops.lfs_available():
+        findings.append(Finding("error", "instance",
+                                "git-lfs is not installed but some projects use lfs=true"))
+
+    src_users = {u["id"]: u for u in ctx.src.users()}
+    dst_emails = {str(u.get("email") or "").lower() for u in ctx.dst.users()} - {""}
+
+    total = 0
+    for project in projects:
+        project_findings, size = _project_checks(
+            ctx, project, src_users, dst_emails, max_import_bytes
+        )
+        findings.extend(project_findings)
+        total += size
+
+    free = shutil.disk_usage(_existing_parent(ctx.work_dir)).free
+    # Each project needs its export archive plus a bare mirror (repo + LFS).
+    needed = 2 * total
+    level = "error" if free < total else ("warning" if free < needed else "info")
+    findings.append(Finding(
+        level, "instance",
+        f"work_dir free space {free / 1e9:.1f} GB; projects total {total / 1e9:.1f} GB "
+        f"(about {needed / 1e9:.1f} GB recommended)",
+    ))
+    findings.append(Finding(
+        "info", "instance",
+        "never exported by GitLab, check manually: " + ", ".join(
+            label for label, suffix in NOT_EXPORTED if suffix is None
+        ),
+    ))
+    return findings
+
+
+def _existing_parent(path: str) -> str:
+    """Return path or its nearest existing ancestor (for disk usage queries)."""
+    while not os.path.exists(path):
+        path = os.path.dirname(path) or "/"
+    return path

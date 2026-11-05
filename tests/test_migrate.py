@@ -1,0 +1,452 @@
+"""Tests for gitbit.migrate (GitLab servers faked in memory)."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from gitbit import migrate
+from gitbit.archive import ArchiveInfo
+from gitbit.config import MigrationConfig
+from gitbit.exceptions import GitLabAPIError, GitOperationError, MigrationError
+from gitbit.gitlab_api import Version
+from gitbit.migrate import MigrationContext, build_context, migrate_project
+from gitbit.sync import RepoResult
+from tests.fake_gitlab import FakeGitLab
+
+SRC_URL = "https://old.example.com"
+DST_URL = "https://new.example.com"
+REFS = {"refs/heads/main": "a" * 40, "refs/tags/v1": "b" * 40,
+        "refs/merge-requests/1/head": "c" * 40}
+
+
+class World:
+    """A source and destination fake GitLab plus the patched git layer."""
+
+    def __init__(self, tmp_path: Path, mocker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OLD_T", "glpat-old-token")
+        monkeypatch.setenv("NEW_T", "glpat-new-token")
+        self.cfg = MigrationConfig.model_validate({
+            "global": {"work_dir": str(tmp_path / "work"), "poll_interval": 5,
+                       "stage_timeout": 600},
+            "gitlab": {"source": {"url": SRC_URL, "token_env": "OLD_T"},
+                       "dest": {"url": DST_URL, "token_env": "NEW_T"}},
+            "projects": [{"source_path": "g/app", "dest_path": "g/app"}],
+        })
+        self.project = self.cfg.projects[0]
+        self.src = FakeGitLab("16.8.1")
+        self.dst = FakeGitLab("16.10.0")
+        self.sp = self.src.add_project("g/app", name="App", description="desc")
+        for resource, n in (("issues", 3), ("merge_requests", 2), ("releases", 1),
+                            ("snippets", 0)):
+            self.src.set(self.sp, resource, [{}] * n)
+        self.src.set(self.sp, "labels", [{"name": "bug"}])
+        self.src.set(self.sp, "milestones", [{"title": "v1"}])
+        self.src.set(self.sp, "wikis", [])
+        self.dst.namespaces.add("g")
+        # Import copies the source project data, like a real GitLab import.
+        original_import = self.dst.import_project
+
+        def import_and_copy(archive: str, **kw: Any) -> dict:
+            created = original_import(archive, **kw)
+            self.dst.projects[created["id"]].update(
+                {k: self.sp[k] for k in ("description", "default_branch")}
+            )
+            self.dst.data[created["id"]] = copy.deepcopy(self.src.data[self.sp["id"]])
+            self.dst_refs.update(self.src_refs)
+            return created
+
+        self.dst.import_project = import_and_copy  # type: ignore[method-assign]
+
+        self.src_refs = dict(REFS)
+        self.dst_refs: dict[str, str] = {}
+        self.src_wiki: dict[str, str] = {}
+        self.wiki_error = False
+        self.ls_calls = 0
+
+        def fake_ls(url: str, auth: Any, timeout: int) -> dict[str, str]:
+            self.ls_calls += 1
+            if url.endswith(".wiki.git"):
+                if self.wiki_error:
+                    raise GitOperationError("repository not found")
+                return dict(self.src_wiki) if url.startswith(SRC_URL) else dict(self.src_wiki)
+            return dict(self.src_refs) if url.startswith(SRC_URL) else dict(self.dst_refs)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=fake_ls)
+        self.archive = ArchiveInfo(version="0.2.4", repo_refs=dict(REFS),
+                                   newest_mtime=1_800_000_100.0)
+        mocker.patch("gitbit.migrate.check_archive", side_effect=lambda path: self.archive)
+        self.sync = mocker.patch(
+            "gitbit.migrate.sync_repo",
+            side_effect=lambda repo, *a, **k: RepoResult(repo.name, True, "export ok"),
+        )
+        self.now = 0.0
+
+        def clock() -> float:
+            self.now += 5.0
+            return self.now
+
+        self.ctx = MigrationContext(
+            self.cfg, self.src, self.dst,  # type: ignore[arg-type]
+            Version(16, 8, 1), Version(16, 10, 0),
+            sleep=lambda s: None, clock=clock,
+        )
+
+    def run(self, dry_run: bool = False) -> RepoResult:
+        return migrate_project(self.project, self.cfg.global_config.mirrors_dir,
+                               timeout=60, dry_run=dry_run, ctx=self.ctx)
+
+
+@pytest.fixture()
+def world(tmp_path: Path, mocker: Any, monkeypatch: pytest.MonkeyPatch) -> World:
+    return World(tmp_path, mocker, monkeypatch)
+
+
+class TestHappyPath:
+    def test_full_migration_succeeds(self, world: World, tmp_path: Path) -> None:
+        result = world.run()
+        assert result.success, result.message
+        assert "checks passed" in result.message
+        assert world.dst.calls == ["import"]
+        assert world.src.calls == ["schedule", "download"]
+        imported = world.dst.imports[0]
+        assert imported["namespace"] == "g" and imported["path"] == "app"
+        assert imported["name"] == "App" and imported["overwrite"] is True
+        assert imported["server_version"] == Version(16, 10, 0)
+        report = json.loads((tmp_path / "work" / "reports" / "g__app.json").read_text())
+        assert report["ok"] is True
+        archives = list((tmp_path / "work" / "exports").iterdir())
+        assert len(archives) == 1 and archives[0].name.startswith("g__app-")
+
+    def test_parity_sync_uses_each_servers_auth_and_clean_urls(self, world: World) -> None:
+        assert world.run().success
+        repo = world.sync.call_args_list[0][0][0]
+        assert repo.source == f"{SRC_URL}/g/app.git" and repo.dest == f"{DST_URL}/g/app.git"
+        assert repo.source_auth.token_env == "OLD_T"
+        assert repo.dest_auth.token_env == "NEW_T"
+        assert world.sync.call_args_list[0][1]["exclude_refs"] == \
+            world.cfg.global_config.exclude_refs
+
+    def test_wiki_is_synced_when_it_has_content(self, world: World) -> None:
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        assert world.run().success
+        names = [c[0][0].name for c in world.sync.call_args_list]
+        assert names == ["g__app", "g__app__wiki"]
+        assert world.sync.call_args_list[1][0][0].source.endswith("/g/app.wiki.git")
+
+    def test_overwrites_existing_empty_project(self, world: World) -> None:
+        world.dst.add_project("g/app", empty_repo=True)
+        assert world.run().success
+
+    def test_dry_run_changes_nothing(self, world: World) -> None:
+        result = world.run(dry_run=True)
+        assert result.success and result.message.startswith("dry-run")
+        assert world.src.calls == [] and world.dst.calls == []
+
+    def test_old_export_switch_observed(self, world: World) -> None:
+        world.src.export_before = "finished"
+        world.src.export_statuses = ["finished", "regeneration_in_progress", "finished"]
+        assert world.run().success
+
+    def test_old_export_switch_not_observed_accepted_after_window(self, world: World) -> None:
+        world.src.export_before = "finished"
+        world.src.export_statuses = ["finished"]
+        assert world.run().success
+        assert world.now >= migrate._EXPORT_SWITCH_WINDOW
+
+    def test_missing_date_header_relies_on_content(self, world: World, caplog) -> None:
+        world.src.schedule_time = None
+        assert world.run().success
+        assert "no Date header" in caplog.text
+
+
+class TestRefusals:
+    def test_source_missing(self, world: World) -> None:
+        world.src.projects.clear()
+        result = world.run()
+        assert not result.success and "not found" in result.message
+
+    def test_destination_group_missing(self, world: World) -> None:
+        world.dst.namespaces.clear()
+        result = world.run()
+        assert not result.success and "does not exist" in result.message
+
+    def test_lfs_objects_with_lfs_false(self, world: World) -> None:
+        world.sp["statistics"]["lfs_objects_size"] = 5000
+        result = world.run()
+        assert not result.success and "lfs" in result.message.lower()
+        assert world.src.calls == []
+
+    def test_non_empty_destination_refused(self, world: World) -> None:
+        existing = world.dst.add_project("g/app")
+        world.dst.set(existing, "issues", [{}])
+        result = world.run()
+        assert not result.success and "refusing to overwrite" in result.message
+        assert world.src.calls == []  # nothing exported or imported
+
+    def test_non_empty_destination_with_force(self, world: World) -> None:
+        world.dst.add_project("g/app")
+        world.ctx.force_overwrite = True
+        assert world.run().success
+
+
+class TestExportFailures:
+    def test_export_job_failed(self, world: World) -> None:
+        world.src.export_statuses = ["started", "none"]
+        result = world.run()
+        assert not result.success and "export job failed" in result.message
+
+    def test_export_never_starts(self, world: World) -> None:
+        world.src.export_statuses = ["none"]
+        world.cfg.global_config.stage_timeout = 100000
+        result = world.run()
+        assert not result.success and "never started" in result.message
+
+    def test_export_times_out(self, world: World) -> None:
+        world.src.export_statuses = ["started"]
+        result = world.run()
+        assert not result.success and "did not finish within 600s" in result.message
+
+    def test_stale_archive_rejected(self, world: World) -> None:
+        world.archive.newest_mtime = 1_800_000_000.0 - 3600
+        result = world.run()
+        assert not result.success and "predates the export request" in result.message
+        assert "import" not in world.dst.calls
+
+    def test_bundle_mismatch_rejected(self, world: World) -> None:
+        world.archive.repo_refs = {"refs/heads/main": "f" * 40}
+        result = world.run()
+        assert not result.success and "stale or incomplete" in result.message
+        assert "import" not in world.dst.calls
+
+
+class TestImportFailures:
+    def test_import_failed(self, world: World) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        result = world.run()
+        assert not result.success and "boom" in result.message
+
+    def test_failed_relations_fail_the_project(self, world: World) -> None:
+        world.dst.import_statuses = [{
+            "import_status": "finished",
+            "failed_relations": [{"relation_name": "merge_requests",
+                                  "exception_class": "RuntimeError",
+                                  "exception_message": "A failure occurred"}],
+        }]
+        result = world.run()
+        assert not result.success
+        assert "1 failed relation" in result.message and "merge_requests" in result.message
+
+
+class TestAfterImport:
+    def test_parity_sync_failure(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        result = world.run()
+        assert not result.success and "parity sync" in result.message
+
+    def test_verification_mismatch_fails(self, world: World, tmp_path: Path) -> None:
+        original = world.dst.import_project
+
+        def lossy(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.dst.data[created["id"]]["issues"] = [{}]  # 1 instead of 3
+            return created
+
+        world.dst.import_project = lossy  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "verification failed" in result.message
+        assert "issues (source 3, destination 1)" in result.message
+        report = json.loads((tmp_path / "work" / "reports" / "g__app.json").read_text())
+        assert report["ok"] is False
+
+    def test_source_changed_during_migration(self, world: World) -> None:
+        original = world.dst.import_project
+
+        def push_during_import(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.src_refs["refs/heads/main"] = "e" * 40
+            world.dst_refs["refs/heads/main"] = "e" * 40  # parity sync would copy it
+            return created
+
+        world.dst.import_project = push_during_import  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "source modified during migration" in result.message
+
+    def test_activity_changed_during_migration(self, world: World) -> None:
+        world.src.set(world.sp, "events", [{"id": 500}])
+        original = world.dst.import_project
+
+        def comment_during_import(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.src.set(world.sp, "events", [{"id": 501}])  # e.g. a new comment
+            return created
+
+        world.dst.import_project = comment_during_import  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success
+        assert "new project activity (event 500 -> 501)" in result.message
+
+    def test_unchanged_events_pass(self, world: World) -> None:
+        world.src.set(world.sp, "events", [{"id": 500}])
+        assert world.run().success
+
+    def test_source_disappears_during_migration(self, world: World) -> None:
+        original = world.dst.import_project
+
+        def delete_source(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.src.projects.clear()
+            return created
+
+        world.dst.import_project = delete_source  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "source project not found" in result.message
+
+    def test_snapshot_of_missing_source_raises(self, world: World) -> None:
+        world.src.projects.clear()
+        with pytest.raises(MigrationError, match="disappeared"):
+            migrate.snapshot(world.ctx, world.project)
+
+    def test_import_lands_under_different_id(self, world: World, caplog) -> None:
+        original = world.dst.import_project
+
+        def renumber(archive: str, **kw: Any) -> dict:
+            created = dict(original(archive, **kw))
+            created["id"] = 99999  # e.g. overwrite swapped projects
+            return created
+
+        world.dst.import_project = renumber  # type: ignore[method-assign]
+        caplog.set_level("INFO")
+        assert world.run().success
+        assert "Import finished as project ID" in caplog.text
+
+    def test_import_finished_but_project_missing(self, world: World) -> None:
+        original = world.dst.import_project
+
+        def vanish(archive: str, **kw: Any) -> dict:
+            created = dict(original(archive, **kw))
+            world.dst.projects.clear()
+            return created
+
+        world.dst.import_project = vanish  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "no project exists at 'g/app'" in result.message
+
+    def test_upload_failure_explains_recovery(self, world: World) -> None:
+        def fail(archive: str, **kw: Any) -> dict:
+            raise GitLabAPIError("POST /projects/import failed: read timed out")
+
+        world.dst.import_project = fail  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success
+        assert "import upload failed" in result.message and "--force-overwrite" in result.message
+
+
+class TestDownloadRetry:
+    def test_download_retried(self, world: World) -> None:
+        attempts = {"n": 0}
+        original = world.src.download_export
+
+        def flaky(project_id: int, dest: str) -> int:
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise GitLabAPIError("Export download failed: connection reset")
+            return original(project_id, dest)
+
+        world.src.download_export = flaky  # type: ignore[method-assign]
+        assert world.run().success
+        assert attempts["n"] == 3
+
+    def test_download_gives_up(self, world: World) -> None:
+        def broken(project_id: int, dest: str) -> int:
+            raise GitLabAPIError("Export download failed: connection reset")
+
+        world.src.download_export = broken  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "connection reset" in result.message
+
+
+class TestWikiSnapshot:
+    def test_missing_wiki_repo_without_pages_is_empty(self, world: World) -> None:
+        world.wiki_error = True
+        assert world.run().success
+
+    def test_missing_wiki_repo_with_pages_fails(self, world: World) -> None:
+        world.wiki_error = True
+        world.src.set(world.sp, "wikis", [{"slug": "home"}])
+        result = world.run()
+        assert not result.success and "repository not found" in result.message
+
+
+class TestBuildContext:
+    def test_reads_versions(self, world: World) -> None:
+        clients = iter([world.src, world.dst])
+        ctx = build_context(world.cfg, force_overwrite=True,
+                            client_factory=lambda server: next(clients))
+        assert ctx.src_version == Version(16, 8, 1)
+        assert ctx.dst_version == Version(16, 10, 0)
+        assert ctx.force_overwrite is True
+
+    def test_version_error(self, world: World) -> None:
+        def broken() -> Version:
+            raise GitLabAPIError("HTTP 401")
+
+        world.src.version = broken  # type: ignore[method-assign]
+        clients = iter([world.src, world.dst])
+        with pytest.raises(MigrationError, match="cannot read GitLab versions"):
+            build_context(world.cfg, client_factory=lambda server: next(clients))
+
+
+class TestLsAndVerifyBranches:
+    def test_ls_uses_server_credentials(self, mocker: Any,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TOK", "glpat-ls-token")
+        ls = mocker.patch("gitbit.migrate.git_ops.ls_remote", return_value={"refs/heads/a": "1"})
+        from gitbit.config import AuthConfig
+
+        refs = migrate._ls("https://h/g/a.git", AuthConfig(type="https", token_env="TOK"), 30)
+        assert refs == {"refs/heads/a": "1"}
+        assert ls.call_args[1]["env"]["GITBIT_GIT_TOKEN"] == "glpat-ls-token"
+
+    def test_verify_source_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
+        assert world.run().success
+        mocker.patch("gitbit.migrate._ls", side_effect=GitOperationError("timeout"))
+        with pytest.raises(GitOperationError):
+            migrate.verify_project(world.ctx, world.project)
+
+    def test_verify_destination_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
+        assert world.run().success
+
+        def ls(url: str, auth: Any, timeout: int) -> dict:
+            if url.startswith(DST_URL):
+                raise GitOperationError("connection refused")
+            return dict(REFS)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with pytest.raises(GitOperationError, match="connection refused"):
+            migrate.verify_project(world.ctx, world.project)
+
+    def test_verify_missing_wikis_on_both_sides_is_empty(self, world: World, mocker: Any) -> None:
+        assert world.run().success
+
+        def ls(url: str, auth: Any, timeout: int) -> dict:
+            if url.endswith(".wiki.git"):
+                raise GitOperationError("not found")
+            return dict(REFS)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        report = migrate.verify_project(world.ctx, world.project)
+        wiki = next(c for c in report.checks if c.name == "wiki_refs")
+        assert wiki.ok and wiki.detail == "0 refs identical"
+
+    def test_verify_includes_fsck_of_local_mirrors(self, world: World, mocker: Any) -> None:
+        assert world.run().success
+        mirror = Path(world.cfg.global_config.mirrors_dir) / "g__app"
+        mirror.mkdir(parents=True)
+        mocker.patch("gitbit.verify.git_ops.fsck_mirror")
+        report = migrate.verify_project(world.ctx, world.project)
+        assert any(c.name == "fsck g__app" and c.ok for c in report.checks)

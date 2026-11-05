@@ -1,0 +1,230 @@
+"""
+Source-versus-destination verification for migrated GitLab projects.
+
+verify_project() collects a list of Check results. A project passes only if
+every check with severity 'error' passes. Checks performed:
+
+  Git data (authoritative, SHA by SHA):
+    repo refs   — every ref on the source equals the destination, except
+                  GitLab-internal namespaces (exclude_refs).
+    wiki refs   — the same for the wiki repository.
+    mirror fsck — `git fsck --full` on the local mirror, when present.
+
+  GitLab data (via the REST API):
+    default branch, name, description          (error on mismatch)
+    visibility, archived                       (warning: GitLab may cap them)
+    issues, merge requests, releases, snippets,
+    wiki pages                                 (counts must be equal)
+    labels, milestones                         (every source title must exist)
+    LFS storage                                (warning: statistics are async)
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from typing import Any, Iterable, Optional, Sequence
+
+from . import git_ops
+from .exceptions import GitMirrorError
+from .gitlab_api import GitLabClient
+
+
+@dataclass
+class Check:
+    """One verification result."""
+
+    name: str
+    ok: bool
+    detail: str = ""
+    severity: str = "error"  # "error" | "warning"
+
+
+@dataclass
+class VerifyReport:
+    """All checks for one project."""
+
+    project: str
+    source_path: str
+    dest_path: str
+    checks: list[Check] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        """True when no error-severity check failed."""
+        return all(c.ok for c in self.checks if c.severity == "error")
+
+    def failures(self, severity: str = "error") -> list[Check]:
+        """Failed checks of the given severity."""
+        return [c for c in self.checks if not c.ok and c.severity == severity]
+
+    def summary(self) -> str:
+        """One line: passed/failed counts plus the names of failed checks."""
+        errors = self.failures("error")
+        warnings = self.failures("warning")
+        text = f"{len(self.checks) - len(errors) - len(warnings)}/{len(self.checks)} checks passed"
+        if errors:
+            text += "; FAILED: " + ", ".join(f"{c.name} ({c.detail})" for c in errors)
+        if warnings:
+            text += "; warnings: " + ", ".join(c.name for c in warnings)
+        return text
+
+
+def is_excluded(ref: str, exclude_refs: Sequence[str]) -> bool:
+    """True if ref matches an exclude pattern ('refs/x/*' = prefix, else exact)."""
+    for pattern in exclude_refs:
+        if pattern.endswith("*"):
+            if ref.startswith(pattern[:-1]):
+                return True
+        elif ref == pattern:
+            return True
+    return False
+
+
+def compare_refs(
+    name: str,
+    source: dict[str, str],
+    dest: dict[str, str],
+    exclude_refs: Sequence[str],
+) -> Check:
+    """Compare two {ref: sha} maps, ignoring excluded namespaces."""
+    src = {r: s for r, s in source.items() if not is_excluded(r, exclude_refs)}
+    dst = {r: s for r, s in dest.items() if not is_excluded(r, exclude_refs)}
+    missing = sorted(set(src) - set(dst))
+    extra = sorted(set(dst) - set(src))
+    differ = sorted(r for r in set(src) & set(dst) if src[r] != dst[r])
+    if not (missing or extra or differ):
+        return Check(name, True, f"{len(src)} refs identical")
+    parts = []
+    for label, items in (("missing", missing), ("extra", extra), ("different", differ)):
+        if items:
+            shown = ", ".join(items[:10]) + (" …" if len(items) > 10 else "")
+            parts.append(f"{len(items)} {label}: {shown}")
+    return Check(name, False, "; ".join(parts))
+
+
+def _count_check(name: str, src: Optional[int], dst: Optional[int]) -> Check:
+    if src is None and dst is None:
+        return Check(name, True, "not available on either server")
+    if src == dst:
+        return Check(name, True, f"{src}")
+    return Check(name, False, f"source {src}, destination {dst}")
+
+
+def _titles(items: Iterable[dict[str, Any]]) -> set[str]:
+    return {str(i.get("title") or i.get("name")) for i in items}
+
+
+def _subset_check(name: str, src: set[str], dst: set[str]) -> Check:
+    missing = sorted(src - dst)
+    if not missing:
+        return Check(name, True, f"all {len(src)} present")
+    return Check(name, False, f"{len(missing)} missing: {', '.join(missing[:10])}")
+
+
+def _list_or_empty(client: GitLabClient, path: str, params: Optional[dict[str, Any]] = None
+                   ) -> list[dict[str, Any]]:
+    try:
+        return list(client.paginate(path, params))
+    except GitMirrorError as e:
+        if getattr(e, "status", None) == 404:
+            return []
+        raise
+
+
+def api_checks(
+    src: GitLabClient,
+    dst: GitLabClient,
+    src_project: dict[str, Any],
+    dst_project: dict[str, Any],
+) -> list[Check]:
+    """Compare GitLab-level data of two projects through the REST API."""
+    checks: list[Check] = []
+    for attr, severity in (
+        ("default_branch", "error"), ("name", "error"), ("description", "error"),
+        # GitLab may cap visibility to the target group's, and archiving is a
+        # separate flag; report differences without failing the project.
+        ("visibility", "warning"), ("archived", "warning"),
+    ):
+        src_value, dst_value = src_project.get(attr), dst_project.get(attr)
+        if severity == "error":
+            src_value, dst_value = src_value or "", dst_value or ""
+        same = src_value == dst_value
+        detail = "" if same else (
+            f"source {src_project.get(attr)!r}, destination {dst_project.get(attr)!r}"
+        )
+        checks.append(Check(attr, same, detail, severity=severity))
+
+    sid, did = src_project["id"], dst_project["id"]
+    counted = (
+        ("issues", "/issues", {"state": "all", "scope": "all"}),
+        ("merge_requests", "/merge_requests", {"state": "all", "scope": "all"}),
+        ("releases", "/releases", None),
+        ("snippets", "/snippets", None),
+    )
+    for name, suffix, params in counted:
+        checks.append(_count_check(
+            name,
+            src.count(f"/projects/{sid}{suffix}", params),
+            dst.count(f"/projects/{did}{suffix}", params),
+        ))
+
+    src_wiki = src.get_or_none(f"/projects/{sid}/wikis")
+    dst_wiki = dst.get_or_none(f"/projects/{did}/wikis")
+    checks.append(_count_check(
+        "wiki_pages",
+        None if src_wiki is None else len(src_wiki),
+        None if dst_wiki is None else len(dst_wiki),
+    ))
+
+    # Source: project-level labels only (group labels are group data and are not
+    # part of a project export). Destination: include ancestor groups, because
+    # GitLab may attach imported labels to an existing group label.
+    checks.append(_subset_check(
+        "labels",
+        _titles(_list_or_empty(src, f"/projects/{sid}/labels",
+                               {"include_ancestor_groups": "false"})),
+        _titles(_list_or_empty(dst, f"/projects/{did}/labels",
+                               {"include_ancestor_groups": "true"})),
+    ))
+    checks.append(_subset_check(
+        "milestones",
+        _titles(_list_or_empty(src, f"/projects/{sid}/milestones")),
+        _titles(_list_or_empty(dst, f"/projects/{did}/milestones")),
+    ))
+
+    src_lfs = (src_project.get("statistics") or {}).get("lfs_objects_size")
+    dst_lfs = (dst_project.get("statistics") or {}).get("lfs_objects_size")
+    if src_lfs:
+        checks.append(Check(
+            "lfs_storage", src_lfs == dst_lfs,
+            f"source {src_lfs} bytes, destination {dst_lfs} bytes"
+            + ("" if src_lfs == dst_lfs else " (statistics update asynchronously; re-run verify)"),
+            severity="warning",
+        ))
+    return checks
+
+
+def fsck_check(mirror_dir: str, *, timeout: int) -> Optional[Check]:
+    """Run git fsck on a local mirror if it exists."""
+    if not os.path.isdir(mirror_dir):
+        return None
+    try:
+        git_ops.fsck_mirror(mirror_dir, timeout=timeout)
+        return Check(f"fsck {os.path.basename(mirror_dir)}", True, "no corruption")
+    except GitMirrorError as e:
+        return Check(f"fsck {os.path.basename(mirror_dir)}", False, str(e).splitlines()[0])
+
+
+def write_report(reports: list[VerifyReport], path: str) -> None:
+    """Write verification reports as JSON (owner-only permissions)."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    payload = {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "ok": all(r.ok for r in reports),
+        "projects": [dict(asdict(r), ok=r.ok) for r in reports],
+    }
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)

@@ -2,10 +2,32 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
+from tenacity import wait_none
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never let a test touch the real ~/.gitbit (state file, logs, mirrors)."""
+    from gitbit import cli
+
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "STATE_FILE", home / ".gitbit" / "state.json")
+    monkeypatch.setattr(cli, "_LOG_DIR", home / ".gitbit" / "logs")
+    monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the retry count but skip the backoff sleeps so tests stay fast."""
+    from gitbit import git_ops
+
+    monkeypatch.setitem(git_ops._RETRY_POLICY, "wait", wait_none())
 
 
 @pytest.fixture()

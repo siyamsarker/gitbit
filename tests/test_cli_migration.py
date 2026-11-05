@@ -1,0 +1,157 @@
+"""CLI tests for the GitLab migration commands (preflight, migrate, verify)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+
+from gitbit import cli
+from gitbit.cli import main
+from gitbit.exceptions import GitLabAPIError
+from gitbit.lock import run_lock
+from tests.test_migrate import World
+
+
+@pytest.fixture()
+def world(tmp_path: Path, mocker: Any, monkeypatch: pytest.MonkeyPatch) -> World:
+    w = World(tmp_path, mocker, monkeypatch)
+    mocker.patch("gitbit.preflight.git_ops.ensure_git_version")
+    mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=10**12))
+    mocker.patch("gitbit.cli.build_context", return_value=w.ctx)
+    return w
+
+
+@pytest.fixture()
+def config(world: World, tmp_path: Path) -> str:
+    path = tmp_path / "migrate.json"
+    path.write_text(world.cfg.model_dump_json(by_alias=True))
+    return str(path)
+
+
+def invoke(*args: str, input: str | None = None) -> Any:
+    return CliRunner().invoke(main, list(args), input=input)
+
+
+class TestPreflightCommand:
+    def test_passes(self, config: str) -> None:
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 0, result.output
+        assert "Pre-flight passed." in result.output
+        assert "0 error(s)" in result.output
+
+    def test_blocking_error(self, world: World, config: str) -> None:
+        world.dst.user["is_admin"] = False
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 1
+        assert "[error]" in result.output and "nothing was changed" in result.output
+
+    def test_missing_config(self, tmp_path: Path) -> None:
+        result = invoke("preflight", "-c", str(tmp_path / "nope.json"))
+        assert result.exit_code == 1 and "Config file not found" in result.output
+
+    def test_unknown_only(self, config: str) -> None:
+        assert invoke("preflight", "-c", config, "--only", "g/missing").exit_code == 1
+
+    def test_api_failure(self, world: World, config: str) -> None:
+        def broken() -> Any:
+            raise GitLabAPIError("HTTP 502")
+
+        world.src.current_user = broken  # type: ignore[method-assign]
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 1 and "could not complete" in result.output
+
+
+class TestMigrateCommand:
+    def test_success_with_yes_records_state(self, world: World, config: str) -> None:
+        result = invoke("migrate", "-c", config, "--yes", "--only", "g/app")
+        assert result.exit_code == 0, result.output
+        state = json.loads(cli.STATE_FILE.read_text())
+        assert state["repos"]["g__app"]["last_sync_status"] == "success"
+        assert state["repos"]["g__app"]["last_command"] == "migrate"
+
+    def test_confirmation_required(self, world: World, config: str) -> None:
+        result = invoke("migrate", "-c", config, input="n\n")
+        assert result.exit_code == 1
+        assert world.src.calls == []
+
+    def test_confirmation_accepted(self, world: World, config: str) -> None:
+        result = invoke("migrate", "-c", config, input="y\n")
+        assert result.exit_code == 0, result.output
+
+    def test_dry_run(self, world: World, config: str) -> None:
+        result = invoke("migrate", "-c", config, "--dry-run")
+        assert result.exit_code == 0, result.output
+        assert world.src.calls == [] and world.dst.calls == []
+        assert not cli.STATE_FILE.exists()
+
+    def test_preflight_errors_block(self, world: World, config: str, mocker: Any) -> None:
+        world.dst.settings["import_sources"] = []
+        rp = mocker.patch("gitbit.cli.run_parallel")
+        result = invoke("migrate", "-c", config, "--yes")
+        assert result.exit_code == 1
+        rp.assert_not_called()
+
+    def test_failure_exits_one(self, world: World, config: str) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        result = invoke("migrate", "-c", config, "--yes")
+        assert result.exit_code == 1
+        state = json.loads(cli.STATE_FILE.read_text())
+        assert state["repos"]["g__app"]["last_sync_status"] == "failed"
+
+    def test_retry_failed_with_nothing_to_retry(self, config: str) -> None:
+        result = invoke("migrate", "-c", config, "--retry-failed")
+        assert result.exit_code == 0 and "Nothing to retry" in result.output
+
+    def test_bad_selection(self, config: str) -> None:
+        assert invoke("migrate", "-c", config, "--only", "nope").exit_code == 1
+
+    def test_concurrent_run_refused(self, world: World, config: str) -> None:
+        with run_lock(world.cfg.global_config.work_dir):
+            result = invoke("migrate", "-c", config, "--yes")
+        assert result.exit_code == 1 and "Another gitbit run" in result.output
+
+
+class TestVerifyCommand:
+    def _migrated(self, world: World) -> None:
+        assert world.run().success
+
+    def test_ok(self, world: World, config: str, tmp_path: Path) -> None:
+        self._migrated(world)
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 0, result.output
+        assert "[OK  ] g/app -> g/app" in result.output
+        assert json.loads(report.read_text())["ok"] is True
+
+    def test_default_report_path(self, world: World, config: str) -> None:
+        self._migrated(world)
+        result = invoke("verify", "-c", config)
+        assert result.exit_code == 0
+        reports = list((Path(world.cfg.global_config.work_dir) / "reports").glob("verify-*.json"))
+        assert len(reports) == 1
+
+    def test_mismatch(self, world: World, config: str) -> None:
+        self._migrated(world)
+        world.dst_refs["refs/heads/main"] = "0" * 40
+        result = invoke("verify", "-c", config)
+        assert result.exit_code == 1 and "[FAIL]" in result.output
+
+    def test_destination_missing(self, world: World, config: str) -> None:
+        result = invoke("verify", "-c", config)
+        assert result.exit_code == 1 and "destination project not found" in result.output
+
+    def test_error_during_verification(self, world: World, config: str) -> None:
+        self._migrated(world)
+
+        def broken(*a: Any, **k: Any) -> Any:
+            raise GitLabAPIError("HTTP 500")
+
+        world.dst.count = broken  # type: ignore[method-assign]
+        result = invoke("verify", "-c", config)
+        assert result.exit_code == 1 and "HTTP 500" in result.output
+
+    def test_unknown_only(self, config: str) -> None:
+        assert invoke("verify", "-c", config, "--only", "x/y").exit_code == 1

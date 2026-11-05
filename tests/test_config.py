@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gitbit.config import Config, GlobalConfig, RepoConfig, ValidationIssue, load_config, validate_config
+from gitbit.config import Config, GlobalConfig, load_config, validate_config
 from gitbit.exceptions import ConfigError
 
 
@@ -115,8 +115,6 @@ class TestGlobalConfigExpansion:
 class TestValidateConfig:
     def _cfg(self, tmp_path: "Path", repos: list | None = None) -> "Config":
         """Build a minimal valid Config with mirrors_dir pointing at an existing tmp dir."""
-        from gitbit.config import AuthConfig, Config, GlobalConfig, RepoConfig
-
         mirrors = tmp_path / "mirrors"
         mirrors.mkdir()
         return Config(
@@ -212,3 +210,199 @@ class TestValidateConfig:
         cfg = self._cfg(tmp_path, repos=[repo])
         issues = [i for i in validate_config(cfg) if i.severity == "error"]
         assert issues == []
+
+
+class TestRepoAndGlobalValidation:
+    @pytest.mark.parametrize("name", ["../escape", "a/b", ".hidden", "", "x\\y"])
+    def test_unsafe_repo_names_rejected(self, name: str) -> None:
+        from pydantic import ValidationError
+
+        from gitbit.config import RepoConfig
+
+        with pytest.raises(ValidationError, match="invalid repo name"):
+            RepoConfig(name=name, source="s", dest="d")
+
+    @pytest.mark.parametrize("name", ["proj", "Test Project", "a.b-c_d@e+f", "9lives"])
+    def test_safe_repo_names_accepted(self, name: str) -> None:
+        from gitbit.config import RepoConfig
+
+        assert RepoConfig(name=name, source="s", dest="d").name == name
+
+    def test_source_and_dest_auth_fall_back_to_auth(self) -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        shared = AuthConfig(type="ssh")
+        own = AuthConfig(type="https", token_env="T")
+        repo = RepoConfig(name="r", source="s", dest="d", auth=shared, dest_auth=own)
+        assert repo.get_source_auth() is shared
+        assert repo.get_dest_auth() is own
+
+    @pytest.mark.parametrize("pattern", ["^refs/x/*", "heads/*"])
+    def test_bad_exclude_refs_rejected(self, pattern: str) -> None:
+        from pydantic import ValidationError
+
+        from gitbit.config import GlobalConfig
+
+        with pytest.raises(ValidationError, match="must start with 'refs/'"):
+            GlobalConfig(exclude_refs=[pattern])
+
+    def test_custom_exclude_refs_accepted(self) -> None:
+        from gitbit.config import GlobalConfig
+
+        assert GlobalConfig(exclude_refs=["refs/x/*"]).exclude_refs == ["refs/x/*"]
+
+    def test_default_exclude_refs(self) -> None:
+        from gitbit.config import DEFAULT_EXCLUDED_REFS, GlobalConfig
+
+        assert GlobalConfig().exclude_refs == list(DEFAULT_EXCLUDED_REFS)
+
+
+class TestValidateConfigNewChecks:
+    def _cfg(self, tmp_path: "Path", repo) -> "object":
+        from gitbit.config import Config, GlobalConfig
+
+        return Config(**{"global": GlobalConfig(mirrors_dir=str(tmp_path)), "repos": [repo]})
+
+    def test_https_without_token_env_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        repo = RepoConfig(
+            name="R", source="https://x/r.git", dest="https://y/r.git",
+            dest_auth=AuthConfig(type="https"),
+        )
+        issues = validate_config(self._cfg(tmp_path, repo))
+        assert any(i.field == "dest_auth.token_env" and i.severity == "error" for i in issues)
+
+    def test_source_and_dest_auth_both_checked(
+        self, tmp_path: "Path", monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        monkeypatch.delenv("OLD_T", raising=False)
+        monkeypatch.delenv("NEW_T", raising=False)
+        repo = RepoConfig(
+            name="R", source="https://x/r.git", dest="https://y/r.git",
+            source_auth=AuthConfig(type="https", token_env="OLD_T"),
+            dest_auth=AuthConfig(type="https", token_env="NEW_T"),
+        )
+        fields = {i.field for i in validate_config(self._cfg(tmp_path, repo))}
+        assert {"source_auth.token_env", "dest_auth.token_env"} <= fields
+
+    def test_credentials_in_url_are_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import RepoConfig
+
+        repo = RepoConfig(
+            name="R", source="https://oauth2:tok@x/r.git", dest="git@y:r.git"
+        )
+        issues = validate_config(self._cfg(tmp_path, repo))
+        assert any(i.field == "source" and "credentials" in i.message for i in issues)
+
+
+class TestDefaultPathsExpanded:
+    def test_default_mirrors_dir_is_expanded(self) -> None:
+        """Regression: the default used to stay a literal '~/.gitbit/mirrors'."""
+        from gitbit.config import GlobalConfig
+
+        assert GlobalConfig().mirrors_dir == os.path.expanduser("~/.gitbit/mirrors")
+        assert "~" not in GlobalConfig().mirrors_dir
+
+    def test_default_work_dir_is_expanded(self) -> None:
+        from gitbit.config import MigrationGlobal
+
+        assert MigrationGlobal().work_dir == os.path.expanduser("~/.gitbit/migration")
+
+
+class TestMigrationConfig:
+    def _data(self, **overrides) -> dict:
+        data = {
+            "gitlab": {
+                "source": {"url": "https://old.example.com/", "token_env": "A"},
+                "dest": {"url": "https://new.example.com", "token_env": "B",
+                         "ca_bundle": "~/ca.pem"},
+            },
+            "projects": [{"source_path": "/g/sub/app/"}],
+        }
+        data.update(overrides)
+        return data
+
+    def _write(self, tmp_path: Path, data) -> str:
+        p = tmp_path / "migrate.json"
+        p.write_text(data if isinstance(data, str) else json.dumps(data))
+        return str(p)
+
+    def test_load_and_derived_values(self, tmp_path: Path) -> None:
+        from gitbit.config import load_migration_config
+
+        cfg = load_migration_config(self._write(tmp_path, self._data()))
+        project = cfg.projects[0]
+        assert project.source_path == "g/sub/app"
+        assert project.target_path == "g/sub/app"
+        assert project.name == "g__sub__app"
+        assert project.wiki is True and project.lfs is False
+        assert cfg.gitlab.source.url == "https://old.example.com"
+        assert cfg.gitlab.dest.ca_bundle == os.path.expanduser("~/ca.pem")
+        assert cfg.gitlab.dest.git_url("g/a") == "https://new.example.com/g/a.git"
+        auth = cfg.gitlab.dest.auth()
+        assert auth.type == "https" and auth.token_env == "B" and auth.username == "oauth2"
+        assert cfg.global_config.parallel == 2
+        assert cfg.global_config.mirrors_dir.endswith(os.path.join("migration", "mirrors"))
+
+    @pytest.mark.parametrize("url", ["ftp://x.com", "https://", "https://u:p@x.com"])
+    def test_bad_server_url(self, tmp_path: Path, url: str) -> None:
+        from gitbit.config import load_migration_config
+
+        data = self._data()
+        data["gitlab"]["source"]["url"] = url
+        with pytest.raises(ConfigError, match="validation failed"):
+            load_migration_config(self._write(tmp_path, data))
+
+    @pytest.mark.parametrize("path", ["app", "g/../x", "g/a b", "-g/a"])
+    def test_bad_project_path(self, tmp_path: Path, path: str) -> None:
+        from gitbit.config import load_migration_config
+
+        with pytest.raises(ConfigError, match="invalid project path"):
+            load_migration_config(self._write(tmp_path, self._data(
+                projects=[{"source_path": path}])))
+
+    def test_duplicates_rejected(self, tmp_path: Path) -> None:
+        from gitbit.config import load_migration_config
+
+        dup_src = self._data(projects=[
+            {"source_path": "g/a"}, {"source_path": "g/a", "dest_path": "h/a"},
+        ])
+        with pytest.raises(ConfigError, match="Duplicate project name: g__a"):
+            load_migration_config(self._write(tmp_path, dup_src))
+        dup_dst = self._data(projects=[
+            {"source_path": "g/a"}, {"source_path": "h/a", "dest_path": "g/a"},
+        ])
+        with pytest.raises(ConfigError, match="Duplicate project target path: g/a"):
+            load_migration_config(self._write(tmp_path, dup_dst))
+
+    def test_missing_and_invalid_files(self, tmp_path: Path) -> None:
+        from gitbit.config import load_migration_config
+
+        with pytest.raises(ConfigError, match="not found"):
+            load_migration_config(str(tmp_path / "nope.json"))
+        with pytest.raises(ConfigError, match="Invalid JSON"):
+            load_migration_config(self._write(tmp_path, "{"))
+
+
+class TestExampleConfigs:
+    """The example files shipped in the repo must always match the schema."""
+
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def test_repos_example_is_valid(self) -> None:
+        cfg = load_config(str(self.ROOT / "repos.example.json"))
+        repo_b = cfg.repos[1]
+        assert repo_b.get_source_auth().token_env == "OLD_GITLAB_TOKEN"
+        assert repo_b.get_dest_auth().token_env == "NEW_GITLAB_TOKEN"
+
+    def test_migrate_example_is_valid(self) -> None:
+        from gitbit.config import load_migration_config
+
+        cfg = load_migration_config(str(self.ROOT / "migrate.example.json"))
+        assert [p.target_path for p in cfg.projects] == [
+            "backend/billing-service", "mobile/rider-app", "platform/new-name",
+        ]
+        assert cfg.projects[1].lfs is True and cfg.projects[2].wiki is False

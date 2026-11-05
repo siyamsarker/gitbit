@@ -1,0 +1,145 @@
+"""In-memory stand-in for gitbit.gitlab_api.GitLabClient used by migration tests."""
+from __future__ import annotations
+
+import re
+from typing import Any, Iterator, Optional
+
+from gitbit.exceptions import GitLabAPIError
+from gitbit.gitlab_api import Version
+
+_PROJECT_SUB = re.compile(r"^/projects/(\d+)/(.+)$")
+
+
+class FakeGitLab:
+    """A tiny model of one GitLab server's REST API."""
+
+    def __init__(self, version: str = "16.8.1", *, admin: bool = True) -> None:
+        self._version = version
+        self.user = {"username": "root", "is_admin": admin}
+        self.settings: dict[str, Any] = {
+            "project_export_enabled": True,
+            "import_sources": ["gitlab_project"],
+            "max_import_size": 0,
+        }
+        self.users_list: list[dict[str, Any]] = []
+        self.namespaces: set[str] = set()
+        self.projects: dict[int, dict[str, Any]] = {}
+        # Per-project collections: {project_id: {"issues": [..], "labels": [..], ...}}
+        self.data: dict[int, dict[str, list[Any]]] = {}
+        self.export_statuses: list[str] = ["finished"]
+        self.export_before = "none"
+        self.schedule_time: Optional[float] = 1_800_000_000.0
+        self.import_statuses: list[dict[str, Any]] = [{"import_status": "finished"}]
+        self.imports: list[dict[str, Any]] = []
+        self.calls: list[str] = []
+        self._next_id = 100
+
+    # -- helpers for tests ---------------------------------------------------
+
+    def add_project(self, path: str, **attrs: Any) -> dict[str, Any]:
+        self._next_id += 1
+        project = {
+            "id": self._next_id, "path_with_namespace": path, "name": path.split("/")[-1],
+            "description": "", "default_branch": "main", "visibility": "private",
+            "archived": False, "empty_repo": False, "last_activity_at": "2026-10-01T00:00:00Z",
+            "statistics": {"lfs_objects_size": 0, "storage_size": 1000},
+        }
+        project.update(attrs)
+        self.projects[project["id"]] = project
+        self.data[project["id"]] = {}
+        self.namespaces.add(path.rsplit("/", 1)[0])
+        return project
+
+    def set(self, project: dict[str, Any], resource: str, items: list[Any]) -> None:
+        self.data[project["id"]][resource] = items
+
+    def _find(self, path_or_id: str | int) -> Optional[dict[str, Any]]:
+        for p in self.projects.values():
+            if str(p["id"]) == str(path_or_id) or p["path_with_namespace"] == path_or_id:
+                return p
+        return None
+
+    def _resource(self, path: str) -> Optional[list[Any]]:
+        m = _PROJECT_SUB.match(path)
+        if not m or int(m.group(1)) not in self.data:
+            raise GitLabAPIError(f"GET {path} returned HTTP 404", status=404)
+        return self.data[int(m.group(1))].get(m.group(2))
+
+    # -- GitLabClient interface ---------------------------------------------
+
+    def version(self) -> Version:
+        return Version.parse(self._version)
+
+    def raw_version(self) -> str:
+        return self._version
+
+    def current_user(self) -> dict[str, Any]:
+        return dict(self.user)
+
+    def app_settings(self) -> dict[str, Any]:
+        return dict(self.settings)
+
+    def users(self) -> list[dict[str, Any]]:
+        return list(self.users_list)
+
+    def project(
+        self, path_or_id: str | int, *, statistics: bool = False
+    ) -> Optional[dict[str, Any]]:
+        p = self._find(path_or_id)
+        return dict(p) if p else None
+
+    def namespace(self, path: str) -> Optional[dict[str, Any]]:
+        return {"full_path": path} if path in self.namespaces else None
+
+    def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
+        items = self._resource(path)
+        return [] if items is None else list(items)
+
+    def get_or_none(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
+        try:
+            return self._resource(path)
+        except GitLabAPIError:
+            return None
+
+    def paginate(self, path: str, params: Optional[dict[str, Any]] = None) -> Iterator[Any]:
+        yield from self._resource(path) or []
+
+    def count(self, path: str, params: Optional[dict[str, Any]] = None) -> Optional[int]:
+        try:
+            items = self._resource(path)
+        except GitLabAPIError:
+            return None
+        return None if items is None else len(items)
+
+    def export_status(self, project_id: int) -> str:
+        if "schedule" not in self.calls:
+            return self.export_before
+        status = self.export_statuses[0]
+        if len(self.export_statuses) > 1:
+            self.export_statuses.pop(0)
+        return status
+
+    def schedule_export(self, project_id: int) -> Optional[float]:
+        self.calls.append("schedule")
+        return self.schedule_time
+
+    def download_export(self, project_id: int, dest: str) -> int:
+        self.calls.append("download")
+        with open(dest, "wb") as fh:
+            fh.write(b"archive")
+        return 7
+
+    def import_project(self, archive: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("import")
+        self.imports.append(dict(kwargs, archive=archive))
+        path = f"{kwargs['namespace']}/{kwargs['path']}"
+        existing = self._find(path)
+        if existing:
+            del self.projects[existing["id"]]
+        return self.add_project(path, name=kwargs["name"])
+
+    def import_status(self, project_id: int) -> dict[str, Any]:
+        status = self.import_statuses[0]
+        if len(self.import_statuses) > 1:
+            self.import_statuses.pop(0)
+        return dict(status)

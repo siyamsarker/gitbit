@@ -9,7 +9,6 @@ from gitbit.config import AuthConfig, RepoConfig
 from gitbit.exceptions import GitOperationError
 from gitbit.sync import (
     RepoResult,
-    RepoStatus,
     export_repo,
     get_repo_status,
     import_repo,
@@ -34,6 +33,44 @@ def _make_repo(name: str = "TestRepo", lfs: bool = False) -> RepoConfig:
 
 
 class TestImportRepo:
+    @pytest.fixture(autouse=True)
+    def _no_lfs_scan(self, mocker) -> None:
+        # The mirrors in these tests are fake directories; skip the real scan.
+        self.uses_lfs = mocker.patch("gitbit.sync.git_ops.uses_lfs", return_value=False)
+
+    def test_lfs_usage_with_lfs_false_fails(self, mocker, tmp_path: Path) -> None:
+        mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        self.uses_lfs.return_value = True
+        result = import_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False)
+        assert result.success is False
+        assert "lfs" in result.message.lower()
+
+    def test_uses_source_auth_and_clean_url(self, mocker, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("SRC_TOKEN", "glpat-source-only")
+        monkeypatch.setenv("DST_TOKEN", "glpat-dest-only")
+        mock_clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        repo = RepoConfig(
+            name="R", source="https://old.example.com/g/p.git", dest="https://new/g/p.git",
+            source_auth=AuthConfig(type="https", token_env="SRC_TOKEN"),
+            dest_auth=AuthConfig(type="https", token_env="DST_TOKEN"),
+        )
+        assert import_repo(repo, str(tmp_path), timeout=60, dry_run=False).success
+        args, kwargs = mock_clone.call_args
+        assert args[0] == "https://old.example.com/g/p.git"  # no token in URL
+        assert kwargs["env"]["GITBIT_GIT_TOKEN"] == "glpat-source-only"
+
+    def test_missing_token_returns_failure_result(
+        self, mocker, tmp_path: Path, monkeypatch
+    ) -> None:
+        monkeypatch.delenv("NOPE_TOKEN", raising=False)
+        mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        repo = _make_repo().model_copy(
+            update={"auth": AuthConfig(type="https", token_env="NOPE_TOKEN")}
+        )
+        result = import_repo(repo, str(tmp_path), timeout=60, dry_run=False)
+        assert result.success is False
+        assert "NOPE_TOKEN" in result.message
+
     def test_clones_when_local_dir_missing(self, mocker, tmp_path: Path) -> None:
         mock_clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
         mock_fetch = mocker.patch("gitbit.sync.git_ops.fetch_mirror")
@@ -128,6 +165,36 @@ class TestExportRepo:
         mock_lfs.assert_called_once()
         assert result.success is True
 
+    def test_lfs_pushed_before_refs(self, mocker, tmp_path: Path) -> None:
+        (tmp_path / "LFSRepo").mkdir()
+        order: list[str] = []
+        mocker.patch("gitbit.sync.git_ops.lfs_push_all",
+                     side_effect=lambda *a, **k: order.append("lfs"))
+        mocker.patch("gitbit.sync.git_ops.push_mirror",
+                     side_effect=lambda *a, **k: order.append("refs"))
+        repo = _make_repo(name="LFSRepo", lfs=True)
+        assert export_repo(repo, str(tmp_path), timeout=60, dry_run=False).success
+        assert order == ["lfs", "refs"]
+
+    def test_uses_dest_auth_and_exclude_refs(self, mocker, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("SRC_TOKEN", "glpat-source-only")
+        monkeypatch.setenv("DST_TOKEN", "glpat-dest-only")
+        (tmp_path / "R").mkdir()
+        mock_push = mocker.patch("gitbit.sync.git_ops.push_mirror")
+        repo = RepoConfig(
+            name="R", source="https://old/g/p.git", dest="https://new.example.com/g/p.git",
+            source_auth=AuthConfig(type="https", token_env="SRC_TOKEN"),
+            dest_auth=AuthConfig(type="https", token_env="DST_TOKEN"),
+        )
+        result = export_repo(
+            repo, str(tmp_path), timeout=60, dry_run=False, exclude_refs=["refs/x/*"]
+        )
+        assert result.success
+        args, kwargs = mock_push.call_args
+        assert args[1] == "https://new.example.com/g/p.git"
+        assert kwargs["env"]["GITBIT_GIT_TOKEN"] == "glpat-dest-only"
+        assert kwargs["exclude_refs"] == ["refs/x/*"]
+
     def test_lfs_push_not_called_when_lfs_false(self, mocker, tmp_path: Path) -> None:
         local_dir = tmp_path / "TestRepo"
         local_dir.mkdir()
@@ -199,6 +266,19 @@ class TestRunParallel:
         results = run_parallel(fake_op, repos, str(tmp_path), workers=2, timeout=60, dry_run=False)
         assert len(results) == 3
         assert all(r.success for r in results)
+
+    def test_extra_kwargs_forwarded(self, tmp_path: Path) -> None:
+        seen: list = []
+
+        def fake_op(repo, mirrors_dir, *, timeout, dry_run, exclude_refs):
+            seen.append(exclude_refs)
+            return RepoResult(name=repo.name, success=True, message="ok")
+
+        run_parallel(
+            fake_op, [_make_repo()], str(tmp_path), workers=1, timeout=60, dry_run=False,
+            extra_kwargs={"exclude_refs": ["refs/x/*"]},
+        )
+        assert seen == [["refs/x/*"]]
 
     def test_captures_unexpected_exceptions(self, tmp_path: Path) -> None:
         repos = [_make_repo("BadRepo")]
@@ -344,6 +424,14 @@ class TestRunParallelFailFast:
             efg_release.wait(timeout=10)
             return RepoResult(name=repo.name, success=True, message="ok")
 
+        # Release the blocked workers shortly after fail-fast has triggered;
+        # run_parallel must wait for them and record their real results.
+        def release() -> None:
+            efg_release.set()
+            blockers_release.set()
+
+        timer = threading.Timer(0.5, release)
+        timer.start()
         results = run_parallel(
             op,
             repos,
@@ -353,9 +441,14 @@ class TestRunParallelFailFast:
             dry_run=False,
             fail_fast=True,
         )
-        # Release all blocked workers (cleanup).
-        efg_release.set()
-        blockers_release.set()
+        timer.cancel()
+        release()
+
+        # Every repo is reported exactly once: nothing dropped, nothing doubled.
+        assert sorted(r.name for r in results) == sorted(r.name for r in repos)
+        # B, C and D were already running; their real results must be kept.
+        for name in ("RepoB", "RepoC", "RepoD"):
+            assert any(r.name == name and r.success for r in results)
 
         failed = [r for r in results if not r.success and "skipped" not in r.message]
         skipped = [r for r in results if "skipped" in r.message]

@@ -45,13 +45,40 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .exceptions import ConfigError
+
+# GitLab-internal ref namespaces that GitLab (Gitaly) manages itself and rejects
+# on push with "deny updating a hidden ref". They are fetched from the source
+# but never pushed, and never pruned on the destination.
+DEFAULT_EXCLUDED_REFS: tuple[str, ...] = (
+    "refs/merge-requests/*",
+    "refs/pipelines/*",
+    "refs/environments/*",
+    "refs/keep-around/*",
+    "refs/tmp/*",
+)
+
+
+def _check_exclude_refs(patterns: list[str]) -> list[str]:
+    """Validate exclude_refs entries: plain 'refs/...' patterns ('^' is added later)."""
+    for pattern in patterns:
+        if not pattern.startswith("refs/"):
+            raise ValueError(f"exclude_refs entry {pattern!r} must start with 'refs/'")
+    return patterns
+
+
+# Repo names become directory names under mirrors_dir. Disallowing path
+# separators and a leading dot rules out traversal ("..", "../x") and hidden
+# directories.
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9 _.@+-]*$")
 
 
 class AuthConfig(BaseModel):
@@ -77,13 +104,20 @@ class AuthConfig(BaseModel):
         token_env:   Name of the environment variable that holds the HTTPS
                      access token (e.g. 'GITHUB_TOKEN'). Only relevant when
                      type='https'.
+        username:    HTTPS username sent alongside the token. GitLab accepts
+                     'oauth2' (the default) for personal access tokens.
+        ca_bundle:   Path to a PEM CA bundle used to verify the server's TLS
+                     certificate (internal CA / self-signed). TLS verification
+                     is never disabled. ~ and $ENVVAR are expanded.
     """
 
     type: Literal["ssh", "https"]
+    username: str = "oauth2"           # HTTPS username sent with the token
+    ca_bundle: Optional[str] = None    # PEM file of CAs trusted for HTTPS (self-signed servers)
     private_key: Optional[str] = None  # path to SSH private key; ~ and $VAR expanded
     token_env: Optional[str] = None    # name of env var holding the HTTPS bearer token
 
-    @field_validator("private_key")
+    @field_validator("private_key", "ca_bundle")
     @classmethod
     def expand_key_path(cls, v: Optional[str]) -> Optional[str]:
         """Expand ~ and $ENVVAR references in the SSH key path at parse time.
@@ -102,22 +136,26 @@ class RepoConfig(BaseModel):
 
     Each entry in the 'repos' list of the config file maps to one RepoConfig.
     The name is used both as a human-readable label and as the local mirror
-    directory name: <mirrors_dir>/<name>.git
+    directory name: <mirrors_dir>/<name>
 
     Attributes:
         name:   Unique identifier for this repository. Used as:
                   - A label in log output and status tables.
-                  - The local mirror directory name (<name>.git).
+                  - The local mirror directory name (<name>).
                 Must be unique across all repos in the config; duplicates
-                are caught by validate_config().
+                are caught by validate_config(). Letters, digits, space and
+                '_.@+-' only, not starting with '.', so it can never escape
+                mirrors_dir.
         source: URL of the source repository to clone/fetch from.
                 Supports SSH format (git@host:org/repo.git) and
                 HTTPS format (https://host/org/repo.git).
         dest:   URL of the destination repository to push to.
                 Same format options as source.
-        auth:   Authentication configuration. When None, gitbit inherits
-                credentials from the calling environment (SSH agent, netrc,
-                etc.). A single auth block is used for both source and dest.
+        auth:   Authentication used for both source and dest unless
+                source_auth / dest_auth override it. When all are None, gitbit
+                inherits credentials from the calling environment (SSH agent).
+        source_auth: Authentication for the source remote only.
+        dest_auth:   Authentication for the destination remote only.
         lfs:    When True, fetch and push Git LFS objects in addition to
                 standard refs. Requires git-lfs to be installed on the system.
                 Defaults to False.
@@ -127,7 +165,28 @@ class RepoConfig(BaseModel):
     source: str
     dest: str
     auth: Optional[AuthConfig] = None
+    source_auth: Optional[AuthConfig] = None
+    dest_auth: Optional[AuthConfig] = None
     lfs: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, v: str) -> str:
+        """Reject names that are unsafe to use as a directory name."""
+        if not _REPO_NAME_RE.match(v):
+            raise ValueError(
+                f"invalid repo name {v!r}: use letters, digits, space and '_.@+-' "
+                "only, and do not start with '.'"
+            )
+        return v
+
+    def get_source_auth(self) -> Optional[AuthConfig]:
+        """Return the auth used for the source remote (source_auth, else auth)."""
+        return self.source_auth or self.auth
+
+    def get_dest_auth(self) -> Optional[AuthConfig]:
+        """Return the auth used for the destination remote (dest_auth, else auth)."""
+        return self.dest_auth or self.auth
 
 
 class GlobalConfig(BaseModel):
@@ -147,15 +206,25 @@ class GlobalConfig(BaseModel):
                      every git command, every retry attempt, and timing info.
                      Default: False.
         mirrors_dir: Root directory where all bare mirror clones are stored.
-                     Each repo creates a subdirectory: <mirrors_dir>/<name>.git
+                     Each repo creates a subdirectory: <mirrors_dir>/<name>
                      ~ and $ENVVAR are expanded at parse time. Default:
                      ~/.gitbit/mirrors
+        exclude_refs: Ref patterns that are never pushed and never pruned on
+                     the destination. Defaults to GitLab's internal hidden ref
+                     namespaces (DEFAULT_EXCLUDED_REFS).
     """
 
     parallel: int = Field(default=4, ge=1, le=32)
     timeout: int = Field(default=300, ge=10)
     verbose: bool = False
-    mirrors_dir: str = Field(default="~/.gitbit/mirrors")
+    mirrors_dir: str = Field(default="~/.gitbit/mirrors", validate_default=True)
+    exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
+
+    @field_validator("exclude_refs")
+    @classmethod
+    def check_exclude_refs(cls, v: list[str]) -> list[str]:
+        """Require plain 'refs/...' patterns; gitbit adds the '^' itself."""
+        return _check_exclude_refs(v)
 
     @field_validator("mirrors_dir")
     @classmethod
@@ -276,6 +345,9 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
       4. SSH key file exists (error): If a repo specifies a private_key path,
          that file must exist on disk. A missing key file causes an immediate
          AuthError at sync time.
+      Checks 3 and 4 run for both the source and the destination auth.
+      5. Credentials embedded in a source/dest URL (error): they would be
+         stored in the mirror's .git/config and appear in logs.
 
     Args:
         cfg: A fully loaded and schema-validated Config instance, as returned
@@ -318,30 +390,243 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
 
     # --- Checks 3 & 4: Per-repo authentication pre-flight ---
     for repo in cfg.repos:
-        if repo.auth is None:
-            continue  # No auth block; git uses ambient credentials — nothing to check.
+        for field_name, auth in (
+            ("source_auth", repo.get_source_auth()),
+            ("dest_auth", repo.get_dest_auth()),
+        ):
+            issues.extend(_check_auth(auth, field_name, repo.name))
 
-        if repo.auth.type == "https" and repo.auth.token_env:
-            # The token must exist in the environment right now, not just at
-            # sync time, because inject_https_token() reads it at the start of
-            # import_repo() / export_repo(). A missing token means instant failure.
-            if not os.environ.get(repo.auth.token_env):
+    # --- Check 5: credentials embedded in URLs ---
+    # A token inside a URL would be stored in the mirror's .git/config and
+    # shown in logs and process listings. Use auth.token_env instead.
+    for repo in cfg.repos:
+        for field_name, url in (("source", repo.source), ("dest", repo.dest)):
+            if _url_has_credentials(url):
                 issues.append(ValidationIssue(
-                    field="auth.token_env",
-                    message=f"Environment variable '{repo.auth.token_env}' is not set or empty",
-                    severity="error",
-                    repo=repo.name,
-                ))
-
-        elif repo.auth.type == "ssh" and repo.auth.private_key:
-            # The key path was already expanded (~ / $VAR) by the Pydantic
-            # validator, so we can check existence directly without re-expanding.
-            if not Path(repo.auth.private_key).exists():
-                issues.append(ValidationIssue(
-                    field="auth.private_key",
-                    message=f"SSH key not found: {repo.auth.private_key}",
+                    field=field_name,
+                    message="URL contains embedded credentials; use auth.token_env instead",
                     severity="error",
                     repo=repo.name,
                 ))
 
     return issues
+
+
+def _url_has_credentials(url: str) -> bool:
+    """Return True if an http(s) URL embeds user:password credentials."""
+    parsed = urlparse(url)
+    return parsed.scheme in ("http", "https") and bool(parsed.username or parsed.password)
+
+
+def _check_auth(
+    auth: Optional[AuthConfig], field_name: str, repo_name: str
+) -> list[ValidationIssue]:
+    """Validate one auth block for a repo; returns the issues found."""
+    if auth is None:
+        return []  # No auth block; git uses ambient credentials — nothing to check.
+    if auth.type == "https":
+        if not auth.token_env:
+            return [ValidationIssue(
+                field=f"{field_name}.token_env",
+                message="https auth requires token_env to be set",
+                severity="error",
+                repo=repo_name,
+            )]
+        # The token must exist in the environment right now: build_auth_env()
+        # reads it at the start of every import/export. Missing means instant failure.
+        if not os.environ.get(auth.token_env):
+            return [ValidationIssue(
+                field=f"{field_name}.token_env",
+                message=f"Environment variable '{auth.token_env}' is not set or empty",
+                severity="error",
+                repo=repo_name,
+            )]
+    elif auth.private_key and not Path(auth.private_key).exists():
+        # The key path was already expanded (~ / $VAR) by the Pydantic
+        # validator, so we can check existence directly without re-expanding.
+        return [ValidationIssue(
+            field=f"{field_name}.private_key",
+            message=f"SSH key not found: {auth.private_key}",
+            severity="error",
+            repo=repo_name,
+        )]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# GitLab-to-GitLab migration config (migrate.json)
+# ---------------------------------------------------------------------------
+
+
+class GitLabServerConfig(BaseModel):
+    """Connection settings for one GitLab server (source or destination).
+
+    Attributes:
+        url:       Base URL, e.g. 'https://gitlab.example.com' (no /api/v4).
+        token_env: Name of the environment variable holding an ADMIN personal
+                   access token with the 'api' scope. Used for the REST API and,
+                   through the credential helper, for git over HTTPS.
+        username:  HTTPS username sent with the token for git. Default 'oauth2'.
+        ca_bundle: Optional PEM CA bundle for servers with an internal CA.
+    """
+
+    url: str
+    token_env: str
+    username: str = "oauth2"
+    ca_bundle: Optional[str] = None
+
+    @field_validator("url")
+    @classmethod
+    def check_url(cls, v: str) -> str:
+        """Require an http(s) base URL without credentials; strip trailing '/'."""
+        parsed = urlparse(v)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"url {v!r} must be an http(s) URL")
+        if parsed.username or parsed.password:
+            raise ValueError("url must not contain credentials; use token_env")
+        return v.rstrip("/")
+
+    @field_validator("ca_bundle")
+    @classmethod
+    def expand_ca_bundle(cls, v: Optional[str]) -> Optional[str]:
+        """Expand ~ and $ENVVAR references in the CA bundle path."""
+        return os.path.expandvars(os.path.expanduser(v)) if v else v
+
+    def auth(self) -> AuthConfig:
+        """Return the git HTTPS auth for this server."""
+        return AuthConfig(
+            type="https", token_env=self.token_env, username=self.username,
+            ca_bundle=self.ca_bundle,
+        )
+
+    def git_url(self, path: str, *, wiki: bool = False) -> str:
+        """Return the HTTPS git URL of a project (or its wiki) on this server."""
+        return f"{self.url}/{path}{'.wiki' if wiki else ''}.git"
+
+
+class GitLabPair(BaseModel):
+    """The two servers of a migration."""
+
+    source: GitLabServerConfig
+    dest: GitLabServerConfig
+
+
+_PROJECT_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$")
+
+
+class MigrationProject(BaseModel):
+    """One project to migrate.
+
+    Attributes:
+        source_path: Full path on the old server, e.g. 'group/sub/app'.
+        dest_path:   Full path on the new server. The parent group(s) must
+                     already exist there. Defaults to source_path.
+        lfs:         Mirror Git LFS objects in the git parity step. If the
+                     source project stores LFS objects and this is false, the
+                     project fails (nothing is skipped silently).
+        wiki:        Also mirror and verify the project wiki repository.
+    """
+
+    source_path: str
+    dest_path: Optional[str] = None
+    lfs: bool = False
+    wiki: bool = True
+
+    @field_validator("source_path", "dest_path")
+    @classmethod
+    def check_path(cls, v: Optional[str]) -> Optional[str]:
+        """Require 'namespace/project' paths with safe characters."""
+        if v is not None:
+            v = v.strip("/")
+            if not _PROJECT_PATH_RE.match(v) or ".." in v:
+                raise ValueError(f"invalid project path {v!r}: expected 'group/project'")
+        return v
+
+    @property
+    def target_path(self) -> str:
+        """The destination path (dest_path, or source_path when not set)."""
+        return self.dest_path or self.source_path
+
+    @property
+    def name(self) -> str:
+        """Unique label used for logs, state and local directories."""
+        return self.source_path.replace("/", "__")
+
+
+class MigrationGlobal(BaseModel):
+    """Global settings for a migration run.
+
+    Attributes:
+        parallel:      Projects migrated concurrently. Export/import load the
+                       GitLab servers' background workers; keep this small.
+        timeout:       Seconds allowed for a single git operation.
+        stage_timeout: Seconds to wait for one GitLab export or import to finish.
+        poll_interval: Seconds between export/import status checks.
+        api_timeout:   Seconds to wait for a GitLab API connection or response
+                       (also bounds the wait after a large archive upload).
+        work_dir:      Directory for export archives (kept as a backup),
+                       local mirrors and verification reports.
+        exclude_refs:  GitLab-internal ref namespaces never pushed or pruned.
+    """
+
+    parallel: int = Field(default=2, ge=1, le=8)
+    timeout: int = Field(default=3600, ge=10)
+    stage_timeout: int = Field(default=6 * 3600, ge=60)
+    poll_interval: int = Field(default=10, ge=1)
+    api_timeout: int = Field(default=600, ge=10)
+    work_dir: str = Field(default="~/.gitbit/migration", validate_default=True)
+    exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
+
+    @field_validator("work_dir")
+    @classmethod
+    def expand_dir(cls, v: str) -> str:
+        """Expand ~ and $ENVVAR references in the work directory path."""
+        return os.path.expandvars(os.path.expanduser(v))
+
+    @field_validator("exclude_refs")
+    @classmethod
+    def check_exclude_refs(cls, v: list[str]) -> list[str]:
+        """Require plain 'refs/...' patterns; gitbit adds the '^' itself."""
+        return _check_exclude_refs(v)
+
+    @property
+    def mirrors_dir(self) -> str:
+        """Local bare mirrors used by the git parity step."""
+        return os.path.join(self.work_dir, "mirrors")
+
+
+class MigrationConfig(BaseModel):
+    """Root model of a migrate.json file."""
+
+    global_config: MigrationGlobal = Field(default_factory=MigrationGlobal, alias="global")
+    gitlab: GitLabPair
+    projects: list[MigrationProject] = []
+
+    model_config = {"populate_by_name": True}
+
+
+def load_migration_config(path: str) -> MigrationConfig:
+    """Load and validate a migrate.json file.
+
+    Raises:
+        ConfigError: If the file is missing, is not valid JSON, fails schema
+                     validation, or lists the same source or destination
+                     project twice.
+    """
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        raise ConfigError(f"Config file not found: {path}")
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"Invalid JSON in config: {e}")
+    try:
+        cfg = MigrationConfig.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(f"Config validation failed:\n{e}")
+    for attr in ("name", "target_path"):
+        values = [getattr(p, attr) for p in cfg.projects]
+        dupes = sorted({v for v in values if values.count(v) > 1})
+        if dupes:
+            raise ConfigError(f"Duplicate project {attr.replace('_', ' ')}: {', '.join(dupes)}")
+    return cfg

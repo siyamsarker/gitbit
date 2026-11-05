@@ -39,9 +39,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from .redact import redact
 
 if TYPE_CHECKING:
     from .sync import RepoResult
@@ -52,7 +55,7 @@ logger = logging.getLogger(__name__)
 STATE_FILE = Path.home() / ".gitbit" / "state.json"
 
 
-def load_state(path: Path = STATE_FILE) -> dict:
+def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
     """Load the gitbit state file from disk.
 
     Returns an empty state skeleton if the file does not exist or its
@@ -67,7 +70,7 @@ def load_state(path: Path = STATE_FILE) -> dict:
         last-sync metadata. If the file is absent or corrupt, returns
         ``{"repos": {}}``.
     """
-    empty: dict = {"repos": {}}
+    empty: dict[str, Any] = {"repos": {}}
     if not path.exists():
         return empty
     try:
@@ -83,7 +86,7 @@ def load_state(path: Path = STATE_FILE) -> dict:
         return empty
 
 
-def save_state(state: dict, path: Path = STATE_FILE) -> None:
+def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
     """Atomically write the state dict to disk.
 
     Writes to a sibling ``.tmp`` file first, then renames it over the real
@@ -99,14 +102,17 @@ def save_state(state: dict, path: Path = STATE_FILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     try:
-        with tmp.open("w", encoding="utf-8") as fh:
+        # 0600: the state file holds repo names and error details; keep it
+        # readable by the owner only.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(state, fh, indent=2)
         tmp.rename(path)
     except OSError as exc:
         logger.error("Failed to save state file %s: %s", path, exc)
 
 
-def record_results(state: dict, results: list["RepoResult"], command: str) -> None:
+def record_results(state: dict[str, Any], results: list["RepoResult"], command: str) -> None:
     """Update the state dict in-place with the results of the latest batch run.
 
     For each RepoResult in ``results``, writes (or overwrites) the entry for
@@ -129,12 +135,12 @@ def record_results(state: dict, results: list["RepoResult"], command: str) -> No
         repos[result.name] = {
             "last_sync_at": now,
             "last_sync_status": "success" if result.success else "failed",
-            "last_error": None if result.success else result.message,
+            "last_error": None if result.success else redact(result.message),
             "last_command": command,
         }
 
 
-def get_failed_repos(state: dict) -> list[str]:
+def get_failed_repos(state: dict[str, Any]) -> list[str]:
     """Return the names of all repos whose last sync ended in failure.
 
     Reads ``state["repos"]`` and collects every repo name where

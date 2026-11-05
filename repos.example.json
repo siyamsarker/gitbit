@@ -10,14 +10,15 @@
       "name": "ProjectA",
       "source": "git@github.com:org/ProjectA.git",
       "dest": "git@backup.example.com:mirrors/ProjectA.git",
-      "auth": {"type": "ssh", "private_key": "~/.ssh/id_rsa"},
+      "auth": {"type": "ssh", "private_key": "~/.ssh/id_ed25519"},
       "lfs": true
     },
     {
       "name": "RepoB",
-      "source": "https://gitlab.com/team/RepoB.git",
-      "dest": "https://git.example.com/team/RepoB.git",
-      "auth": {"type": "https", "token_env": "GITLAB_TOKEN"},
+      "source": "https://old-gitlab.example.com/team/RepoB.git",
+      "dest": "https://new-gitlab.example.com/team/RepoB.git",
+      "source_auth": {"type": "https", "token_env": "OLD_GITLAB_TOKEN"},
+      "dest_auth": {"type": "https", "token_env": "NEW_GITLAB_TOKEN"},
       "lfs": false
     }
   ]
