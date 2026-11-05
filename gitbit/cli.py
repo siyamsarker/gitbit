@@ -1037,7 +1037,11 @@ def verify_cmd(
         "reports",
         f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json",
     )
-    write_report(reports, path)
+    try:
+        write_report(reports, path)
+    except GitMirrorError as e:
+        click.echo(f"Error: cannot write the report: {e}", err=True)
+        sys.exit(1)
     click.echo(f"\nReport: {path}")
     if not all(r.ok for r in reports):
         sys.exit(1)

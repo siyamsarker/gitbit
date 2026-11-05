@@ -29,22 +29,32 @@ State file format
   }
 }
 
-Atomic writes
--------------
-save_state() writes to a .tmp file first, then renames it over the real file.
-This guarantees that a crash mid-write never leaves a corrupt state file — the
-rename is atomic on POSIX systems.
+Atomic, private writes
+----------------------
+save_state() uses fsutil.atomic_write(): a new temporary file (unique name,
+mode 0600) is written and fsync-ed, then renamed over the real file, so a
+crash mid-write never leaves a corrupt state file and a symlink at the state
+path is never written through. The directory is created with
+fsutil.secure_mkdir() (0700; a symlinked directory is refused).
+
+Credentials in old entries
+--------------------------
+gitbit 0.3.x stored raw error output in last_error, which could include
+credentials embedded in a remote URL. load_state() passes every stored
+last_error through redact() (URL credentials and registered secrets), and
+the cleaned value is persisted by the next save_state().
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .exceptions import GitMirrorError
+from .fsutil import atomic_write, secure_mkdir
 from .redact import redact
 
 if TYPE_CHECKING:
@@ -63,6 +73,9 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
     contents cannot be parsed as valid JSON. This makes the function safe
     to call on a fresh system where no state has been recorded yet.
 
+    Every stored ``last_error`` string is passed through ``redact()``:
+    entries written by older versions may contain credentials.
+
     Args:
         path: Filesystem path to the state JSON file. Defaults to STATE_FILE.
 
@@ -78,9 +91,12 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         with path.open(encoding="utf-8") as fh:
             data = json.load(fh)
         # Guard against a file that is valid JSON but has the wrong shape.
-        if not isinstance(data, dict) or "repos" not in data:
+        if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
             logger.warning("State file at %s has unexpected format; resetting.", path)
             return empty
+        for info in data["repos"].values():
+            if isinstance(info, dict) and isinstance(info.get("last_error"), str):
+                info["last_error"] = redact(info["last_error"])
         return data
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("Could not read state file %s (%s); starting fresh.", path, exc)
@@ -88,28 +104,24 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
 
 
 def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
-    """Atomically write the state dict to disk.
+    """Atomically write the state dict to disk (mode 0600).
 
-    Writes to a sibling ``.tmp`` file first, then renames it over the real
-    file. The rename is atomic on POSIX systems, so a crash during the write
-    can never leave the state file in a partially written (corrupt) state.
+    Uses fsutil.atomic_write(), so a crash during the write can never leave
+    the state file partially written, and a symlink at `path` is refused.
+    The parent directory is created (0700) if it does not yet exist.
 
-    The parent directory is created automatically if it does not yet exist.
+    A failure is logged, not raised: the batch has already run, and its
+    results are still shown in the summary.
 
     Args:
         state: The state dict to serialise. Must be JSON-serialisable.
         path:  Destination path. Defaults to STATE_FILE.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
     try:
-        # 0600: the state file holds repo names and error details; keep it
-        # readable by the owner only.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2)
-        tmp.rename(path)
-    except OSError as exc:
+        secure_mkdir(path.parent)
+        # 0600: the state file holds repo names and error details.
+        atomic_write(path, json.dumps(state, indent=2))
+    except (OSError, GitMirrorError) as exc:
         logger.error("Failed to save state file %s: %s", path, exc)
 
 
