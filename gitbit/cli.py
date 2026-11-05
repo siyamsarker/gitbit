@@ -26,7 +26,23 @@ Architecture notes
   four batch commands.
 
   _setup_logging() is called at the start of every command so the log level
-  and format are consistent regardless of which subcommand is invoked.
+  and format are consistent regardless of which subcommand is invoked. It
+  resolves ~/.gitbit once (fsutil.resolve_trusted: $HOME may be a trusted
+  link), creates it and its logs directory owner-only (fsutil.secure_mkdir)
+  and tightens log files older versions left readable to others.
+
+  Data directories (mirrors_dir, work_dir, sync --mirrors-dir) are resolved
+  once when loaded and prepared by _prepare_data_dir(): inside ~/.gitbit
+  they belong to gitbit and are tightened; elsewhere a shared directory is
+  refused, never chmod-ed.
+
+  main() sets the process umask to 077 before any command runs, so every
+  file and directory gitbit, git and git-lfs create (mirror objects, refs,
+  packs, export archives, reports, temporary files) is owner-only (0600 /
+  0700). Mirrors and archives contain complete repository and project data;
+  the default umask (typically 022) would make them readable by every local
+  user. git honours the umask unless a repository sets core.sharedRepository,
+  which gitbit never does.
 
   All commands catch GitMirrorError from the config/sync layers and convert
   them to a user-readable message on stderr + sys.exit(1). Library code never
@@ -59,11 +75,13 @@ from .config import (
     MigrationConfig,
     MigrationProject,
     RepoConfig,
+    is_gitbit_owned,
     load_config,
     load_migration_config,
     validate_config,
 )
 from .exceptions import GitMirrorError
+from .fsutil import resolve_trusted, restrict_file, secure_mkdir
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
@@ -103,6 +121,9 @@ _LOG_FILE = _LOG_DIR / "gitbit.log"
 _LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB per file before rotation
 _LOG_BACKUP_COUNT = 5  # keep 5 rotated files → up to 30 MB total
 
+# Process umask set by main(): new files 0600, new directories 0700.
+_PRIVATE_UMASK = 0o077
+
 # Parses a structured line written by the file log handler:
 #   2026-05-08T10:30:00 INFO     sync-all     [Test Project] Cloning mirror...
 _LOG_LINE_RE = re.compile(
@@ -140,6 +161,17 @@ class _CommandFilter(logging.Filter):
         return True
 
 
+def _prepare_data_dir(path: str) -> None:
+    """Create or check a top-level data directory (mirrors_dir, work_dir).
+
+    Inside ~/.gitbit (the defaults) the directory is gitbit's own and is
+    tightened to owner-only if an older version or a umask-002 system left
+    it open; a directory the user configured elsewhere is refused instead
+    (fsutil.secure_mkdir). `path` must already be resolved.
+    """
+    secure_mkdir(path, private=is_gitbit_owned(path))
+
+
 def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
     """Configure root logger for the current command invocation.
 
@@ -149,6 +181,12 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
 
     The file handler includes the command name in every entry so logs from
     different commands can be filtered by source. Console output is unchanged.
+
+    ~/.gitbit and its logs directory are gitbit's own: they are created, or
+    tightened, to 0700, and refused if they are symlinks. Log files left
+    world-readable by gitbit 0.3.x (only new files used to get 0600) are
+    chmod-ed to 0600 — regular files owned by the user only, never through
+    a symlink (fsutil.restrict_file). Exits 1 if a directory is unsafe.
 
     Args:
         verbose: When True, sets log level to DEBUG.
@@ -164,9 +202,21 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
         )
     )
 
-    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        # Resolved once ($HOME may legitimately be a link); used from here on.
+        log_dir = Path(resolve_trusted(_LOG_DIR))
+        secure_mkdir(log_dir.parent, private=True)
+        secure_mkdir(log_dir, private=True)
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    log_file = log_dir / _LOG_FILE.name
+    for old_log in [log_file] + [
+        log_dir / f"{_LOG_FILE.name}.{i}" for i in range(1, _LOG_BACKUP_COUNT + 1)
+    ]:
+        restrict_file(old_log)
     file_handler = _PrivateRotatingFileHandler(
-        _LOG_FILE,
+        log_file,
         maxBytes=_LOG_MAX_BYTES,
         backupCount=_LOG_BACKUP_COUNT,
         encoding="utf-8",
@@ -277,6 +327,9 @@ class _GitbitGroup(click.Group):
 @click.version_option(__version__, prog_name="gitbit")
 def main() -> None:
     """Gitbit — mirror Git repositories with full ref fidelity."""
+    # Owner-only for everything created from here on, by gitbit and by the
+    # git / git-lfs processes it starts (they inherit the umask).
+    os.umask(_PRIVATE_UMASK)
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +555,7 @@ def _run_batch(
         git_ops.ensure_git_version()
         # Hold the lock for the whole run, including the state read/write, so
         # two concurrent runs can neither race on mirrors nor clobber state.
+        _prepare_data_dir(cfg.global_config.mirrors_dir)
         with run_lock(cfg.global_config.mirrors_dir):
             results = _run_selected(
                 command,
@@ -791,8 +845,12 @@ def sync_single(
     _setup_logging(verbose, "sync")
 
     # Expand ~ and $VAR in the mirrors-dir path since Click does not do this
-    # automatically (unlike GlobalConfig's Pydantic validator).
-    mirrors_dir = os.path.expandvars(os.path.expanduser(mirrors_dir))
+    # automatically, then resolve trusted links once, like GlobalConfig does.
+    try:
+        mirrors_dir = resolve_trusted(os.path.expandvars(os.path.expanduser(mirrors_dir)))
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
     secs = timeout or 300
 
     # Build a minimal RepoConfig with no auth block — credentials come from
@@ -805,6 +863,7 @@ def sync_single(
 
     try:
         git_ops.ensure_git_version()
+        _prepare_data_dir(mirrors_dir)
         with run_lock(mirrors_dir):
             result = sync_repo(
                 repo,
@@ -950,6 +1009,7 @@ def migrate_cmd(
     cfg, ctx = _load_migration(config_path, force_overwrite)
     work_dir = cfg.global_config.work_dir
     try:
+        _prepare_data_dir(work_dir)
         with run_lock(work_dir):
             state = load_state(STATE_FILE)
             selected = _select_repos(
@@ -1032,12 +1092,14 @@ def verify_cmd(
         reports.append(report)
         tag = "OK  " if report.ok else "FAIL"
         click.echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")
-    path = report_path or os.path.join(
-        cfg.global_config.work_dir,
-        "reports",
-        f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json",
-    )
-    write_report(reports, path)
+    try:
+        path = report_path or os.path.join(
+            ctx.subdir("reports"), f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
+        )
+        write_report(reports, path)
+    except GitMirrorError as e:
+        click.echo(f"Error: cannot write the report: {e}", err=True)
+        sys.exit(1)
     click.echo(f"\nReport: {path}")
     if not all(r.ok for r in reports):
         sys.exit(1)

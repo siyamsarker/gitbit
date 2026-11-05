@@ -134,6 +134,34 @@ class TestVerifyCommand:
         reports = list((Path(world.cfg.global_config.work_dir) / "reports").glob("verify-*.json"))
         assert len(reports) == 1
 
+    def test_symlinked_report_refused(self, world: World, config: str, tmp_path: Path) -> None:
+        self._migrated(world)
+        victim = tmp_path / "victim.txt"
+        victim.write_text("original")
+        report = tmp_path / "v.json"
+        report.symlink_to(victim)
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 1
+        assert "symbolic link" in result.output
+        assert victim.read_text() == "original"
+
+    def test_symlinked_default_reports_dir_refused(
+        self, world: World, config: str, tmp_path: Path
+    ) -> None:
+        self._migrated(world)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        reports = Path(world.cfg.global_config.work_dir) / "reports"
+        if reports.exists():
+            for f in reports.iterdir():
+                f.unlink()
+            reports.rmdir()
+        reports.symlink_to(outside, target_is_directory=True)
+        result = invoke("verify", "-c", config)
+        assert result.exit_code == 1
+        assert "symbolic link" in result.output
+        assert list(outside.iterdir()) == []
+
     def test_mismatch(self, world: World, config: str) -> None:
         self._migrated(world)
         world.dst_refs["refs/heads/main"] = "0" * 40

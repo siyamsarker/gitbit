@@ -7,16 +7,22 @@ the same time, which causes git lock failures and can corrupt mirrors.
 run_lock() takes an exclusive, non-blocking flock on '<directory>/.gitbit.lock'
 for the duration of a command. The lock is released automatically when the
 process exits, even if it crashes, so a stale lock file never blocks a run.
+
+The directory is created with fsutil.secure_mkdir() (0700; a symlink or a
+directory owned by someone else is refused) and the lock file is opened with
+O_NOFOLLOW, so a planted symlink can never make gitbit truncate or write
+another file. The file is only truncated (to record the holder's PID) after
+the lock is held, so a refused run never clobbers the running one's PID.
 """
 
 from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Iterator
 
 from .exceptions import LockError
+from .fsutil import open_nofollow, secure_mkdir
 
 try:
     import fcntl
@@ -31,14 +37,17 @@ def run_lock(directory: str) -> Iterator[None]:
     """Hold an exclusive lock on `directory` while the with-block runs.
 
     Args:
-        directory: The mirrors (or work) directory to lock. Created if missing.
+        directory: The mirrors (or work) directory to lock. Created (0700) if missing.
 
     Raises:
-        LockError: If another process already holds the lock.
+        LockError:       If another process already holds the lock.
+        UnsafePathError: If the directory or the lock file is a symlink, or the
+                         directory is owned by another user.
     """
-    Path(directory).mkdir(parents=True, exist_ok=True)
+    secure_mkdir(directory)
     path = os.path.join(directory, LOCK_FILE_NAME)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    # No O_TRUNC: the file is truncated only once the lock is ours (below).
+    fd = open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if fcntl is not None:
             try:

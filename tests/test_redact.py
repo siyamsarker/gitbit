@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import sys
 
+import pytest
+
 from gitbit.redact import RedactingFilter, redact, register_secret
 
 
@@ -24,6 +26,50 @@ class TestRedact:
         result = redact(text)
         assert "unregistered-xyz" not in result
         assert "https://***@host/g/p.git/" in result
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            # token as the user name, no ':' (GitLab accepts this form)
+            ("https://glpat-SECRET@h/x.git", "https://***@h/x.git"),
+            # '@' inside the password: everything up to the LAST '@' is userinfo
+            ("https://user:p@ss@h/x", "https://***@h/x"),
+            ("http://u:t@h:8080/x", "http://***@h:8080/x"),
+            ("'https://oauth2:tok@h' failed", "'https://***@h' failed"),
+            ("https://tok@h?x=1", "https://***@h?x=1"),
+            ("https://u:it's@h/x", "https://***@h/x"),  # "'" is legal in userinfo
+            # git prints configured URLs raw: any character may be in a password
+            ("https://u:p?x@h/x", "https://***@h/x"),
+            ("https://u:p#x@h/x", "https://***@h/x"),
+            ("https://u:p\\x@h/x", "https://***@h/x"),
+            ('https://u:p"x@h/x', "https://***@h/x"),
+            ("https://u:p<x>`y@h/x", "https://***@h/x"),
+            ('url="https://u:t@h"', 'url="https://***@h"'),
+            # other schemes: ssh user names are masked too (acceptable)
+            ("ssh://git@host:2222/g/p.git", "ssh://***@host:2222/g/p.git"),
+            (
+                "two https://a:b@h1/x and https://c@h2/y",
+                "two https://***@h1/x and https://***@h2/y",
+            ),
+        ],
+    )
+    def test_userinfo_forms_are_masked(self, text: str, expected: str) -> None:
+        assert redact(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "contact a@b.com for access",
+            "mailto:a@b.com",
+            "https://h/x?email=a@b.com",
+            "https://h/path?x=a@b",
+            "https://h/users/@me",
+            "git@github.com:org/repo.git",  # scp-like: no credentials, nothing to mask
+            "https://example.com and a@b.com",
+        ],
+    )
+    def test_no_over_masking(self, text: str) -> None:
+        assert redact(text) == text
 
     def test_url_without_credentials_untouched(self) -> None:
         assert redact("https://host/g/p.git") == "https://host/g/p.git"

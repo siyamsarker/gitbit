@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from gitbit.exceptions import UnsafePathError
 from gitbit.verify import (
     Check,
     VerifyReport,
@@ -168,6 +170,52 @@ class TestReport:
         data = json.loads(path.read_text())
         assert data["ok"] is True and data["projects"][0]["ok"] is True
         assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+    def test_write_report_new_directories_owner_only(self, tmp_path: Path) -> None:
+        path = tmp_path / "work" / "reports" / "r.json"
+        old = os.umask(0o022)
+        try:
+            write_report([VerifyReport("p", "g/p", "g/p")], str(path))
+        finally:
+            os.umask(old)
+        assert oct(path.parent.stat().st_mode & 0o777) == "0o700"
+        assert oct(path.parent.parent.stat().st_mode & 0o777) == "0o700"
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+        assert [p.name for p in path.parent.iterdir()] == ["r.json"]  # no temp file left
+
+    def test_write_report_follows_own_link_but_refuses_shared_parent(self, tmp_path: Path) -> None:
+        # The directory is resolved once (trusted links only) and must be private.
+        real = tmp_path / "real"
+        real.mkdir()
+        (tmp_path / "via-link").symlink_to(real, target_is_directory=True)
+        write_report([VerifyReport("p", "g/p", "g/p")], str(tmp_path / "via-link" / "r.json"))
+        assert json.loads((real / "r.json").read_text())["ok"] is True
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        shared.chmod(0o1777)
+        with pytest.raises(UnsafePathError, match="group/world-writable"):
+            write_report([VerifyReport("p", "g/p", "g/p")], str(shared / "r.json"))
+        assert list(shared.iterdir()) == []
+
+    def test_write_report_resolves_dot_dot_physically(self, tmp_path: Path) -> None:
+        (tmp_path / "a" / "lk-target").mkdir(parents=True)
+        (tmp_path / "b").mkdir()
+        (tmp_path / "b" / "lk").symlink_to(tmp_path / "a" / "lk-target")
+        write_report(
+            [VerifyReport("p", "g/p", "g/p")], str(tmp_path / "b" / "lk" / ".." / "r.json")
+        )
+        assert (tmp_path / "a" / "r.json").is_file()
+        assert not (tmp_path / "b" / "r.json").exists()
+
+    def test_write_report_refuses_symlink_and_leaves_target(self, tmp_path: Path) -> None:
+        victim = tmp_path / "victim.txt"
+        victim.write_text("original")
+        path = tmp_path / "r.json"
+        path.symlink_to(victim)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            write_report([VerifyReport("p", "g/p", "g/p")], str(path))
+        assert victim.read_text() == "original"
+        assert path.is_symlink()
 
 
 class TestFsckCheck:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,7 +15,7 @@ import pytest
 import requests
 import responses
 
-from gitbit.exceptions import GitLabAPIError
+from gitbit.exceptions import GitLabAPIError, UnsafePathError
 from gitbit.gitlab_api import GitLabClient, Version, client_for
 
 BASE = "https://gl.example.com"
@@ -724,8 +726,113 @@ class TestExport:
     @responses.activate
     def test_write_error_raises(self, client: GitLabClient, tmp_path: Path) -> None:
         responses.get(f"{API}/projects/7/export/download", body=b"abc")
-        with pytest.raises(GitLabAPIError, match="download failed"):
+        with pytest.raises(UnsafePathError, match="Cannot use .*missing-dir"):
             client.download_export(7, str(tmp_path / "missing-dir" / "a.tar.gz"))
+        assert len(responses.calls) == 0
+
+    @responses.activate
+    def test_http_error_removes_part(self, client: GitLabClient, tmp_path: Path) -> None:
+        responses.get(f"{API}/projects/7/export/download", status=404, json={})
+        with pytest.raises(GitLabAPIError):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert list(tmp_path.iterdir()) == []
+
+    @responses.activate
+    def test_archive_is_owner_only_whatever_the_umask(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        responses.get(f"{API}/projects/7/export/download", body=b"archive")
+        old = os.umask(0o022)
+        try:
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE((tmp_path / "a.tar.gz").stat().st_mode) == 0o600
+
+    @responses.activate
+    def test_stale_own_part_file_replaced(self, client: GitLabClient, tmp_path: Path) -> None:
+        responses.get(f"{API}/projects/7/export/download", body=b"fresh")
+        (tmp_path / "a.tar.gz.part").write_bytes(b"stale bytes from a killed run")
+        assert client.download_export(7, str(tmp_path / "a.tar.gz")) == 5
+        assert (tmp_path / "a.tar.gz").read_bytes() == b"fresh"
+        assert not (tmp_path / "a.tar.gz.part").exists()
+
+    @responses.activate
+    def test_symlinked_part_refused_before_any_request(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        responses.get(f"{API}/projects/7/export/download", body=b"attacker-chosen")
+        victim = tmp_path / "victim"
+        victim.write_text("original")
+        (tmp_path / "a.tar.gz.part").symlink_to(victim)
+        with pytest.raises(UnsafePathError, match="not a regular file"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert victim.read_text() == "original"
+        assert (tmp_path / "a.tar.gz.part").is_symlink()
+        assert len(responses.calls) == 0
+
+    @responses.activate
+    def test_part_directory_refused(self, client: GitLabClient, tmp_path: Path) -> None:
+        (tmp_path / "a.tar.gz.part").mkdir()
+        with pytest.raises(UnsafePathError, match="not a regular file"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+
+    @responses.activate
+    def test_part_of_another_user_refused(
+        self, client: GitLabClient, tmp_path: Path, mocker
+    ) -> None:
+        # Pretend to be another user (creating a foreign file needs root).
+        (tmp_path / "a.tar.gz.part").write_bytes(b"theirs")
+        mocker.patch("gitbit.fsutil.os.geteuid", return_value=os.geteuid() + 1)
+        with pytest.raises(UnsafePathError, match="not owned by"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert (tmp_path / "a.tar.gz.part").read_bytes() == b"theirs"
+
+    @responses.activate
+    def test_part_planted_after_cleanup_refused_and_left_alone(
+        self, client: GitLabClient, tmp_path: Path, mocker
+    ) -> None:
+        victim = tmp_path / "victim"
+        victim.write_text("original")
+        part = tmp_path / "a.tar.gz.part"
+        mocker.patch(
+            "gitbit.gitlab_api.remove_stale_file", side_effect=lambda p: part.symlink_to(victim)
+        )
+        with pytest.raises(UnsafePathError, match="appeared"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert part.is_symlink() and victim.read_text() == "original"
+
+    @responses.activate
+    def test_symlinked_archive_path_refused_before_any_request(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        responses.get(f"{API}/projects/7/export/download", body=b"attacker-chosen")
+        victim = tmp_path / "victim"
+        victim.write_text("original")
+        (tmp_path / "a.tar.gz").symlink_to(victim)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert victim.read_text() == "original"
+        assert len(responses.calls) == 0
+        assert not (tmp_path / "a.tar.gz.part").exists()
+
+    @responses.activate
+    def test_archive_link_planted_during_download_is_replaced_not_followed(
+        self, client: GitLabClient, tmp_path: Path, mocker
+    ) -> None:
+        victim = tmp_path / "victim"
+        victim.write_text("original")
+        dest = tmp_path / "a.tar.gz"
+        responses.get(f"{API}/projects/7/export/download", body=b"archive")
+
+        def chunks(*a: object, **k: object) -> Iterator[bytes]:
+            dest.symlink_to(victim)  # planted while the archive streams in
+            yield b"archive"
+
+        mocker.patch.object(requests.Response, "iter_content", side_effect=chunks)
+        client.download_export(7, str(dest))
+        assert victim.read_text() == "original"
+        assert not dest.is_symlink() and dest.read_bytes() == b"archive"
 
 
 class TestImport:

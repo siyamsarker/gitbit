@@ -39,7 +39,12 @@ Path expansion
 --------------
 Both AuthConfig.private_key and GlobalConfig.mirrors_dir apply os.expanduser()
 and os.expandvars() via Pydantic field validators, so paths like
-'~/keys/id_rsa' and '$HOME/mirrors' work transparently.
+'~/keys/id_rsa' and '$HOME/mirrors' work transparently. The data directories
+(GlobalConfig.mirrors_dir, MigrationGlobal.work_dir) are then canonicalised
+once with fsutil.resolve_trusted(): only trusted symbolic links are followed
+(an untrusted one raises UnsafePathError while loading), and the resolved,
+link-free path is what every later check and git command uses.
+is_gitbit_owned() tells whether such a directory lies in ~/.gitbit.
 """
 
 from __future__ import annotations
@@ -56,6 +61,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from .exceptions import ConfigError
+from .fsutil import resolve_trusted
 
 # GitLab-internal ref namespaces that GitLab (Gitaly) manages itself and rejects
 # on push with "deny updating a hidden ref". They are fetched from the source
@@ -89,7 +95,7 @@ def _is_http(url: str) -> bool:
 # Repo names become directory names under mirrors_dir. Disallowing path
 # separators and a leading dot rules out traversal ("..", "../x") and hidden
 # directories.
-_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9 _.@+-]*$")
+_REPO_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 _.@+-]*")  # used with fullmatch()
 
 
 class AuthConfig(BaseModel):
@@ -218,7 +224,8 @@ class RepoConfig(BaseModel):
     @classmethod
     def check_name(cls, v: str) -> str:
         """Reject names that are unsafe to use as a directory name."""
-        if not _REPO_NAME_RE.match(v):
+        # fullmatch, not match + '$': '$' also matches before a trailing newline.
+        if not _REPO_NAME_RE.fullmatch(v):
             raise ValueError(
                 f"invalid repo name {v!r}: use letters, digits, space and '_.@+-' "
                 "only, and do not start with '.'"
@@ -297,8 +304,12 @@ class GlobalConfig(BaseModel):
     @field_validator("mirrors_dir")
     @classmethod
     def expand_dir(cls, v: str) -> str:
-        """Expand ~ and $ENVVAR references in the mirrors directory path at parse time."""
-        return os.path.expandvars(os.path.expanduser(v))
+        """Expand ~ and $ENVVAR, then resolve trusted links once (fsutil.resolve_trusted).
+
+        Raises:
+            UnsafePathError: If the path goes through an untrusted symbolic link.
+        """
+        return resolve_trusted(os.path.expandvars(os.path.expanduser(v)))
 
 
 class Config(BaseModel):
@@ -329,6 +340,36 @@ class Config(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+def gitbit_home() -> str:
+    """gitbit's own directory, '~/.gitbit' (not resolved)."""
+    return os.path.join(os.path.expanduser("~"), ".gitbit")
+
+
+def is_gitbit_owned(path: str) -> bool:
+    """True if a resolved path is ~/.gitbit or inside it.
+
+    Directories there belong to gitbit (default mirrors_dir and work_dir), so
+    gitbit tightens them (secure_mkdir(private=True)) instead of refusing
+    them when an older version or a umask-002 system left them open.
+    """
+    home = resolve_trusted(gitbit_home())
+    return path == home or path.startswith(home + os.sep)
+
+
+def _same_directory_groups(names: list[str]) -> list[list[str]]:
+    """Groups of names that would share one directory on a case-insensitive file system.
+
+    Names double as mirror directory names. macOS (APFS, by default) and
+    Windows file systems ignore case, so 'Repo' and 'repo' are one directory.
+    Names are ASCII (see _REPO_NAME_RE / _PROJECT_PATH_RE), so casefold() is
+    an exact model of that comparison.
+    """
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault(name.casefold(), []).append(name)
+    return [group for group in groups.values() if len(group) > 1]
+
+
 def load_config(path: str) -> Config:
     """Load and validate a gitbit configuration file from disk.
 
@@ -350,6 +391,8 @@ def load_config(path: str) -> Config:
                      for example, a missing required field, a value outside an
                      allowed range, or a wrong type. The error message includes
                      the Pydantic validation report for easy debugging.
+        ConfigError: If two repos have names that differ only by case (or not
+                     at all): they would share one mirror directory.
     """
     try:
         with open(path) as f:
@@ -359,9 +402,16 @@ def load_config(path: str) -> Config:
     except json.JSONDecodeError as e:
         raise ConfigError(f"Invalid JSON in config: {e}")
     try:
-        return Config.model_validate(data)
+        cfg = Config.model_validate(data)
     except ValidationError as e:
         raise ConfigError(f"Config validation failed:\n{e}")
+    dupes = _same_directory_groups([r.name for r in cfg.repos])
+    if dupes:
+        raise ConfigError(
+            "Duplicate repository names (compared ignoring case: they are directory "
+            "names): " + "; ".join(", ".join(group) for group in dupes)
+        )
+    return cfg
 
 
 @dataclass
@@ -403,7 +453,8 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
     Checks performed (in order):
       1. Duplicate repo names (error): Each repo name is used as a directory
          name inside mirrors_dir. Duplicates would cause one repo's mirror to
-         silently overwrite another's on the first sync.
+         silently overwrite another's on the first sync. Names are compared
+         ignoring case (case-insensitive file systems such as default APFS).
       2. mirrors_dir existence (warning): The directory is created automatically
          by import_repo() on first use, so missing is expected on a fresh setup.
          It is a warning, not an error, because the sync will still succeed.
@@ -434,18 +485,19 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
     # --- Check 1: Duplicate repository names ---
     # Names double as directory names; duplicates would cause one repo to
     # silently overwrite another's mirror on the first sync run.
-    seen: set[str] = set()
-    for repo in cfg.repos:
-        if repo.name in seen:
+    for group in _same_directory_groups([repo.name for repo in cfg.repos]):
+        for name in group[1:]:
             issues.append(
                 ValidationIssue(
                     field="name",
-                    message=f"Duplicate repository name '{repo.name}'",
+                    message=(
+                        f"Duplicate repository name '{name}' (same directory as '{group[0]}'; "
+                        "names are compared ignoring case)"
+                    ),
                     severity="error",
-                    repo=repo.name,
+                    repo=name,
                 )
             )
-        seen.add(repo.name)
 
     # --- Check 2: mirrors_dir existence ---
     # A missing mirrors_dir is expected on a first-time setup — import_repo()
@@ -794,7 +846,9 @@ class GitLabPair(BaseModel):
     dest: GitLabServerConfig
 
 
-_PROJECT_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$")
+# Used with fullmatch(). Segments never start with '.', so project names can
+# never collide with gitbit's own '.partial' / '.wikis' directories.
+_PROJECT_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
 
 
 class MigrationProject(BaseModel):
@@ -821,7 +875,7 @@ class MigrationProject(BaseModel):
         """Require 'namespace/project' paths with safe characters."""
         if v is not None:
             v = v.strip("/")
-            if not _PROJECT_PATH_RE.match(v) or ".." in v:
+            if not _PROJECT_PATH_RE.fullmatch(v) or ".." in v:
                 raise ValueError(f"invalid project path {v!r}: expected 'group/project'")
         return v
 
@@ -865,8 +919,12 @@ class MigrationGlobal(BaseModel):
     @field_validator("work_dir")
     @classmethod
     def expand_dir(cls, v: str) -> str:
-        """Expand ~ and $ENVVAR references in the work directory path."""
-        return os.path.expandvars(os.path.expanduser(v))
+        """Expand ~ and $ENVVAR, then resolve trusted links once (fsutil.resolve_trusted).
+
+        Raises:
+            UnsafePathError: If the path goes through an untrusted symbolic link.
+        """
+        return resolve_trusted(os.path.expandvars(os.path.expanduser(v)))
 
     @field_validator("exclude_refs")
     @classmethod
@@ -896,7 +954,8 @@ def load_migration_config(path: str) -> MigrationConfig:
     Raises:
         ConfigError: If the file is missing, is not valid JSON, fails schema
                      validation, or lists the same source or destination
-                     project twice.
+                     project twice (source names are compared ignoring case:
+                     they are directory names).
     """
     try:
         with open(path) as f:
@@ -909,9 +968,14 @@ def load_migration_config(path: str) -> MigrationConfig:
         cfg = MigrationConfig.model_validate(data)
     except ValidationError as e:
         raise ConfigError(f"Config validation failed:\n{e}")
-    for attr in ("name", "target_path"):
-        values = [getattr(p, attr) for p in cfg.projects]
-        dupes = sorted({v for v in values if values.count(v) > 1})
-        if dupes:
-            raise ConfigError(f"Duplicate project {attr.replace('_', ' ')}: {', '.join(dupes)}")
+    names = _same_directory_groups([p.name for p in cfg.projects])
+    if names:
+        raise ConfigError(
+            "Duplicate project name (compared ignoring case: names are directory names): "
+            + "; ".join(", ".join(group) for group in names)
+        )
+    targets = [p.target_path for p in cfg.projects]
+    dupes = sorted({t for t in targets if targets.count(t) > 1})
+    if dupes:
+        raise ConfigError(f"Duplicate project target path: {', '.join(dupes)}")
     return cfg

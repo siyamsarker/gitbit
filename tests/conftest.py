@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 from tenacity import wait_none
@@ -24,6 +26,15 @@ def _isolated_home(
     monkeypatch.setattr(cli, "STATE_FILE", home / ".gitbit" / "state.json")
     monkeypatch.setattr(cli, "_LOG_DIR", home / ".gitbit" / "logs")
     monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
+
+
+@pytest.fixture(autouse=True)
+def _restore_umask() -> Iterator[None]:
+    """The CLI sets a process-wide umask of 077; never let it leak into other tests."""
+    original = os.umask(0o022)
+    os.umask(original)
+    yield
+    os.umask(original)
 
 
 @pytest.fixture(autouse=True)

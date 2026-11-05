@@ -444,7 +444,7 @@ def test_clone_sees_conditional_includes_of_the_new_repository(
             url, str(mirrors / "r"), env=_gitbit_env(url, False), timeout=30, dry_run=False
         )
     assert hits == []
-    assert not (mirrors / "r").exists() and not (mirrors / "r.partial").exists()
+    assert not (mirrors / "r").exists() and not (mirrors / ".partial" / "r").exists()
 
 
 def test_pushinsteadof_base_with_space_is_parsed_correctly(tmp_path: Path) -> None:

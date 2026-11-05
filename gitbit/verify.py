@@ -17,6 +17,9 @@ every check with severity 'error' passes. Checks performed:
     wiki pages                                 (counts must be equal)
     labels, milestones                         (every source title must exist)
     LFS storage                                (warning: statistics are async)
+
+Reports are written with fsutil.atomic_write() (mode 0600, never through a
+symlink); missing report directories are created 0700.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from typing import Any, Iterable, Optional, Sequence
 
 from . import git_ops
 from .exceptions import GitMirrorError
+from .fsutil import atomic_write, resolve_trusted, secure_mkdir
 from .gitlab_api import GitLabClient
 
 
@@ -230,25 +234,40 @@ def api_checks(
     return checks
 
 
-def fsck_check(mirror_dir: str, *, timeout: int) -> Optional[Check]:
-    """Run git fsck on a local mirror if it exists."""
+def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) -> Optional[Check]:
+    """Run git fsck on a local mirror if it exists.
+
+    The check is named 'fsck <label>' (default: the directory name).
+    """
     if not os.path.isdir(mirror_dir):
         return None
+    name = f"fsck {label or os.path.basename(mirror_dir)}"
     try:
         git_ops.fsck_mirror(mirror_dir, timeout=timeout)
-        return Check(f"fsck {os.path.basename(mirror_dir)}", True, "no corruption")
+        return Check(name, True, "no corruption")
     except GitMirrorError as e:
-        return Check(f"fsck {os.path.basename(mirror_dir)}", False, str(e).splitlines()[0])
+        return Check(name, False, str(e).splitlines()[0])
 
 
 def write_report(reports: list[VerifyReport], path: str) -> None:
-    """Write verification reports as JSON (owner-only permissions)."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    """Write verification reports as JSON, atomically and owner-only (0600).
+
+    The parent directory is resolved with resolve_trusted() (e.g. a --report
+    path below a linked $HOME), created with secure_mkdir() (0700) if missing,
+    and must be a private directory of the user either way.
+
+    Raises:
+        UnsafePathError: If `path` or its directory is a symbolic link, or the
+                         directory is shared or owned by someone else. A link
+                         at `path` is left unchanged.
+    """
+    # The directory is resolved once (trusted links only); the file name itself
+    # is never followed.
+    parent = secure_mkdir(resolve_trusted(os.path.dirname(path) or os.curdir))
+    path = os.path.join(parent, os.path.basename(path))
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "ok": all(r.ok for r in reports),
         "projects": [dict(asdict(r), ok=r.ok) for r in reports],
     }
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
+    atomic_write(path, json.dumps(payload, indent=2))

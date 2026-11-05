@@ -35,10 +35,14 @@ Reliability guarantees
       are siblings of GitOperationError, so the retry decorator ignores them.
 
   Atomic clones
-      clone_mirror() builds the mirror in '<dir>.partial' and renames it into
-      place only after git succeeds. An interrupted clone never looks like a
-      valid mirror. It is `git clone --mirror` done in steps (init, configure,
-      guard, fetch, HEAD) so the TLS guard sees the new repository's config.
+      clone_mirror() builds the mirror in '<mirrors>/.partial/<name>' and
+      renames it into place only after git succeeds. An interrupted clone
+      never looks like a valid mirror. It is `git clone --mirror` done in
+      steps (init, configure, guard, fetch, HEAD) so the TLS guard sees the
+      new repository's config. Names cannot start with '.', so the staging
+      area never collides with a repository (gitbit < 0.5 used
+      '<name>.partial', the directory of a repository named 'x.partial').
+      '.partial' is gitbit's own: created, or tightened, to 0700 (secure_mkdir).
 
   Disk space pre-flight
       check_disk_space() is called before git clone --mirror.
@@ -141,6 +145,7 @@ from .exceptions import (
     TLSVerificationDisabledError,
     UnsafeLfsConfigError,
 )
+from .fsutil import secure_mkdir
 from .redact import redact
 
 logger = logging.getLogger(__name__)
@@ -157,9 +162,27 @@ MIN_GIT_VERSION = (2, 31)
 # updates so the destination always ends up identical to the source.
 MIRROR_REFSPEC = "+refs/*:refs/*"
 
-# Suffix of the temporary directory a clone is written to before it is
-# renamed into place.
-PARTIAL_SUFFIX = ".partial"
+# Directory (inside the mirrors directory) where a clone is written before it
+# is renamed into place. Repository names cannot start with '.'.
+PARTIAL_DIR = ".partial"
+
+# Suffix gitbit < 0.5 used for the staging directory ('<name>.partial').
+_LEGACY_PARTIAL_SUFFIX = ".partial"
+
+
+def partial_path(local_dir: str) -> str:
+    """Staging directory of a clone into local_dir: '<parent>/.partial/<name>'."""
+    parent, name = os.path.split(os.path.normpath(local_dir))
+    return os.path.join(parent, PARTIAL_DIR, name)
+
+
+def _remove_partial(partial: str) -> None:
+    """Delete a staging directory; a symlink found there is unlinked, never followed."""
+    if os.path.islink(partial):
+        os.unlink(partial)
+    else:
+        shutil.rmtree(partial, ignore_errors=True)
+
 
 # Lowercase substrings matched against git's stderr to classify a failure as
 # an authentication error rather than a generic/transient git error.
@@ -188,7 +211,9 @@ _REJECTION_PATTERNS = (
 
 # .lfsconfig keys that choose where git-lfs sends LFS traffic (git-lfs-config(5)).
 # `git config --list` prints section and variable names lowercased.
-_LFS_ENDPOINT_KEY_RE = re.compile(r"^(lfs\.(url|pushurl)|remote\..+\.(lfsurl|lfspushurl))$")
+_LFS_ENDPOINT_KEY_RE = re.compile(
+    r"lfs\.(url|pushurl)|remote\..+\.(lfsurl|lfspushurl)"
+)  # fullmatch
 
 # .lfsconfig keys accepted with any value (see "Git LFS safety" above).
 _LFSCONFIG_ALLOWED_KEYS = frozenset(
@@ -469,7 +494,7 @@ def clone_mirror(
     access. `git clone` evaluates conditional includes (`includeIf
     "gitdir:..."`, `includeIf "hasconfig:remote.*.url:..."`) against the
     repository it creates, which no check outside that repository can see.
-    So, inside '<local_dir>.partial':
+    So, inside <partial> = partial_path(local_dir) ('<mirrors>/.partial/<name>'):
 
         git init -q --bare <partial>
         git config -- remote.origin.{url,tagopt,fetch,mirror} ...   (as clone writes)
@@ -477,21 +502,24 @@ def clone_mirror(
         git fetch --prune origin '+refs/*:refs/*'
         git ls-remote --symref origin HEAD  ->  git symbolic-ref HEAD <ref>
 
-    and '<local_dir>.partial' is renamed to local_dir once all of it succeeds.
+    and <partial> is renamed to local_dir once all of it succeeds.
     The result has the same refs, HEAD and origin configuration as a mirror
     clone (every branch, tag, note, replace ref and host-specific ref). HEAD
     is left at git init's default when the source advertises no HEAD symref.
-    Any '.partial' directory left by an interrupted earlier attempt is deleted
-    before each attempt, so a killed clone can always be retried.
+    Any staging directory left by an interrupted earlier attempt is deleted
+    before each attempt, so a killed clone can always be retried. A legacy
+    '<local_dir>.partial' (gitbit < 0.5) is only reported, never deleted: it
+    may be the mirror of a repository named that way.
 
     Raises:
         DiskSpaceError:           If free space at local_dir is below MIN_FREE_GB.
+        UnsafePathError:          If '.partial' is a symlink or not private.
         UnsafeGitConfigError:     If git config would make the fetch unsafe.
         AuthError:                If git reports an authentication failure.
         GitOperationError:        If a step fails after all retry attempts.
     """
     check_disk_space(local_dir, MIN_FREE_GB)
-    partial = local_dir + PARTIAL_SUFFIX
+    partial = partial_path(local_dir)
     fetch_cmd = ["git", "fetch", "--prune", "origin", MIRROR_REFSPEC]
     configure = [
         ["git", "config", "--", key, value] for key, value in _mirror_remote_config(src_url)
@@ -502,8 +530,18 @@ def clone_mirror(
             _run_command(cmd, cwd=partial, env=env, timeout=timeout, dry_run=True)
         return
 
+    secure_mkdir(os.path.dirname(partial), private=True)  # gitbit's own staging area
+    legacy = os.path.normpath(local_dir) + _LEGACY_PARTIAL_SUFFIX
+    if os.path.isdir(legacy):
+        logger.warning(
+            "Found %s, a partial clone left by gitbit < 0.5; it is no longer used. Delete it "
+            "unless a repository is named '%s'",
+            legacy,
+            os.path.basename(legacy),
+        )
+
     def _attempt() -> None:
-        shutil.rmtree(partial, ignore_errors=True)
+        _remove_partial(partial)
         _run_command(["git", "init", "-q", "--bare", partial], env=env, timeout=60)
         for cmd in configure:
             _run_command(cmd, cwd=partial, env=env, timeout=60)
@@ -524,7 +562,7 @@ def clone_mirror(
     try:
         _with_retry(_attempt)
     except BaseException:
-        shutil.rmtree(partial, ignore_errors=True)
+        _remove_partial(partial)
         raise
     os.rename(partial, local_dir)
 
@@ -695,7 +733,7 @@ def check_lfsconfig(local_dir: str, remote_url: str) -> None:
         key, _, value = entry.partition("\n")
         if key in _LFSCONFIG_ALLOWED_KEYS:
             continue
-        if _LFS_ENDPOINT_KEY_RE.match(key):
+        if _LFS_ENDPOINT_KEY_RE.fullmatch(key):
             if value.strip() in endpoints:
                 continue
             # Only the key is shown: the value may embed credentials.
@@ -1070,6 +1108,28 @@ def uses_lfs(local_dir: str) -> bool:
                 f"git grep failed (exit {result.returncode}): {redact(result.stderr.strip())}"
             )
     return False
+
+
+def mirror_origin_url(local_dir: str) -> Optional[str]:
+    """remote.origin.url of a local mirror, or None if unset or unreadable.
+
+    Reads only '<local_dir>/config' (`git config --file`, which ignores
+    include directives by default), so nothing else the directory contains
+    is evaluated.
+    """
+    result = _run_command(
+        [
+            "git",
+            "config",
+            "--file",
+            os.path.join(local_dir, "config"),
+            "--get",
+            "remote.origin.url",
+        ],
+        timeout=60,
+        check=False,
+    )
+    return result.stdout.strip() or None if result.returncode == 0 else None
 
 
 def fsck_mirror(local_dir: str, *, timeout: int) -> None:

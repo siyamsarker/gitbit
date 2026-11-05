@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 from pathlib import Path
 from unittest.mock import patch
 
@@ -50,6 +52,11 @@ class TestLoadState:
         assert result == {"repos": {}}
         assert "unexpected format" in caplog.text.lower()
 
+    def test_returns_empty_when_repos_not_a_dict(self, tmp_path: Path) -> None:
+        state_file = tmp_path / "state.json"
+        state_file.write_text(json.dumps({"repos": ["A"]}), encoding="utf-8")
+        assert load_state(state_file) == {"repos": {}}
+
     def test_returns_empty_on_json_decode_error(self, tmp_path: Path, caplog) -> None:
         state_file = tmp_path / "state.json"
         state_file.write_text("not valid json!!!", encoding="utf-8")
@@ -57,6 +64,47 @@ class TestLoadState:
             result = load_state(state_file)
         assert result == {"repos": {}}
         assert "state file" in caplog.text.lower()
+
+    def test_legacy_credentials_in_last_error_are_redacted(self, tmp_path: Path) -> None:
+        # gitbit <= 0.3.x stored raw git error output, which could contain
+        # credentials embedded in remote URLs.
+        state_file = tmp_path / "state.json"
+        leaked = "fatal: unable to access 'https://oauth2:glpat-SECRET123@gitlab.example/g/p.git/'"
+        data = {
+            "repos": {
+                "A": {"last_sync_status": "failed", "last_error": leaked},
+                "B": {"last_sync_status": "success", "last_error": None},
+                "C": "not-a-dict",
+            }
+        }
+        state_file.write_text(json.dumps(data), encoding="utf-8")
+        state = load_state(state_file)
+        assert "glpat-SECRET123" not in state["repos"]["A"]["last_error"]
+        assert "https://***@gitlab.example/g/p.git/" in state["repos"]["A"]["last_error"]
+        assert state["repos"]["B"]["last_error"] is None
+        assert state["repos"]["C"] == "not-a-dict"
+        # Persisted on the next save.
+        save_state(state, state_file)
+        assert "glpat-SECRET123" not in state_file.read_text(encoding="utf-8")
+
+    def test_legacy_token_as_url_user_name_is_redacted(self, tmp_path: Path) -> None:
+        state_file = tmp_path / "state.json"
+        leaked = "fatal: repository 'https://glpat-NOCOLON42@h/g/p.git/' not found"
+        state_file.write_text(json.dumps({"repos": {"A": {"last_error": leaked}}}))
+        assert load_state(state_file)["repos"]["A"]["last_error"] == (
+            "fatal: repository 'https://***@h/g/p.git/' not found"
+        )
+
+    def test_legacy_registered_secret_in_last_error_is_redacted(self, tmp_path: Path) -> None:
+        from gitbit.redact import register_secret
+
+        register_secret("tok-registered-9876")
+        state_file = tmp_path / "state.json"
+        state_file.write_text(
+            json.dumps({"repos": {"A": {"last_error": "bad token tok-registered-9876"}}}),
+            encoding="utf-8",
+        )
+        assert load_state(state_file)["repos"]["A"]["last_error"] == "bad token ***"
 
     def test_returns_empty_on_oserror(self, tmp_path: Path, caplog) -> None:
         state_file = tmp_path / "state.json"
@@ -91,10 +139,68 @@ class TestSaveState:
         save_state({"repos": {}}, state_file)
         tmp_file = state_file.with_suffix(".tmp")
         assert not tmp_file.exists()
+        assert [p.name for p in tmp_path.iterdir()] == ["state.json"]
+
+    def test_file_and_new_directories_are_owner_only(self, tmp_path: Path) -> None:
+        state_file = tmp_path / "home" / ".gitbit" / "state.json"
+        old = os.umask(0o022)
+        try:
+            save_state({"repos": {}}, state_file)
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(state_file.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(state_file.parent.parent.stat().st_mode) == 0o700
+
+    def test_planted_fixed_tmp_name_is_irrelevant(self, tmp_path: Path) -> None:
+        # The old code always wrote '<state>.tmp' (O_TRUNC, following links).
+        victim = tmp_path / "victim.txt"
+        victim.write_text("original")
+        (tmp_path / "state.tmp").symlink_to(victim)
+        save_state({"repos": {}}, tmp_path / "state.json")
+        assert victim.read_text() == "original"
+        assert json.loads((tmp_path / "state.json").read_text()) == {"repos": {}}
+
+    def test_symlinked_state_file_refused_and_target_unchanged(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        victim = tmp_path / "outside" / "victim.txt"
+        victim.parent.mkdir()
+        victim.write_text("original")
+        state_file = tmp_path / "state.json"
+        state_file.symlink_to(victim)
+        with caplog.at_level(logging.ERROR, logger="gitbit.state"):
+            save_state({"repos": {"A": {}}}, state_file)
+        assert "symbolic link" in caplog.text
+        assert victim.read_text() == "original"
+        assert state_file.is_symlink()
+
+    def test_state_directory_through_own_link_is_followed(self, tmp_path: Path) -> None:
+        # e.g. $HOME -> /data/home: trusted links are resolved once.
+        real = tmp_path / "real"
+        real.mkdir()
+        (tmp_path / ".gitbit").symlink_to(real, target_is_directory=True)
+        save_state({"repos": {}}, tmp_path / ".gitbit" / "state.json")
+        assert json.loads((real / "state.json").read_text()) == {"repos": {}}
+
+    def test_state_directory_through_untrusted_link_refused(self, tmp_path: Path, caplog) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".gitbit").symlink_to(outside, target_is_directory=True)
+        shared.chmod(0o777)  # anyone could have planted or replaced that link
+        try:
+            with caplog.at_level(logging.ERROR, logger="gitbit.state"):
+                save_state({"repos": {}}, shared / ".gitbit" / "state.json")
+        finally:
+            shared.chmod(0o700)
+        assert "writable by other users" in caplog.text
+        assert list(outside.iterdir()) == []
 
     def test_oserror_is_logged_not_raised(self, tmp_path: Path, caplog) -> None:
         state_file = tmp_path / "state.json"
-        with patch("gitbit.state.json.dump", side_effect=OSError("disk full")):
+        with patch("gitbit.fsutil.os.fsync", side_effect=OSError("disk full")):
             with caplog.at_level(logging.ERROR, logger="gitbit.state"):
                 # Should NOT raise
                 save_state({"repos": {}}, state_file)

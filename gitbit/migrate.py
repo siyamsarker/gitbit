@@ -22,6 +22,18 @@ failure (the failure is recorded; nothing is assumed to have worked):
   7. Verify    — verify.api_checks() plus SHA-by-SHA ref comparison.
   8. Freeze    — take the snapshot again; any new ref change or new event on
                  the source fails the project ("source modified during migration").
+
+Local layout (work_dir, every directory 0700 via fsutil.secure_mkdir):
+
+  exports/<name>-<time>.tar.gz   export archives (0600), kept as a backup
+  reports/<name>.json            verification reports (0600)
+  mirrors/<name>                 repository mirror used by the parity step
+  mirrors/.wikis/<name>          wiki mirror; gitbit < 0.5 used
+                                 mirrors/<name>__wiki, which is also the
+                                 mirror directory of a project named
+                                 '<path>__wiki'. Names never start with '.',
+                                 so '.wikis' cannot collide. A legacy wiki
+                                 mirror is moved once (_adopt_legacy_wiki).
 """
 
 from __future__ import annotations
@@ -37,9 +49,10 @@ from pydantic import ValidationError
 
 from . import git_ops
 from .archive import check_archive
-from .auth import build_auth_env, child_env
-from .config import MigrationConfig, MigrationProject, RepoConfig
+from .auth import build_auth_env, child_env, safe_url
+from .config import MigrationConfig, MigrationProject, RepoConfig, is_gitbit_owned
 from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
+from .fsutil import restrict_file, secure_mkdir
 from .gitlab_api import GitLabClient, Version
 from .sync import RepoResult, sync_repo
 from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
@@ -62,6 +75,12 @@ _EXPORT_RUNNING = ("queued", "started", "regeneration_in_progress")
 # Download attempts for a finished export archive.
 _DOWNLOAD_ATTEMPTS = 3
 
+# Directory inside mirrors_dir that holds wiki mirrors ('<mirrors>/.wikis/<name>').
+WIKI_DIR = ".wikis"
+
+# Suffix gitbit < 0.5 used for wiki mirrors ('<mirrors>/<name>__wiki').
+_LEGACY_WIKI_SUFFIX = "__wiki"
+
 
 @dataclass
 class MigrationContext:
@@ -80,11 +99,22 @@ class MigrationContext:
     def work_dir(self) -> str:
         return self.cfg.global_config.work_dir
 
+    def subdir(self, *parts: str) -> str:
+        """Create (or check) a directory gitbit owns inside work_dir; return its path.
+
+        work_dir itself is checked strictly — refused if it is shared with
+        other users or owned by someone else — unless it lies in ~/.gitbit
+        (the default), which gitbit owns and tightens. The subdirectories
+        (exports, reports, mirrors, mirrors/.wikis) are gitbit's own: created
+        0700, or tightened to owner-only if an older version or a umask-002
+        system left them open; a symlink is refused (fsutil.secure_mkdir).
+        """
+        secure_mkdir(self.work_dir, private=is_gitbit_owned(self.work_dir))
+        return secure_mkdir(os.path.join(self.work_dir, *parts), private=True)
+
     def path(self, *parts: str) -> str:
-        """Return a path inside work_dir, creating its parent directory."""
-        full = os.path.join(self.work_dir, *parts)
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        return full
+        """Return a path inside work_dir, creating its parent with subdir()."""
+        return os.path.join(self.subdir(*parts[:-1]), parts[-1])
 
 
 @dataclass
@@ -279,6 +309,10 @@ def export_project(
     )
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
     archive = ctx.path("exports", f"{project.name}-{stamp}.tar.gz")
+    # Archives downloaded by older versions were created with the default umask.
+    exports = os.path.dirname(archive)
+    for entry in os.listdir(exports):
+        restrict_file(os.path.join(exports, entry))
     for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
         try:
             size = ctx.src.download_export(source_id, archive)
@@ -379,17 +413,87 @@ def import_project(
     return dest
 
 
+def _legacy_wiki_mirror(ctx: MigrationContext, project: MigrationProject) -> Optional[str]:
+    """Return '<mirrors>/<name>__wiki' if it is this project's wiki mirror from gitbit < 0.5.
+
+    That directory name is ambiguous: it is also the repository mirror of a
+    project named '<path>__wiki' (in this or another config sharing the
+    work_dir). It is accepted only when it is a real directory (not a
+    symlink), no configured project has that name ignoring case (on a
+    case-insensitive file system 'x__WIKI' is the same directory), and its
+    origin URL (credentials removed) is exactly this project's source wiki
+    URL. Otherwise a warning is logged and None returned.
+    """
+    mirrors = ctx.cfg.global_config.mirrors_dir
+    legacy_name = project.name + _LEGACY_WIKI_SUFFIX
+    legacy = os.path.join(mirrors, legacy_name)
+    if os.path.islink(legacy) or not os.path.isdir(legacy):
+        return None
+    owner = next((p for p in ctx.cfg.projects if p.name.casefold() == legacy_name.casefold()), None)
+    if owner is not None:
+        logger.warning(
+            "[%s] %s not moved: it is the repository mirror of project '%s'",
+            project.name,
+            legacy,
+            owner.source_path,
+        )
+        return None
+    expected = ctx.cfg.gitlab.source.git_url(project.source_path, wiki=True)
+    origin = git_ops.mirror_origin_url(legacy)
+    if origin is None or safe_url(origin) != expected:
+        logger.warning(
+            "[%s] %s not moved: its origin is %s, not this project's wiki %s",
+            project.name,
+            legacy,
+            safe_url(origin) if origin else "unset",
+            expected,
+        )
+        return None
+    return legacy
+
+
+def _adopt_legacy_wiki(ctx: MigrationContext, project: MigrationProject) -> None:
+    """Move this project's wiki mirror from '<mirrors>/<name>__wiki' to '.wikis/<name>'.
+
+    See _legacy_wiki_mirror for when the old directory counts as this wiki.
+    os.rename stays on one file system, so nothing is copied. If both the old
+    and the new location exist, nothing is moved and a warning names both.
+    """
+    mirrors = ctx.cfg.global_config.mirrors_dir
+    legacy = os.path.join(mirrors, project.name + _LEGACY_WIKI_SUFFIX)
+    new = os.path.join(mirrors, WIKI_DIR, project.name)
+    if os.path.lexists(new):
+        if os.path.isdir(legacy) and not os.path.islink(legacy):
+            logger.warning(
+                "[%s] Wiki mirror exists in both %s (gitbit < 0.5) and %s; the old one is "
+                "not used — delete it once you have checked it",
+                project.name,
+                legacy,
+                new,
+            )
+        return
+    if _legacy_wiki_mirror(ctx, project) is None:
+        return
+    os.rename(legacy, os.path.join(ctx.subdir("mirrors", WIKI_DIR), project.name))
+    logger.info("[%s] Moved legacy wiki mirror %s to %s", project.name, legacy, new)
+
+
 def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot) -> None:
-    """Mirror repo (and wiki) from source to destination with the git engine."""
+    """Mirror repo (and wiki) from source to destination with the git engine.
+
+    The repository mirror is '<mirrors>/<name>', the wiki mirror
+    '<mirrors>/.wikis/<name>' (see the module docstring).
+    """
     g = ctx.cfg.global_config
     src, dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
-    targets = [(project.name, False)]
+    targets = [(project.name, False, ctx.subdir("mirrors"))]
     if snap.wiki_refs:
-        targets.append((f"{project.name}__wiki", True))
-    for name, wiki in targets:
+        _adopt_legacy_wiki(ctx, project)
+        targets.append((f"{project.name} (wiki)", True, ctx.subdir("mirrors", WIKI_DIR)))
+    for label, wiki, mirrors_dir in targets:
         try:
             repo = RepoConfig(
-                name=name,
+                name=project.name,
                 source=src.git_url(project.source_path, wiki=wiki),
                 dest=dst.git_url(project.target_path, wiki=wiki),
                 source_auth=src.auth(),
@@ -401,17 +505,17 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
                 allow_insecure_http=src.allow_insecure_http or dst.allow_insecure_http,
             )
         except ValidationError as e:
-            raise MigrationError(f"cannot build the git parity config for {name}: {e}") from e
+            raise MigrationError(f"cannot build the git parity config for {label}: {e}") from e
         result = sync_repo(
             repo,
-            g.mirrors_dir,
+            mirrors_dir,
             timeout=g.timeout,
             dry_run=False,
             exclude_refs=g.exclude_refs,
             git_follow_redirects=g.git_follow_redirects,
         )
         if not result.success:
-            raise MigrationError(f"git parity sync of {name} failed: {result.message}")
+            raise MigrationError(f"git parity sync of {label} failed: {result.message}")
 
 
 def verify_project(
@@ -463,8 +567,17 @@ def verify_project(
         report.checks.append(compare_refs(label, src_refs, dst_refs, g.exclude_refs))
 
     report.checks.extend(api_checks(ctx.src, ctx.dst, source, dest))
-    for suffix in ("", "__wiki"):
-        check = fsck_check(os.path.join(g.mirrors_dir, project.name + suffix), timeout=g.timeout)
+    wiki_mirror, wiki_label = os.path.join(g.mirrors_dir, WIKI_DIR, project.name), "wiki"
+    if not os.path.lexists(wiki_mirror):
+        # Not adopted yet (adoption happens at the next migrate of the wiki).
+        legacy = _legacy_wiki_mirror(ctx, project)
+        if legacy:
+            wiki_mirror, wiki_label = legacy, "wiki, legacy location"
+    for mirror, label in (
+        (os.path.join(g.mirrors_dir, project.name), project.name),
+        (wiki_mirror, f"{project.name} ({wiki_label})"),
+    ):
+        check = fsck_check(mirror, timeout=g.timeout, label=label)
         if check:
             report.checks.append(check)
     return report
@@ -518,6 +631,9 @@ def migrate_project(
                 f"{project.target_path} ({action}), then mirror git refs and verify",
             )
 
+        # Check (or create) the local directories before the servers do any work.
+        for sub in ("exports", "reports"):
+            ctx.subdir(sub)
         before = snapshot(ctx, project)
         logger.info("[%s] Exporting from source", name)
         archive, scheduled_at = export_project(ctx, project, int(plan.source["id"]))

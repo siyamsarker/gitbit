@@ -1414,3 +1414,345 @@ class TestBatchGuards:
             h.flush()
         assert "glpat-cli-log-secret" not in cli._LOG_FILE.read_text()
         assert "push failed ***" in cli._LOG_FILE.read_text()
+
+
+def _modes_under(root: Path) -> dict[str, int]:
+    """Permission bits of root and of everything below it (links not followed)."""
+    import os
+    import stat
+
+    found = {str(root): stat.S_IMODE(os.lstat(root).st_mode)}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            p = os.path.join(dirpath, name)
+            found[p] = stat.S_IMODE(os.lstat(p).st_mode)
+    return found
+
+
+class TestPrivateFilesystem:
+    """S4 / S13: everything gitbit and git create is owner-only, whatever the umask."""
+
+    def test_umask_077_set_by_every_command(self, tmp_path):
+        import os
+
+        from gitbit.exceptions import ConfigError
+
+        config = _make_config_file(tmp_path)
+        os.umask(0o022)  # conftest restores the original umask after the test
+        with patch("gitbit.cli.load_config", side_effect=ConfigError("x")):
+            CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert os.umask(0o022) == 0o077
+
+    def test_files_created_by_a_real_sync_are_owner_only(self, tmp_path, monkeypatch):
+        import os
+        import subprocess
+
+        from gitbit import cli
+
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        work, dest = tmp_path / "work", tmp_path / "dest.git"
+        work.mkdir()
+        for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "c"]):
+            subprocess.run(["git", *args], cwd=work, env=env, check=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(dest)], env=env, check=True)
+        mirrors = tmp_path / "data" / "mirrors"
+
+        os.umask(0o022)  # what a typical login shell uses; conftest restores it
+        result = CliRunner().invoke(
+            main,
+            ["sync", "--source", str(work), "--dest", str(dest), "--mirrors-dir", str(mirrors)],
+        )
+        assert result.exit_code == 0, result.output
+        assert (mirrors / "adhoc" / "HEAD").is_file()
+        gitbit_home = cli._LOG_DIR.parent
+        for root in (tmp_path / "data", gitbit_home):
+            modes = _modes_under(root)
+            assert len(modes) > 2
+            shared = {p: oct(m) for p, m in modes.items() if m & 0o077}
+            assert shared == {}, shared
+        assert _modes_under(cli._LOG_DIR)[str(cli._LOG_FILE)] == 0o600
+
+    def test_gitbit_directories_created_0700(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        for d in (cli._LOG_DIR.parent, cli._LOG_DIR):
+            assert stat.S_IMODE(d.stat().st_mode) == 0o700
+
+    def test_existing_gitbit_home_from_older_version_tightened(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        cli._LOG_DIR.mkdir(parents=True)
+        cli._LOG_DIR.parent.chmod(0o755)
+        cli._LOG_DIR.chmod(0o755)
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        for d in (cli._LOG_DIR.parent, cli._LOG_DIR):
+            assert stat.S_IMODE(d.stat().st_mode) == 0o700
+
+    @staticmethod
+    def _untrusted(mocker, link):
+        """Make fsutil see `link` as owned by another user (creating that needs root)."""
+        import os
+        import stat
+
+        from gitbit import fsutil
+
+        real = fsutil._lstat_path
+
+        def lstat(path):
+            st = real(path)
+            if str(path) != str(link):
+                return st
+            values = list(st)
+            values[stat.ST_UID] = os.geteuid() + 1
+            return os.stat_result(values)
+
+        mocker.patch("gitbit.fsutil._lstat_path", side_effect=lstat)
+
+    def test_logs_dir_link_of_another_user_refused(self, tmp_path, mocker):
+        from gitbit import cli
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        cli._LOG_DIR.parent.mkdir(mode=0o700)
+        cli._LOG_DIR.symlink_to(outside, target_is_directory=True)
+        self._untrusted(mocker, cli._LOG_DIR)
+        result = CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        assert result.exit_code == 1
+        assert "symbolic link" in result.output
+        assert list(outside.iterdir()) == []
+
+    def test_gitbit_home_link_of_another_user_refused(self, tmp_path, mocker):
+        from gitbit import cli
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        cli._LOG_DIR.parent.symlink_to(outside, target_is_directory=True)
+        self._untrusted(mocker, cli._LOG_DIR.parent)
+        result = CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        assert result.exit_code == 1
+        assert "symbolic link" in result.output
+        assert list(outside.iterdir()) == []
+
+    def test_symlinked_home_first_run_works(self, tmp_path, monkeypatch):
+        # Reviewer D1: $HOME is a link (e.g. /home -> /data/home); nothing exists yet.
+        import stat
+
+        from gitbit import cli
+
+        real_home = tmp_path / "real-home"
+        real_home.mkdir()
+        home = tmp_path / "home-link"
+        home.symlink_to(real_home, target_is_directory=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(cli, "_LOG_DIR", home / ".gitbit" / "logs")
+        monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
+        monkeypatch.setattr(cli, "STATE_FILE", home / ".gitbit" / "state.json")
+        config = _make_config_file(tmp_path)
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]),
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 0, result.output
+        logs = real_home / ".gitbit" / "logs"
+        assert stat.S_IMODE(logs.stat().st_mode) == 0o700
+        assert (logs / "gitbit.log").is_file()
+        assert (real_home / ".gitbit" / "state.json").is_file()
+
+    def test_sync_mirrors_dir_through_own_link_uses_resolved_path(self, tmp_path):
+        (tmp_path / "disk").mkdir()
+        (tmp_path / "data").symlink_to(tmp_path / "disk", target_is_directory=True)
+        with (
+            patch("gitbit.cli.sync_repo", return_value=_ok("adhoc")) as sync,
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "sync",
+                    "--source",
+                    "https://h/a.git",
+                    "--dest",
+                    "https://h/b.git",
+                    "--mirrors-dir",
+                    str(tmp_path / "data" / "mirrors"),
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert sync.call_args[0][1] == str(tmp_path / "disk" / "mirrors")
+        assert (tmp_path / "disk" / "mirrors").is_dir()
+
+    def test_sync_mirrors_dir_through_untrusted_link_refused(self, tmp_path, mocker):
+        (tmp_path / "disk").mkdir()
+        link = tmp_path / "data"
+        link.symlink_to(tmp_path / "disk", target_is_directory=True)
+        self._untrusted(mocker, link)
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(
+                main,
+                [
+                    "sync",
+                    "--source",
+                    "https://h/a.git",
+                    "--dest",
+                    "https://h/b.git",
+                    "--mirrors-dir",
+                    str(link / "mirrors"),
+                ],
+            )
+        assert result.exit_code == 1 and "symbolic link" in result.output
+        sync.assert_not_called()
+
+    def test_default_mirrors_dir_left_open_is_tightened(self, tmp_path):
+        # 0.3.x or a umask-002 system: ~/.gitbit/mirrors is gitbit's own directory.
+        import stat
+
+        from gitbit import cli
+
+        mirrors = cli._LOG_DIR.parent / "mirrors"
+        mirrors.mkdir(parents=True)
+        mirrors.chmod(0o775)
+        config = tmp_path / "default.json"
+        config.write_text(json.dumps({"repos": [{"name": "R", "source": "s", "dest": "d"}]}))
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok("R")]),
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(main, ["sync-all", "-c", str(config)])
+        assert result.exit_code == 0, result.output
+        assert stat.S_IMODE(mirrors.stat().st_mode) == 0o700
+
+    def test_user_configured_shared_mirrors_dir_refused_not_chmodded(self, tmp_path):
+        import stat
+
+        config = _make_config_file(tmp_path)
+        mirrors = tmp_path / "mirrors"
+        mirrors.mkdir()
+        mirrors.chmod(0o775)
+        with (
+            patch("gitbit.cli.run_parallel") as rp,
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 1 and "chmod go-w" in result.output
+        rp.assert_not_called()
+        assert stat.S_IMODE(mirrors.stat().st_mode) == 0o775
+
+    def test_legacy_world_readable_logs_tightened(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        cli._LOG_DIR.mkdir(parents=True, mode=0o700)
+        old = [cli._LOG_FILE] + [cli._LOG_DIR / f"gitbit.log.{i}" for i in (1, 2, 5)]
+        for f in old:
+            f.write_text("2026-01-01T00:00:00 INFO     sync-all     old entry\n")
+            f.chmod(0o644)
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        for f in old:
+            assert stat.S_IMODE(f.stat().st_mode) == 0o600, f
+            assert "old entry" in f.read_text()
+
+    def test_symlinked_rotated_log_never_chmods_target(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        victim = tmp_path / "victim.txt"
+        victim.write_text("not a log")
+        victim.chmod(0o644)
+        cli._LOG_DIR.mkdir(parents=True, mode=0o700)
+        (cli._LOG_DIR / "gitbit.log.3").symlink_to(victim)
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+        assert victim.read_text() == "not a log"
+
+    def test_unreadable_configured_path_is_a_clean_error(self, tmp_path):
+        # F2: no traceback out of the config validators for `validate` / `status`.
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        config = tmp_path / "c.json"
+        config.write_text(
+            json.dumps({"global": {"mirrors_dir": str(locked / "m" / "mirrors")}, "repos": []})
+        )
+        locked.chmod(0o000)
+        try:
+            for command in ("validate", "status"):
+                result = CliRunner().invoke(main, [command, "-c", str(config)])
+                assert result.exit_code == 1, result.output
+                assert result.exception is None or isinstance(result.exception, SystemExit)
+                assert "Traceback" not in result.output
+                errors = [line for line in result.output.splitlines() if line.startswith("Error:")]
+                assert len(errors) == 1 and str(locked / "m") in errors[0]
+        finally:
+            locked.chmod(0o700)
+
+    def test_search_only_ancestor_import_all_dry_run(self, tmp_path):
+        # G1: e.g. a root-owned 0711 /home on a shared host.
+        import os
+
+        import pytest
+
+        from gitbit import fsutil
+
+        if fsutil._SEARCH_FLAG == os.O_RDONLY:
+            pytest.skip("no O_PATH/O_SEARCH in this Python (macOS Python < 3.12)")
+        anc = tmp_path / "anc"
+        (anc / "me").mkdir(parents=True)
+        config = tmp_path / "c.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "global": {"mirrors_dir": str(anc / "me" / "mirrors")},
+                    "repos": [
+                        {"name": "R", "source": "https://h/r.git", "dest": "https://h/d.git"}
+                    ],
+                }
+            )
+        )
+        anc.chmod(0o311)
+        try:
+            result = CliRunner().invoke(main, ["import-all", "-c", str(config), "--dry-run"])
+        finally:
+            anc.chmod(0o700)
+        assert result.exit_code == 0, result.output
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert (anc / "me" / "mirrors").is_dir()
+
+    def test_inaccessible_ancestor_is_one_error_line(self, tmp_path):
+        anc = tmp_path / "anc"
+        (anc / "me" / "mirrors").mkdir(parents=True)
+        config = _make_config_file(tmp_path)
+        data = json.loads(open(config).read())
+        data["global"]["mirrors_dir"] = str(anc / "me" / "mirrors")
+        open(config, "w").write(json.dumps(data))
+        with patch("gitbit.cli.load_config") as load:
+            from gitbit.config import Config
+
+            load.return_value = Config.model_validate(data)
+            anc.chmod(0o000)
+            try:
+                result = CliRunner().invoke(main, ["import-all", "-c", config, "--dry-run"])
+            finally:
+                anc.chmod(0o700)
+        assert result.exit_code == 1
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        errors = [line for line in result.output.splitlines() if line.startswith("Error:")]
+        assert len(errors) == 1 and "Cannot use" in errors[0] and str(anc) in errors[0]

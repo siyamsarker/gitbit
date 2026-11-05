@@ -157,7 +157,8 @@ class TestPartialClone:
         bad = repo.model_copy(update={"source": str(work) + "-missing"})
         assert not import_repo(bad, mirrors, timeout=60, dry_run=False).success
         assert not (Path(mirrors) / "proj").exists()
-        assert not (Path(mirrors) / ("proj" + git_ops.PARTIAL_SUFFIX)).exists()
+        assert not (Path(mirrors) / git_ops.PARTIAL_DIR / "proj").exists()
+        assert not (Path(mirrors) / "proj.partial").exists()
         assert import_repo(repo, mirrors, timeout=60, dry_run=False).success
 
 
@@ -484,7 +485,7 @@ class TestCloneMirrorParity:
         git_ops.clone_mirror(str(work), str(actual), env=dict(_GIT_ENV), timeout=60, dry_run=False)
         assert self._describe(actual) == self._describe(expected)
         assert git(actual, "symbolic-ref", "HEAD") == f"refs/heads/{head}"
-        assert not Path(str(actual) + git_ops.PARTIAL_SUFFIX).exists()
+        assert not Path(git_ops.partial_path(str(actual))).exists()
 
     def test_empty_source(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):

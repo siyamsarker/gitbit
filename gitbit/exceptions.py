@@ -20,6 +20,8 @@ Each subclass represents a distinct failure category with different handling:
   UnsafeLfsConfigError — A repository's committed .lfsconfig sets a key
                       gitbit does not allow. NOT retried.
   LockError         — Another gitbit run holds the mirrors directory lock.
+  UnsafePathError   — A path gitbit writes to is a symlink, not owned by the
+                      user, or of the wrong type. NOT retried.
   GitLabAPIError    — A GitLab REST API call failed or returned bad data.
   MigrationError    — A GitLab project migration step failed a safety check.
 
@@ -37,6 +39,7 @@ Exception hierarchy:
     ├── RemoteRejectedError
     ├── UnsafeLfsConfigError
     ├── LockError
+    ├── UnsafePathError
     ├── GitLabAPIError
     └── MigrationError
 """
@@ -195,6 +198,21 @@ class LockError(GitMirrorError):
 
     Two concurrent runs against the same mirrors_dir would race on the same
     bare repositories and can corrupt them. Wait for the other run to finish.
+    """
+
+
+class UnsafePathError(GitMirrorError):
+    """Raised when a path gitbit is about to write to is not safe to use.
+
+    gitbit never writes through a symbolic link and never puts its data into
+    a directory owned by someone else (see fsutil.py). Common causes:
+      - A directory gitbit uses (mirrors_dir, work_dir, ~/.gitbit, ...) or a
+        file it writes (lock, state, report, export archive) is a symlink.
+      - The directory is owned by another user.
+      - A file or directory is in the way where gitbit expects the other.
+
+    Never retried: the condition does not change between attempts. Use the
+    real (resolved) path in the configuration, or remove what is in the way.
     """
 
 
