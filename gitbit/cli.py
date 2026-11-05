@@ -761,6 +761,12 @@ def export_all(
     metavar="PATH",
     help="Directory where local mirror clones are stored.",
 )
+@click.option(
+    "--git-follow-redirects",
+    is_flag=True,
+    default=False,
+    help="Let git follow HTTP redirects (off by default; see git_follow_redirects).",
+)
 @_dry_run_option
 @_timeout_option
 @_verbose_option
@@ -770,6 +776,7 @@ def sync_single(
     name: str,
     lfs: bool,
     mirrors_dir: str,
+    git_follow_redirects: bool,
     dry_run: bool,
     timeout: int | None,
     verbose: bool,
@@ -799,7 +806,13 @@ def sync_single(
     try:
         git_ops.ensure_git_version()
         with run_lock(mirrors_dir):
-            result = sync_repo(repo, mirrors_dir, timeout=secs, dry_run=dry_run)
+            result = sync_repo(
+                repo,
+                mirrors_dir,
+                timeout=secs,
+                dry_run=dry_run,
+                git_follow_redirects=git_follow_redirects,
+            )
     except GitMirrorError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)

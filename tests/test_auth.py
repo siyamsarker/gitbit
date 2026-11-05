@@ -204,6 +204,19 @@ class TestBuildAuthEnv:
         """gitbit's -o options would go to the wrapper, not to ssh."""
         with pytest.raises(AuthError, match="must start with the ssh program"):
             build_auth_env(None, {"GIT_SSH_COMMAND": inherited})
+        for ssh_url in ("git@h.example.com:g/p.git", "ssh://git@h.example.com/g/p.git"):
+            with pytest.raises(AuthError, match="must start with the ssh program"):
+                build_auth_env(None, {"GIT_SSH_COMMAND": inherited}, url=ssh_url)
+
+    @pytest.mark.parametrize(
+        "url", [URL, "http://h.example.com/g/p.git", "/srv/git/p.git", "file:///srv/git/p.git"]
+    )
+    @pytest.mark.parametrize("inherited", ["sshpass -p secret ssh", "ssh -o 'unterminated"])
+    def test_inherited_command_ignored_for_non_ssh_remotes(self, url: str, inherited: str) -> None:
+        """F1: an unrelated GIT_SSH_COMMAND must not break an https or local remote."""
+        cmd = build_auth_env(None, {"GIT_SSH_COMMAND": inherited}, url=url)["GIT_SSH_COMMAND"]
+        assert shlex.split(cmd)[0] == "ssh"
+        assert "sshpass" not in cmd
 
     def test_empty_inherited_command_uses_ssh(self) -> None:
         cmd = build_auth_env(None, {"GIT_SSH_COMMAND": "  "})["GIT_SSH_COMMAND"]
@@ -415,6 +428,56 @@ def ancestors_trusted(path) -> bool:
     return True
 
 
+def ssh_loaded_identities(identity: str, home) -> list[str]:
+    """Run real `ssh -v -i <identity>` against a local TCP listener; return its
+    "identity file ..." debug lines (ssh loads identities right after connecting)."""
+    import os
+    import socket
+    import threading
+    import time
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+
+    def accept() -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            time.sleep(1)
+            conn.close()
+
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        result = subprocess.run(
+            [
+                "ssh",
+                "-v",
+                "-F",
+                "/dev/null",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "-i",
+                identity,
+                "-p",
+                str(server.getsockname()[1]),
+                "127.0.0.1",
+                "true",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=dict(os.environ, HOME=str(home)),
+        )
+    finally:
+        server.close()
+    return [ln for ln in result.stderr.splitlines() if "identity file" in ln]
+
+
 class TestPrivateKeyTrust:
     """private_key is resolved, must be a regular file and a path ssh will not reinterpret."""
 
@@ -437,7 +500,17 @@ class TestPrivateKeyTrust:
             build_auth_env(AuthConfig(type="ssh", private_key=str(target)), {})
 
     @pytest.mark.parametrize(
-        "name", ["id key", "id%h", "id${GITBIT_TEST_UNSET_VAR}", "id'x", "id\\x", "id~", "id\u00e9"]
+        "name",
+        [
+            "id%h",
+            "id${GITBIT_TEST_UNSET_VAR}",
+            "id'x",
+            'id"x',
+            "id\\x",
+            "id~",
+            "id\u00e9",
+            "id\tkey",  # only a plain space is allowed, not other whitespace
+        ],
     )
     def test_path_characters_ssh_would_expand_rejected(self, tmp_path, name: str) -> None:
         key = tmp_path / name
@@ -445,65 +518,34 @@ class TestPrivateKeyTrust:
         with pytest.raises(AuthError, match="because ssh would parse"):
             build_auth_env(AuthConfig(type="ssh", private_key=str(key)), {})
 
+    def test_key_under_directory_with_space_accepted(self, tmp_path) -> None:
+        """F2: -i is its own argv element; ssh does not split it (evidence below)."""
+        d = tmp_path / "Work Dir"
+        d.mkdir(mode=0o700)
+        key = d / "id test"
+        key.write_text("")
+        key.chmod(0o600)
+        argv = shlex.split(
+            build_auth_env(AuthConfig(type="ssh", private_key=str(key)), {})["GIT_SSH_COMMAND"]
+        )
+        assert argv[argv.index("-i") + 1] == str(key.resolve())
+        loaded = ssh_loaded_identities(argv[argv.index("-i") + 1], tmp_path)
+        assert any(f"identity file {key.resolve()} " in ln for ln in loaded)
+
     def test_real_ssh_expands_identity_file_when_loading(self, tmp_path) -> None:
         """Evidence (OpenSSH): -i values get %-token and ${VAR} expansion at key-load time.
 
         ssh -G does not show it (it prints -i literally), so connect to a local
         TCP listener: ssh loads its identities right after the TCP connect.
         """
-        import os
-        import socket
-        import threading
-        import time
-
         d = tmp_path / "ids"
         (d / "${HOME}").mkdir(parents=True)
         for name in ("127.0.0.1", "%h", "k", "${HOME}/k"):
             (d / name).write_text("")
-        server = socket.socket()
-        server.bind(("127.0.0.1", 0))
-        server.listen(4)
-
-        def accept() -> None:
-            while True:
-                try:
-                    conn, _ = server.accept()
-                except OSError:
-                    return
-                time.sleep(1)
-                conn.close()
-
-        threading.Thread(target=accept, daemon=True).start()
-        try:
-            seen = {}
-            for value in (f"{d}/%h", f"{d}/${{HOME}}/k"):
-                result = subprocess.run(
-                    [
-                        "ssh",
-                        "-v",
-                        "-F",
-                        "/dev/null",
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "-i",
-                        value,
-                        "-p",
-                        str(server.getsockname()[1]),
-                        "127.0.0.1",
-                        "true",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    env=dict(os.environ, HOME=str(d)),
-                )
-                seen[value] = [ln for ln in result.stderr.splitlines() if "identity file" in ln]
-        finally:
-            server.close()
-        assert any(f"identity file {d}/127.0.0.1 " in ln for ln in seen[f"{d}/%h"])
-        assert any(f"identity file {d}/{d}/k " in ln for ln in seen[f"{d}/${{HOME}}/k"])
+        loaded = ssh_loaded_identities(f"{d}/%h", d)
+        assert any(f"identity file {d}/127.0.0.1 " in ln for ln in loaded)
+        loaded = ssh_loaded_identities(f"{d}/${{HOME}}/k", d)
+        assert any(f"identity file {d}/{d}/k " in ln for ln in loaded)
 
     @pytest.mark.parametrize("mode, accepted", [(0o600, True), (0o640, False), (0o644, False)])
     def test_ssh_itself_refuses_readable_private_keys(self, tmp_path, mode, accepted) -> None:

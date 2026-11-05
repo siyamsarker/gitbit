@@ -573,6 +573,11 @@ def _check_auth(
 # meaning in that parser. Everything else is refused (allowlist, fail-closed).
 _SSH_PATH_SAFE_RE = re.compile(r"[A-Za-z0-9_./+@:,-]+")
 
+# private_key goes to ssh as its own argv element (`-i <path>`), which ssh
+# does not split on whitespace (proven with `ssh -v`), so a plain space is
+# allowed there too; %-tokens, ${VAR}, quotes and backslashes still are not.
+_SSH_KEY_PATH_SAFE_RE = re.compile(r"[A-Za-z0-9_./+@:, -]+")
+
 
 def trusted_known_hosts_path(path: str) -> str:
     """Resolve a known_hosts_file and check that nobody else can change it.
@@ -631,17 +636,20 @@ def trusted_known_hosts_path(path: str) -> str:
     return str(real)
 
 
-def _check_ssh_path_characters(real: Path, what: str) -> None:
-    """Raise ValueError unless a resolved path only has _SSH_PATH_SAFE_RE characters.
+def _check_ssh_path_characters(
+    real: Path, what: str, allowed: re.Pattern[str] = _SSH_PATH_SAFE_RE
+) -> None:
+    """Raise ValueError unless a resolved path only has `allowed` characters.
 
     ssh would expand or split such a path and read another file than the one
-    gitbit checked (see _SSH_PATH_SAFE_RE).
+    gitbit checked (see _SSH_PATH_SAFE_RE / _SSH_KEY_PATH_SAFE_RE).
     """
-    if not _SSH_PATH_SAFE_RE.fullmatch(str(real)):
+    if not allowed.fullmatch(str(real)):
+        extra = "space and " if " " in allowed.pattern else ""
         raise ValueError(
-            f"{what} path {str(real)!r} may only contain letters, digits and "
-            "'_./+@:,-' (no whitespace, quotes, backslashes, '%', '$', '~' ...) because ssh "
-            "would parse it as different files; move the file to a path without them"
+            f"{what} path {str(real)!r} may only contain letters, digits, {extra}"
+            "'_./+@:,-' (no other whitespace, quotes, backslashes, '%', '$', '~' ...) because "
+            "ssh would parse it as different files; move the file to a path without them"
         )
 
 
@@ -650,8 +658,9 @@ def trusted_private_key_path(path: str) -> str:
 
     Symlinks are resolved (strict) and the RESOLVED path is returned for
     `ssh -i`. It must be a regular file whose path only has the characters of
-    _SSH_PATH_SAFE_RE: OpenSSH expands %-tokens and ${VAR} in -i values when
-    it loads keys (proven in tests/test_auth.py). No ownership or mode check
+    _SSH_KEY_PATH_SAFE_RE (like known_hosts, plus a plain space): OpenSSH
+    expands %-tokens and ${VAR} in -i values when it loads keys (proven in
+    tests/test_auth.py), but does not split them on whitespace. No ownership or mode check
     is added: ssh itself refuses private keys readable by group or others.
 
     Raises:
@@ -664,7 +673,7 @@ def trusted_private_key_path(path: str) -> str:
         raise ValueError(f"SSH key not found: {path}")
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"SSH key is not a regular file: {path}")
-    _check_ssh_path_characters(real, "SSH private key")
+    _check_ssh_path_characters(real, "SSH private key", _SSH_KEY_PATH_SAFE_RE)
     return str(real)
 
 

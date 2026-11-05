@@ -70,9 +70,11 @@ placed directly after the program name. With a private_key the command is
 `ssh <options> -i <key> ...`; without one, an inherited GIT_SSH_COMMAND is
 split with shlex, gitbit's options are inserted after its first word (the ssh
 program), and the user's remaining arguments follow. An inherited command
-that sets one of these options itself is overridden (with a warning). The
-inherited command must start with the ssh program and is re-quoted, so
-shell syntax in it (variables, pipes) is not interpreted.
+that sets one of these options itself is overridden (with a warning). For
+an ssh remote the inherited command must start with the ssh program and is
+re-quoted, so shell syntax in it (variables, pipes) is not interpreted; for
+an https or local remote (ssh is never run) an unusable inherited command is
+replaced by plain 'ssh' instead of failing.
 
 HTTPS authentication
 --------------------
@@ -225,21 +227,25 @@ def _ssh_options(auth: AuthConfig | None) -> list[str]:
     return args + ["-o", "BatchMode=yes"]
 
 
-def _ssh_command(auth: AuthConfig | None, inherited: str | None) -> str:
+def _ssh_command(auth: AuthConfig | None, inherited: str | None, url: Optional[str]) -> str:
     """Build GIT_SSH_COMMAND with gitbit's options right after the program name.
 
     Args:
         auth:      Auth for the remote, or None.
         inherited: The GIT_SSH_COMMAND from the base environment, if any.
                    Ignored when auth has a private_key.
+        url:       The remote URL. The inherited command is only validated for
+                   an ssh remote (or an unknown one, url=None); for https or
+                   local remotes ssh is never run, so an unusable inherited
+                   command is replaced by plain 'ssh' instead of failing.
 
     Returns:
         A shell-quoted command string (git runs GIT_SSH_COMMAND via the shell).
 
     Raises:
-        AuthError: If the inherited command cannot be parsed or does not start
-                   with ssh, or a configured known_hosts_file is missing or
-                   untrusted.
+        AuthError: If, for an ssh remote, the inherited command cannot be
+                   parsed or does not start with ssh; or a configured
+                   private_key / known_hosts_file is missing or untrusted.
     """
     options = _ssh_options(auth)
     if auth is not None and auth.type == "ssh" and auth.private_key:
@@ -249,6 +255,28 @@ def _ssh_command(auth: AuthConfig | None, inherited: str | None) -> str:
         except ValueError as e:
             raise AuthError(str(e)) from e
         return shlex.join(["ssh", *options, "-i", key, "-o", "IdentitiesOnly=yes"])
+    try:
+        program, user_args = _inherited_ssh(inherited)
+    except AuthError:
+        if url is None or _is_ssh_remote(url):
+            raise
+        logger.debug("Ignoring unusable GIT_SSH_COMMAND for non-ssh remote %s", safe_url(url))
+        program, user_args = "ssh", []
+    overridden = sorted(_ssh_option_names(user_args) & {o.lower() for o in _SSH_ENFORCED_OPTIONS})
+    if overridden:
+        names = ", ".join(o for o in _SSH_ENFORCED_OPTIONS if o.lower() in overridden)
+        logger.warning(
+            "GIT_SSH_COMMAND sets %s; gitbit's value takes precedence (it is passed first)", names
+        )
+    return shlex.join([program, *options, *user_args])
+
+
+def _inherited_ssh(inherited: str | None) -> tuple[str, list[str]]:
+    """Split an inherited GIT_SSH_COMMAND into (ssh program, its arguments).
+
+    Raises:
+        AuthError: If it cannot be parsed or its first word is not ssh.
+    """
     try:
         words = shlex.split(inherited or "")
     except ValueError as e:
@@ -263,13 +291,18 @@ def _ssh_command(auth: AuthConfig | None, inherited: str | None) -> str:
             f"GIT_SSH_COMMAND from the environment must start with the ssh program "
             f"(found {program!r}); gitbit passes its host-key options to that program"
         )
-    overridden = sorted(_ssh_option_names(user_args) & {o.lower() for o in _SSH_ENFORCED_OPTIONS})
-    if overridden:
-        names = ", ".join(o for o in _SSH_ENFORCED_OPTIONS if o.lower() in overridden)
-        logger.warning(
-            "GIT_SSH_COMMAND sets %s; gitbit's value takes precedence (it is passed first)", names
-        )
-    return shlex.join([program, *options, *user_args])
+    return program, user_args
+
+
+# scp-like git remote: [user@]host:path, with no slash before the colon.
+_SCP_LIKE_RE = re.compile(r"^(?:[^@/]+@)?[^/:]+:")
+
+
+def _is_ssh_remote(url: str) -> bool:
+    """True for ssh://, git+ssh://, ssh+git:// and scp-like ([user@]host:path) remotes."""
+    if "://" in url:
+        return urlsplit(url).scheme.lower() in ("ssh", "git+ssh", "ssh+git")
+    return bool(_SCP_LIKE_RE.match(url))
 
 
 def _ssh_option_names(args: list[str]) -> set[str]:
@@ -375,7 +408,7 @@ def build_auth_env(
     # as a shell string: a key path with spaces or metacharacters would
     # otherwise break the command. A user-provided command is kept, but it
     # can never prompt or override the host-key options.
-    env["GIT_SSH_COMMAND"] = _ssh_command(auth, env.get("GIT_SSH_COMMAND"))
+    env["GIT_SSH_COMMAND"] = _ssh_command(auth, env.get("GIT_SSH_COMMAND"), url)
 
     if auth is not None and auth.ca_bundle:
         # Honoured by both git and git-lfs.

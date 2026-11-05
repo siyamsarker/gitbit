@@ -328,6 +328,20 @@ class TestValidateConfig:
         }
         assert "because ssh would parse" in issues[0].message
 
+    def test_ssh_key_path_with_space_passes(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        (tmp_path / "Work Dir").mkdir()
+        key = tmp_path / "Work Dir" / "id_rsa"
+        key.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", private_key=str(key)),
+        )
+        assert validate_config(self._cfg(tmp_path, repos=[repo])) == []
+
     def test_existing_ssh_key_file_passes(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig
 
