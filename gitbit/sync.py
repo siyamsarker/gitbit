@@ -61,7 +61,9 @@ from .exceptions import GitMirrorError, PrerequisiteError
 logger = logging.getLogger(__name__)
 
 
-def _git_env(repo: RepoConfig, auth: Optional[AuthConfig], url: str) -> dict[str, str]:
+def _git_env(
+    repo: RepoConfig, auth: Optional[AuthConfig], url: str, follow_redirects: bool = False
+) -> dict[str, str]:
     """Build the environment for a git command talking to `url`, one of repo's remotes.
 
     Starts from the allowlisted environment (auth.child_env) with the token
@@ -72,7 +74,9 @@ def _git_env(repo: RepoConfig, auth: Optional[AuthConfig], url: str) -> dict[str
         AuthError: If auth is HTTPS and its token variable is unset or empty.
     """
     token_vars = [a.token_env for a in (repo.get_source_auth(), repo.get_dest_auth()) if a]
-    return build_auth_env(auth, child_env(exclude=token_vars), url=url)
+    return build_auth_env(
+        auth, child_env(exclude=token_vars), url=url, follow_redirects=follow_redirects
+    )
 
 
 class _Named(Protocol):
@@ -232,6 +236,7 @@ def import_repo(
     *,
     timeout: int,
     dry_run: bool,
+    git_follow_redirects: bool = False,
 ) -> RepoResult:
     """Fetch a source repository into a local bare mirror.
 
@@ -257,6 +262,7 @@ def import_repo(
         dry_run:     When True, log all commands without executing them.
                      The local mirror existence check is still performed, so
                      dry-run accurately reflects what a real run would do.
+        git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
 
     Returns:
         RepoResult(success=True) on completion.
@@ -268,7 +274,7 @@ def import_repo(
     try:
         # Each thread gets its own copy of the environment to avoid race
         # conditions when build_auth_env() adds credentials.
-        env = _git_env(repo, repo.get_source_auth(), src_url)
+        env = _git_env(repo, repo.get_source_auth(), src_url, git_follow_redirects)
 
         if Path(local_dir).exists():
             logger.info("[%s] Fetching updates into existing mirror", repo.name)
@@ -303,6 +309,7 @@ def export_repo(
     timeout: int,
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    git_follow_redirects: bool = False,
 ) -> RepoResult:
     """Push a local mirror to the destination repository.
 
@@ -327,6 +334,7 @@ def export_repo(
         dry_run:     When True, log all commands without executing them, and
                      skip the local mirror existence check.
         exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
+        git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
 
     Returns:
         RepoResult(success=True) on completion.
@@ -348,7 +356,7 @@ def export_repo(
     dest_url = repo.dest
 
     try:
-        dest_env = _git_env(repo, repo.get_dest_auth(), dest_url)
+        dest_env = _git_env(repo, repo.get_dest_auth(), dest_url, git_follow_redirects)
 
         if repo.lfs:
             logger.info("[%s] Pushing LFS objects", repo.name)
@@ -380,6 +388,7 @@ def sync_repo(
     timeout: int,
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    git_follow_redirects: bool = False,
 ) -> RepoResult:
     """Run a complete import → export cycle for a single repository.
 
@@ -395,18 +404,30 @@ def sync_repo(
         timeout:     Maximum seconds allowed for any single git operation.
         dry_run:     When True, log all commands without executing them.
         exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
+        git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
 
     Returns:
         The export RepoResult on success.
         The import RepoResult (success=False) if the import step fails.
     """
-    result = import_repo(repo, mirrors_dir, timeout=timeout, dry_run=dry_run)
+    result = import_repo(
+        repo,
+        mirrors_dir,
+        timeout=timeout,
+        dry_run=dry_run,
+        git_follow_redirects=git_follow_redirects,
+    )
     if not result.success:
         # Short-circuit: skip export when import failed. The import result
         # already contains the error message the caller needs to report.
         return result
     return export_repo(
-        repo, mirrors_dir, timeout=timeout, dry_run=dry_run, exclude_refs=exclude_refs
+        repo,
+        mirrors_dir,
+        timeout=timeout,
+        dry_run=dry_run,
+        exclude_refs=exclude_refs,
+        git_follow_redirects=git_follow_redirects,
     )
 
 

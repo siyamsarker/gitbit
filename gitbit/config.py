@@ -274,6 +274,11 @@ class GlobalConfig(BaseModel):
         exclude_refs: Ref patterns that are never pushed and never pruned on
                      the destination. Defaults to GitLab's internal hidden ref
                      namespaces (DEFAULT_EXCLUDED_REFS).
+        git_follow_redirects: Let git follow HTTP redirects (git's default,
+                     "initial"). Default False: http.followRedirects=false, so a
+                     server or proxy cannot silently redirect a mirror to other
+                     content; set True for legitimate http->https or proxy
+                     redirects. Does not affect git-lfs (own HTTP client).
     """
 
     parallel: int = Field(default=4, ge=1, le=32)
@@ -281,6 +286,7 @@ class GlobalConfig(BaseModel):
     verbose: bool = False
     mirrors_dir: str = Field(default="~/.gitbit/mirrors", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
+    git_follow_redirects: bool = False
 
     @field_validator("exclude_refs")
     @classmethod
@@ -802,6 +808,7 @@ class MigrationGlobal(BaseModel):
         work_dir:      Directory for export archives (kept as a backup),
                        local mirrors and verification reports.
         exclude_refs:  GitLab-internal ref namespaces never pushed or pruned.
+        git_follow_redirects: As GlobalConfig.git_follow_redirects (default False).
     """
 
     parallel: int = Field(default=2, ge=1, le=8)
@@ -811,6 +818,7 @@ class MigrationGlobal(BaseModel):
     api_timeout: int = Field(default=600, ge=10)
     work_dir: str = Field(default="~/.gitbit/migration", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
+    git_follow_redirects: bool = False
 
     @field_validator("work_dir")
     @classmethod

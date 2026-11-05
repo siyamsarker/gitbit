@@ -721,7 +721,56 @@ class TestChildEnv:
     def test_no_url_scoped_ssl_verify_for_non_http_remotes(self) -> None:
         for url in ("git@gitlab.example.com:g/p.git", "/srv/p.git", None):
             keys = [k for k, _ in git_config(build_auth_env(None, {}, url=url))]
-            assert keys == ["http.sslVerify"]
+            assert keys == ["http.sslVerify", "http.followRedirects"]
+
+
+class TestGitRedirects:
+    """git network commands do not follow HTTP redirects unless the config opts in."""
+
+    def test_follow_redirects_setting(self) -> None:
+        assert ("http.followRedirects", "false") in git_config(build_auth_env(None, {}))
+        assert ("http.followRedirects", "initial") in git_config(
+            build_auth_env(None, {}, follow_redirects=True)
+        )
+
+    @pytest.mark.parametrize("follow, reaches_target", [(False, False), (True, True)])
+    def test_real_git_redirect(self, follow: bool, reaches_target: bool) -> None:
+        """A server redirecting the clone URL elsewhere is not followed by default."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        hits: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                if self.path.startswith("/g/p.git/"):
+                    self.send_response(302)
+                    self.send_header("Location", self.path.replace("/g/p.git/", "/other.git/"))
+                else:
+                    self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/g/p.git"
+            result = subprocess.run(
+                ["git", "ls-remote", url],
+                env=build_auth_env(None, child_env(), url=url, follow_redirects=follow),
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert result.returncode != 0
+        assert any(p.startswith("/g/p.git/") for p in hits)
+        assert any(p.startswith("/other.git/") for p in hits) is reaches_target
 
 
 class TestReadToken:

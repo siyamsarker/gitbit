@@ -1342,6 +1342,7 @@ class TestBatchGuards:
         ):
             CliRunner().invoke(main, ["sync-all", "-c", config])
         assert "refs/merge-requests/*" in mock_rp.call_args[1]["extra_kwargs"]["exclude_refs"]
+        assert mock_rp.call_args[1]["extra_kwargs"]["git_follow_redirects"] is False
 
     def test_import_gets_no_exclude_refs(self, tmp_path):
         config = _make_config_file(tmp_path)
@@ -1350,7 +1351,7 @@ class TestBatchGuards:
             patch("gitbit.cli.print_summary"),
         ):
             CliRunner().invoke(main, ["import-all", "-c", config])
-        assert mock_rp.call_args[1]["extra_kwargs"] == {}
+        assert mock_rp.call_args[1]["extra_kwargs"] == {"git_follow_redirects": False}
 
     def test_sync_invalid_name_exits_one(self):
         result = CliRunner().invoke(

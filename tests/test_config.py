@@ -326,6 +326,16 @@ class TestValidateConfig:
         assert issues == []
 
 
+class TestGitFollowRedirects:
+    def test_defaults_off_and_parses(self) -> None:
+        from gitbit.config import MigrationGlobal
+
+        assert GlobalConfig().git_follow_redirects is False
+        assert MigrationGlobal().git_follow_redirects is False
+        assert GlobalConfig(git_follow_redirects=True).git_follow_redirects is True
+        assert MigrationGlobal(git_follow_redirects=True).git_follow_redirects is True
+
+
 class TestInsecureHttp:
     """S3: http:// is refused where HTTPS token auth applies, unless explicitly allowed."""
 

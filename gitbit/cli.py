@@ -547,7 +547,9 @@ def _run_selected(
     workers = parallel or cfg.global_config.parallel
     secs = timeout or cfg.global_config.timeout
     # import_repo never pushes, so it takes no exclude_refs.
-    extra = {} if operation is import_repo else {"exclude_refs": cfg.global_config.exclude_refs}
+    extra: dict[str, Any] = {"git_follow_redirects": cfg.global_config.git_follow_redirects}
+    if operation is not import_repo:
+        extra["exclude_refs"] = cfg.global_config.exclude_refs
 
     results = run_parallel(
         operation,

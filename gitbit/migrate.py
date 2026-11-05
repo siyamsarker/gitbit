@@ -112,13 +112,23 @@ def _heads_and_tags(refs: dict[str, str]) -> dict[str, str]:
     return {r: s for r, s in refs.items() if r.startswith(("refs/heads/", "refs/tags/"))}
 
 
-def _ls(url: str, auth: Any, timeout: int, *, exclude: Iterable[str] = ()) -> dict[str, str]:
+def _ls(
+    url: str,
+    auth: Any,
+    timeout: int,
+    *,
+    exclude: Iterable[str] = (),
+    follow_redirects: bool = False,
+) -> dict[str, str]:
     """git ls-remote with an allowlisted environment (see auth.child_env).
 
     `exclude` names token variables never passed to git: both servers'
     token_env, so this process only receives `auth`'s token as GITBIT_GIT_TOKEN.
+    `follow_redirects` is MigrationGlobal.git_follow_redirects.
     """
-    env = build_auth_env(auth, child_env(exclude=exclude), url=url)
+    env = build_auth_env(
+        auth, child_env(exclude=exclude), url=url, follow_redirects=follow_redirects
+    )
     return git_ops.ls_remote(url, env=env, timeout=timeout)
 
 
@@ -169,12 +179,23 @@ def snapshot(ctx: MigrationContext, project: MigrationProject) -> Snapshot:
     gl = ctx.cfg.gitlab.source
     timeout = ctx.cfg.global_config.timeout
     secrets = _token_vars(ctx)
-    repo_refs = _ls(gl.git_url(project.source_path), gl.auth(), timeout, exclude=secrets)
+    follow = ctx.cfg.global_config.git_follow_redirects
+    repo_refs = _ls(
+        gl.git_url(project.source_path),
+        gl.auth(),
+        timeout,
+        exclude=secrets,
+        follow_redirects=follow,
+    )
     wiki_refs: dict[str, str] = {}
     if project.wiki:
         try:
             wiki_refs = _ls(
-                gl.git_url(project.source_path, wiki=True), gl.auth(), timeout, exclude=secrets
+                gl.git_url(project.source_path, wiki=True),
+                gl.auth(),
+                timeout,
+                exclude=secrets,
+                follow_redirects=follow,
             )
         except GitOperationError:
             # GitLab has no wiki repository until the first page is created.
@@ -382,7 +403,12 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
         except ValidationError as e:
             raise MigrationError(f"cannot build the git parity config for {name}: {e}") from e
         result = sync_repo(
-            repo, g.mirrors_dir, timeout=g.timeout, dry_run=False, exclude_refs=g.exclude_refs
+            repo,
+            g.mirrors_dir,
+            timeout=g.timeout,
+            dry_run=False,
+            exclude_refs=g.exclude_refs,
+            git_follow_redirects=g.git_follow_redirects,
         )
         if not result.success:
             raise MigrationError(f"git parity sync of {name} failed: {result.message}")
@@ -416,6 +442,7 @@ def verify_project(
                 gl_src.auth(),
                 g.timeout,
                 exclude=secrets,
+                follow_redirects=g.git_follow_redirects,
             )
         except GitOperationError:
             if not wiki:
@@ -427,6 +454,7 @@ def verify_project(
                 gl_dst.auth(),
                 g.timeout,
                 exclude=secrets,
+                follow_redirects=g.git_follow_redirects,
             )
         except GitOperationError:
             if not wiki:

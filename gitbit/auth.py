@@ -29,7 +29,11 @@ On top of that:
   - build_auth_env() forces http.sslVerify=true through GIT_CONFIG_* entries,
     which take precedence over every git config file (including a mirror's
     own .git/config), so TLS verification cannot be switched off for git or
-    git-lfs.
+    git-lfs. http.<remote URL>.sslVerify=true is forced too: git's urlmatch
+    would let a URL-scoped sslVerify=false beat the generic key.
+  - build_auth_env() sets http.followRedirects=false unless the config's
+    git_follow_redirects opts in ("initial", git's default). git-lfs uses its
+    own HTTP client, so this does not cover LFS transfers.
 
 SSH authentication
 ------------------
@@ -305,7 +309,11 @@ def add_git_config(env: dict[str, str], key: str, value: str) -> None:
 
 
 def build_auth_env(
-    auth: AuthConfig | None, base_env: dict[str, str], url: Optional[str] = None
+    auth: AuthConfig | None,
+    base_env: dict[str, str],
+    url: Optional[str] = None,
+    *,
+    follow_redirects: bool = False,
 ) -> dict[str, str]:
     """Build the subprocess environment dictionary for a git command.
 
@@ -319,6 +327,8 @@ def build_auth_env(
         url:      The remote URL the git command talks to. Required for HTTPS
                   auth: the credential helper is scoped to its origin, and no
                   token is added unless it is an https:// URL.
+        follow_redirects: Let git follow HTTP redirects ("initial", git's own
+                  default). False (default) sets http.followRedirects=false.
 
     Returns:
         A new dict based on base_env with GIT_TERMINAL_PROMPT=0, SSH batch
@@ -346,6 +356,9 @@ def build_auth_env(
         # exact remote URL is the most specific key that can match it, and
         # among equally specific keys the command-scope one is read last.
         add_git_config(env, f"http.{url}.sslVerify", "true")
+    # By default a server (or proxy) cannot silently send the mirror to other
+    # content via an HTTP redirect; the scoped helper already protects the token.
+    add_git_config(env, "http.followRedirects", "initial" if follow_redirects else "false")
 
     # Quoting (shlex.join) is required because git interprets GIT_SSH_COMMAND
     # as a shell string: a key path with spaces or metacharacters would

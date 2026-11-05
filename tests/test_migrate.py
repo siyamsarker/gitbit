@@ -77,10 +77,12 @@ class World:
         self.wiki_error = False
         self.ls_calls = 0
         self.ls_excludes: list[set[str]] = []
+        self.ls_follow: list[object] = []
 
         def fake_ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict[str, str]:
             self.ls_calls += 1
             self.ls_excludes.append(set(kw.get("exclude", ())))
+            self.ls_follow.append(kw.get("follow_redirects"))
             if url.endswith(".wiki.git"):
                 if self.wiki_error:
                     raise GitOperationError("repository not found")
@@ -269,6 +271,22 @@ class TestImportFailures:
         result = world.run()
         assert not result.success
         assert "1 failed relation" in result.message and "merge_requests" in result.message
+
+
+class TestGitFollowRedirects:
+    @pytest.mark.parametrize("follow", [False, True])
+    def test_setting_reaches_ls_and_parity_sync(self, world: World, follow: bool) -> None:
+        world.cfg.global_config.git_follow_redirects = follow
+        assert world.run().success
+        assert world.ls_follow and all(f is follow for f in world.ls_follow)
+        assert all(c[1]["git_follow_redirects"] is follow for c in world.sync.call_args_list)
+
+    def test_ls_passes_follow_redirects_to_git_env(self, mocker: Any) -> None:
+        ls = mocker.patch("gitbit.migrate.git_ops.ls_remote", return_value={})
+        migrate._ls("git@h:g/a.git", None, 30, follow_redirects=True)
+        env = ls.call_args[1]["env"]
+        values = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(2)}
+        assert values["http.followRedirects"] == "initial"
 
 
 class TestParitySyncConfig:

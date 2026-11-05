@@ -103,6 +103,21 @@ class TestImportRepo:
             ]
             assert ("http.sslVerify", "true") in pairs
 
+    def test_git_follow_redirects_reaches_both_sides(self, mocker, tmp_path: Path) -> None:
+        clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        push = mocker.patch("gitbit.sync.git_ops.push_mirror")
+        for follow, value in ((False, "false"), (True, "initial")):
+            assert sync_repo(
+                _make_repo(), str(tmp_path), timeout=60, dry_run=True, git_follow_redirects=follow
+            ).success
+            for mock in (clone, push):
+                env = mock.call_args.kwargs["env"]
+                pairs = [
+                    (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                    for i in range(int(env["GIT_CONFIG_COUNT"]))
+                ]
+                assert ("http.followRedirects", value) in pairs
+
     def test_missing_token_returns_failure_result(
         self, mocker, tmp_path: Path, monkeypatch
     ) -> None:
