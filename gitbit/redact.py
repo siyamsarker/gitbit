@@ -8,8 +8,9 @@ every message that may reach a log, an exception, or the state file is passed
 through redact() first.
 
   register_secret(value)  — remember a secret value (tokens read from env vars).
-  redact(text)            — replace every registered secret, and any
-                            user:password@ credentials in URLs, with '***'.
+  redact(text)            — replace every registered secret, and the
+                            credentials (userinfo) of any scheme:// URL,
+                            with '***'.
   RedactingFilter         — logging.Filter that applies redact() to every
                             record a handler emits, including its arguments.
 """
@@ -23,8 +24,14 @@ import threading
 _lock = threading.Lock()
 _secrets: set[str] = set()
 
-# Matches the credentials part of scheme://user:password@host URLs.
-_URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@")
+# Matches the userinfo of scheme://userinfo@host URLs: everything between
+# '://' and the LAST '@' of the authority. The authority ends at '/', '?',
+# '#', whitespace, '"', '<', '>', '`' or a backslash (none valid in
+# userinfo). Covers 'user:password@', a bare token as user name
+# ('glpat-x@'), and a raw '@' inside a password.
+# ssh://git@host becomes ssh://***@host (user names are masked too).
+# Plain-text e-mail addresses have no '://' and are never touched.
+_URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#\s\"<>`\\]*@")
 
 # Secrets shorter than this are not registered: replacing very short strings
 # would mangle unrelated text, and no real access token is this short.
@@ -49,8 +56,8 @@ def redact(text: str) -> str:
         text: Any string that may contain credentials.
 
     Returns:
-        The string with each registered secret replaced by '***' and any
-        'scheme://user:password@' credentials replaced by 'scheme://***@'.
+        The string with each registered secret replaced by '***' and the
+        userinfo of every 'scheme://userinfo@host' URL replaced by '***'.
     """
     with _lock:
         secrets = sorted(_secrets, key=len, reverse=True)

@@ -87,6 +87,14 @@ class TestLoadState:
         save_state(state, state_file)
         assert "glpat-SECRET123" not in state_file.read_text(encoding="utf-8")
 
+    def test_legacy_token_as_url_user_name_is_redacted(self, tmp_path: Path) -> None:
+        state_file = tmp_path / "state.json"
+        leaked = "fatal: repository 'https://glpat-NOCOLON42@h/g/p.git/' not found"
+        state_file.write_text(json.dumps({"repos": {"A": {"last_error": leaked}}}))
+        assert load_state(state_file)["repos"]["A"]["last_error"] == (
+            "fatal: repository 'https://***@h/g/p.git/' not found"
+        )
+
     def test_legacy_registered_secret_in_last_error_is_redacted(self, tmp_path: Path) -> None:
         from gitbit.redact import register_secret
 
