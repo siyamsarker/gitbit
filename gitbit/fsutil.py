@@ -28,13 +28,15 @@ No writing through symbolic links
   Someone able to create a link where gitbit is about to write could
   redirect the write to any file the gitbit user can modify. So:
 
-    secure_mkdir    opens the deepest existing directory with O_NOFOLLOW,
-                    then creates and opens each missing component RELATIVE
-                    TO ITS PARENT'S DESCRIPTOR (mkdirat/openat with
-                    O_NOFOLLOW) and checks it with fstat() before descending.
-                    A link or file planted at any component — before or
-                    during the call — is refused; no path is re-resolved.
-    atomic_write    opens the parent directory once (O_NOFOLLOW), checks it,
+    secure_mkdir    opens EVERY component from '/' relative to its parent's
+                    descriptor (openat with O_DIRECTORY|O_NOFOLLOW), then
+                    creates and opens each missing component the same way
+                    (mkdirat/openat) and checks it with fstat() before
+                    descending. A link or file at any component — planted
+                    before or during the call, or swapped in after
+                    resolve_trusted() — is refused; no path is re-resolved.
+    atomic_write    opens the parent directory once, component by component
+                    like secure_mkdir, checks it,
                     refuses a link at the target name (fstatat without
                     following), creates the temp file with openat(O_EXCL |
                     O_NOFOLLOW, 0600), and renames it with renameat() on the
@@ -42,8 +44,9 @@ No writing through symbolic links
                     so even a link planted after the check is replaced, not
                     written through; and swapping the parent path for a link
                     after it was opened changes nothing.
-    open_nofollow   O_NOFOLLOW: the kernel refuses a link at open() time
-                    (errno ELOOP on Linux and macOS; FreeBSD uses EMLINK).
+    open_nofollow   opens the directory like atomic_write does, then the
+                    file with O_NOFOLLOW: the kernel refuses a link at open()
+                    time (errno ELOOP on Linux and macOS; FreeBSD uses EMLINK).
     remove_stale_file
                     lstat() first; only a regular file owned by the user is
                     removed (unlink(2) never follows a link either).
@@ -71,8 +74,11 @@ Trusted symbolic links in configured paths (resolve_trusted)
     - the directory containing it is not group/world-writable, or has the
       sticky bit (modelled on Linux fs.protected_symlinks: in a sticky
       directory others cannot replace a link they do not own).
-  Anything else raises UnsafePathError. '..' is applied to the physical
-  directory reached so far (after following links), never lexically.
+  Anything else raises UnsafePathError, as does any existing component in
+  a directory others can write to without the sticky bit (it could be
+  swapped for a link after the check) and any component that cannot be
+  examined. '..' is applied to the physical directory reached so far (after
+  following links), never lexically.
   Components that do not exist yet are allowed: they are created later.
 """
 
@@ -131,6 +137,10 @@ def _shared(mode: int) -> bool:
     return bool(mode & 0o022) and not mode & stat.S_ISVTX
 
 
+def _cannot_examine(path: str, error: OSError) -> UnsafePathError:
+    return UnsafePathError(f"Cannot examine {path}: {error.strerror or error}")
+
+
 def resolve_trusted(path: StrPath) -> str:
     """Canonicalise a configured path, following only trusted symbolic links.
 
@@ -148,9 +158,10 @@ def resolve_trusted(path: StrPath) -> str:
         its existing part.
 
     Raises:
-        UnsafePathError: If a link is untrusted, links loop (more than 40),
-                         or an existing component is not a directory.
-        OSError:         If a component cannot be examined (permission denied).
+        UnsafePathError: If a link is untrusted, links loop (more than 40), an
+                         existing component is not a directory or lies in a
+                         directory others can write to without the sticky bit,
+                         or a component cannot be examined (permission denied).
     """
     pending = os.fspath(path).split("/")
     if not os.path.isabs(os.fspath(path)):
@@ -177,6 +188,15 @@ def resolve_trusted(path: StrPath) -> str:
             missing = True  # everything from here on is created by gitbit later
             resolved = candidate
             continue
+        except OSError as e:
+            raise _cannot_examine(candidate, e) from e
+        # Defence in depth: an entry in a directory others can write to (and
+        # that is not sticky) could be swapped for a link after this check.
+        if _shared(_lstat_path(resolved).st_mode):
+            raise UnsafePathError(
+                f"Refusing to use {candidate}: {resolved} is writable by other users and has "
+                f"no sticky bit, so '{name}' could be replaced; configure a private path"
+            )
         # (A non-directory is refused below before anything is looked up in it.)
         if stat.S_ISLNK(st.st_mode):
             links += 1
@@ -189,14 +209,10 @@ def resolve_trusted(path: StrPath) -> str:
                     f"Refusing to follow symbolic link {candidate}: it is owned by uid "
                     f"{st.st_uid}, neither the current user nor root; configure the real path"
                 )
-            parent_mode = _lstat_path(resolved).st_mode
-            if _shared(parent_mode):
-                raise UnsafePathError(
-                    f"Refusing to follow symbolic link {candidate}: {resolved} is writable by "
-                    "other users and has no sticky bit, so the link may have been replaced; "
-                    "configure the real path"
-                )
-            target = os.readlink(candidate)
+            try:
+                target = os.readlink(candidate)
+            except OSError as e:
+                raise _cannot_examine(candidate, e) from e
             if os.path.isabs(target):
                 resolved = "/"
             pending.extend(reversed(target.split("/")))
@@ -258,6 +274,48 @@ def _open_dir(path: str, shown: str, dir_fd: Optional[int] = None) -> int:
         raise
 
 
+def _walk(path: str) -> tuple[int, str, list[str]]:
+    """Open the deepest existing directory of an absolute path, one component at a time.
+
+    Every component, starting at '/', is opened with O_DIRECTORY|O_NOFOLLOW
+    relative to its parent's descriptor, so a symbolic link ANYWHERE in the
+    existing part of `path` is refused (the kernel would otherwise follow
+    links in all but the last component of a path).
+
+    Returns:
+        (descriptor of the deepest existing directory, its path, the names
+        of the missing components below it). The caller closes the fd.
+
+    Raises:
+        UnsafePathError: If an existing component is a link or not a directory.
+    """
+    fd = os.open("/", _DIR_FLAGS)
+    base = "/"
+    names = [name for name in path.split("/") if name]
+    try:
+        for index, name in enumerate(names):
+            shown = os.path.join(base, name)
+            try:
+                child = _open_dir(name, shown, dir_fd=fd)
+            except FileNotFoundError:
+                return fd, base, names[index:]
+            os.close(fd)
+            fd, base = child, shown
+        return fd, base, []
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _walk_existing(path: str) -> int:
+    """Like _walk, for a directory that must exist; returns its descriptor."""
+    fd, _, missing = _walk(path)
+    if missing:
+        os.close(fd)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    return fd
+
+
 def _check_dir(fd: int, shown: str, *, ours: bool, private: bool = False) -> None:
     """Check an open directory.
 
@@ -305,9 +363,11 @@ def _check_dir(fd: int, shown: str, *, ours: bool, private: bool = False) -> Non
 def secure_mkdir(path: StrPath, *, private: bool = False) -> str:
     """Create a directory (and missing parents) with mode 0700 and check it is safe.
 
-    The deepest existing component is opened with O_NOFOLLOW; each missing
-    component is then created (mode 0700) and opened relative to its
-    parent's descriptor, and checked before descending (see module docstring).
+    Every existing component from '/' is opened with O_NOFOLLOW relative to
+    its parent (_walk); each missing component is then created (mode 0700)
+    and opened the same way, and checked before descending (see module
+    docstring). `path` should come from resolve_trusted(): any link in it is
+    refused.
 
     Args:
         path:    The directory gitbit is about to use.
@@ -329,16 +389,7 @@ def secure_mkdir(path: StrPath, *, private: bool = False) -> str:
     _require_dir_fd()
     _reject_dot_dot(os.fspath(path))
     target = os.path.abspath(path)
-    base, missing = target, []
-    while not os.path.lexists(base):  # lexists: a dangling link counts as present
-        parent, name = os.path.split(base)
-        if parent == base:  # pragma: no cover - "/" always exists
-            break
-        missing.append(name)
-        base = parent
-    missing.reverse()
-
-    fd = _open_dir(base, base)
+    fd, base, missing = _walk(target)
     try:
         _check_dir(fd, base, ours=not missing, private=private and not missing)
         shown = base
@@ -358,26 +409,36 @@ def secure_mkdir(path: StrPath, *, private: bool = False) -> str:
 
 
 def open_nofollow(path: StrPath, flags: int, mode: int = 0o600) -> int:
-    """os.open() that refuses a symlink at `path` and is not inherited by children.
+    """os.open() that refuses a symlink anywhere in `path`; not inherited by children.
 
-    Adds O_NOFOLLOW and O_CLOEXEC to `flags`. New files are created with
-    `mode` (default 0600; the umask can only remove bits).
+    The directory is opened component by component from '/' with O_NOFOLLOW
+    (_walk); the file is then opened relative to it with O_NOFOLLOW and
+    O_CLOEXEC added to `flags`. New files are created with `mode` (default
+    0600; the umask can only remove bits).
 
     Returns:
         The open file descriptor.
 
     Raises:
-        UnsafePathError: If `path` is a symbolic link.
+        UnsafePathError: If `path` or one of its directories is a symbolic link,
+                         or it contains '..'.
         OSError:         For every other failure (missing directory, ...).
     """
+    _require_dir_fd()
+    _reject_dot_dot(os.fspath(path))
+    parent, name = os.path.split(os.path.abspath(path))
+    pfd = _walk_existing(parent)
     try:
-        return os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
-    except OSError as e:
-        if e.errno in _NOFOLLOW_ERRNOS and os.path.islink(path):
-            raise UnsafePathError(
-                f"Refusing to open {os.fspath(path)}: it is a symbolic link"
-            ) from e
-        raise
+        try:
+            return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=pfd)
+        except OSError as e:
+            if e.errno in _NOFOLLOW_ERRNOS and _is_symlink_at(name, pfd):
+                raise UnsafePathError(
+                    f"Refusing to open {os.fspath(path)}: it is a symbolic link"
+                ) from e
+            raise
+    finally:
+        os.close(pfd)
 
 
 def _fsync_dir(fd: int, shown: str) -> None:
@@ -395,8 +456,9 @@ def _fsync_dir(fd: int, shown: str) -> None:
 def atomic_write(path: StrPath, data: Union[bytes, str]) -> None:
     """Replace the file at `path` with `data` atomically; the result is mode 0600.
 
-    The parent directory is opened once (O_NOFOLLOW) and must be owned by the
-    current user and not group/world-writable. The data goes to a new file
+    The parent directory is opened once, component by component from '/'
+    with O_NOFOLLOW (_walk), and must be owned by the current user and not
+    group/world-writable. The data goes to a new file
     '.<name>.<random>' created in it with O_EXCL|O_NOFOLLOW (mode 0600), is
     flushed and fsync-ed, then renamed over `name` on the same directory
     descriptor, and the directory is fsync-ed. Readers see either the old or
@@ -416,7 +478,7 @@ def atomic_write(path: StrPath, data: Union[bytes, str]) -> None:
     target = os.path.abspath(path)
     parent, name = os.path.split(target)
     payload = data.encode("utf-8") if isinstance(data, str) else data
-    pfd = _open_dir(parent, parent)
+    pfd = _walk_existing(parent)
     try:
         _check_dir(pfd, parent, ours=True)
         if _is_symlink_at(name, pfd):

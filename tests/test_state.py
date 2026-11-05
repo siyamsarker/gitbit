@@ -195,7 +195,7 @@ class TestSaveState:
                 save_state({"repos": {}}, shared / ".gitbit" / "state.json")
         finally:
             shared.chmod(0o700)
-        assert "symbolic link" in caplog.text
+        assert "writable by other users" in caplog.text
         assert list(outside.iterdir()) == []
 
     def test_oserror_is_logged_not_raised(self, tmp_path: Path, caplog) -> None:

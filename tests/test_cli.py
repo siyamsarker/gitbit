@@ -1683,3 +1683,23 @@ class TestPrivateFilesystem:
         CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
         assert stat.S_IMODE(victim.stat().st_mode) == 0o644
         assert victim.read_text() == "not a log"
+
+    def test_unreadable_configured_path_is_a_clean_error(self, tmp_path):
+        # F2: no traceback out of the config validators for `validate` / `status`.
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        config = tmp_path / "c.json"
+        config.write_text(
+            json.dumps({"global": {"mirrors_dir": str(locked / "m" / "mirrors")}, "repos": []})
+        )
+        locked.chmod(0o000)
+        try:
+            for command in ("validate", "status"):
+                result = CliRunner().invoke(main, [command, "-c", str(config)])
+                assert result.exit_code == 1, result.output
+                assert result.exception is None or isinstance(result.exception, SystemExit)
+                assert "Traceback" not in result.output
+                errors = [line for line in result.output.splitlines() if line.startswith("Error:")]
+                assert len(errors) == 1 and str(locked / "m") in errors[0]
+        finally:
+            locked.chmod(0o700)

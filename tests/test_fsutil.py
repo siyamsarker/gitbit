@@ -331,6 +331,13 @@ class TestOpenNofollow:
     def test_other_errors_propagate(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError):
             fsutil.open_nofollow(tmp_path / "missing" / "f", os.O_WRONLY | os.O_CREAT)
+        (tmp_path / "f").write_text("x")
+        with pytest.raises(FileExistsError):
+            fsutil.open_nofollow(tmp_path / "f", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+
+    def test_dot_dot_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(UnsafePathError, match=r"'\.\.'"):
+            fsutil.open_nofollow(f"{tmp_path}/a/../f", os.O_WRONLY | os.O_CREAT)
 
 
 class TestAtomicWrite:
@@ -421,8 +428,9 @@ class TestAtomicWrite:
 
         def open_then_swap(path: str, shown: str, dir_fd: int | None = None) -> int:
             fd = real_open_dir(path, shown, dir_fd=dir_fd)
-            parent.rename(moved)
-            parent.symlink_to(outside, target_is_directory=True)
+            if shown == str(parent):  # right after the parent itself was opened
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
             return fd
 
         mocker.patch("gitbit.fsutil._open_dir", side_effect=open_then_swap)
@@ -453,6 +461,11 @@ class TestAtomicWrite:
         with pytest.raises(UnsafePathError, match="not a file path"):
             fsutil.atomic_write(str(tmp_path / "real") + "/", "x")
         assert sorted(p.name for p in tmp_path.iterdir()) == ["adir"]
+
+    def test_missing_parent_raises(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            fsutil.atomic_write(tmp_path / "missing" / "f", "x")
+        assert list(tmp_path.iterdir()) == []
 
     def test_failed_replace_removes_temp_file(self, tmp_path: Path, mocker) -> None:
         mocker.patch("gitbit.fsutil.os.replace", side_effect=OSError("disk full"))
@@ -623,15 +636,85 @@ class TestResolveTrusted:
         with pytest.raises(UnsafePathError, match="not a directory"):
             fsutil.resolve_trusted(tmp_path / "f" / "x")
 
-    def test_unreadable_component_propagates(self, tmp_path: Path) -> None:
+    def test_unreadable_component_is_a_clean_error(self, tmp_path: Path) -> None:
         locked = tmp_path / "locked"
         locked.mkdir()
         locked.chmod(0o000)
         try:
-            with pytest.raises(PermissionError):
+            with pytest.raises(UnsafePathError, match=r"Cannot examine .*locked/x.*ermission"):
                 fsutil.resolve_trusted(locked / "x" / "y")
         finally:
             locked.chmod(0o700)
+
+    def test_unreadable_link_is_a_clean_error(self, tmp_path: Path, mocker) -> None:
+        (tmp_path / "link").symlink_to(tmp_path)
+        mocker.patch("gitbit.fsutil.os.readlink", side_effect=PermissionError(13, "denied"))
+        with pytest.raises(UnsafePathError, match="Cannot examine"):
+            fsutil.resolve_trusted(tmp_path / "link" / "x")
+
+    @pytest.mark.parametrize("mode", [0o777, 0o775])
+    def test_existing_component_in_shared_non_sticky_directory_refused(
+        self, tmp_path: Path, mode: int
+    ) -> None:
+        # Defence in depth: others could swap 'x' for a link after resolution.
+        shared = tmp_path / "gw"
+        (shared / "x" / "mirrors").mkdir(parents=True)
+        shared.chmod(mode)
+        try:
+            with pytest.raises(UnsafePathError, match="writable by other users"):
+                fsutil.resolve_trusted(shared / "x" / "mirrors")
+        finally:
+            shared.chmod(0o700)
+
+    def test_existing_component_in_sticky_directory_accepted(self, tmp_path: Path) -> None:
+        sticky = tmp_path / "st"
+        (sticky / "x").mkdir(parents=True)
+        sticky.chmod(0o1777)
+        assert fsutil.resolve_trusted(sticky / "x" / "m") == str(sticky / "x" / "m")
+
+
+class TestSwappedAfterResolution:
+    """Reviewer exp5: an intermediate component replaced by a link between resolve and use."""
+
+    def _swap(self, tmp_path: Path, outside: Path) -> str:
+        (tmp_path / "x" / "mirrors").mkdir(parents=True, mode=0o700)
+        resolved = fsutil.resolve_trusted(tmp_path / "x" / "mirrors")
+        (outside / "mirrors").mkdir(mode=0o700)
+        (tmp_path / "x").rename(tmp_path / "x.old")
+        (tmp_path / "x").symlink_to(outside, target_is_directory=True)  # the "attacker"
+        return resolved
+
+    def test_secure_mkdir_refuses(self, tmp_path: Path, outside: Path) -> None:
+        resolved = self._swap(tmp_path, outside)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.secure_mkdir(resolved)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.secure_mkdir(os.path.join(resolved, "new"))
+        assert list((outside / "mirrors").iterdir()) == []
+
+    def test_atomic_write_refuses(self, tmp_path: Path, outside: Path) -> None:
+        resolved = self._swap(tmp_path, outside)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.atomic_write(os.path.join(resolved, "state.json"), "x")
+        assert list((outside / "mirrors").iterdir()) == []
+
+    def test_open_nofollow_refuses(self, tmp_path: Path, outside: Path) -> None:
+        resolved = self._swap(tmp_path, outside)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.open_nofollow(os.path.join(resolved, ".gitbit.lock"), os.O_RDWR | os.O_CREAT)
+        assert list((outside / "mirrors").iterdir()) == []
+
+    def test_link_anywhere_in_an_existing_path_refused(self, tmp_path: Path, outside: Path) -> None:
+        # Not only the deepest existing component: every component is opened
+        # with O_NOFOLLOW relative to its parent.
+        (outside / "existing").mkdir()
+        (tmp_path / "link").symlink_to(outside, target_is_directory=True)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.secure_mkdir(tmp_path / "link" / "existing" / "new")
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.secure_mkdir(tmp_path / "link" / "existing")
+        assert sorted(os.listdir(outside)) == ["existing", "victim.txt"]
+        assert list((outside / "existing").iterdir()) == []
 
 
 class TestRemoveStaleFile:
