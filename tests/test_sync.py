@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -62,17 +63,88 @@ class TestImportRepo:
         assert args[0] == "https://old.example.com/g/p.git"  # no token in URL
         assert kwargs["env"]["GITBIT_GIT_TOKEN"] == "glpat-source-only"
 
+    def test_git_env_is_allowlisted(self, mocker, tmp_path: Path, monkeypatch) -> None:
+        """S7: the clone/fetch env holds only allowlisted variables and this side's token."""
+        monkeypatch.setenv("SRC_TOKEN", "glpat-source-only")
+        monkeypatch.setenv("LC_DST_TOKEN", "glpat-dest-only")  # allowlisted prefix, still dropped
+        monkeypatch.setenv("UNRELATED_TOKEN", "glpat-unrelated")
+        monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
+        monkeypatch.setenv("GIT_ASKPASS", "/bin/echo")
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        mock_clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        mock_push = mocker.patch("gitbit.sync.git_ops.push_mirror")
+        repo = RepoConfig(
+            name="R",
+            source="https://old.example.com/g/p.git",
+            dest="https://new.example.com/g/p.git",
+            source_auth=AuthConfig(type="https", token_env="SRC_TOKEN"),
+            dest_auth=AuthConfig(type="https", token_env="LC_DST_TOKEN"),
+        )
+        assert sync_repo(repo, str(tmp_path), timeout=60, dry_run=True).success
+        src_env = mock_clone.call_args.kwargs["env"]
+        dst_env = mock_push.call_args.kwargs["env"]
+        for env, token, other, host in (
+            (src_env, "glpat-source-only", "glpat-dest-only", "old.example.com"),
+            (dst_env, "glpat-dest-only", "glpat-source-only", "new.example.com"),
+        ):
+            assert env["GITBIT_GIT_TOKEN"] == token
+            assert env["GITBIT_GIT_HOST"] == host  # helper scoped to this side's remote
+            assert other not in env.values()
+            assert "glpat-unrelated" not in env.values()
+            for name in ("GIT_SSL_NO_VERIFY", "GIT_ASKPASS", "SRC_TOKEN", "LC_DST_TOKEN"):
+                assert name not in env
+            assert env["PATH"] == "/usr/bin:/bin"
+            assert env["HOME"] == os.environ["HOME"]
+            assert env["SSH_AUTH_SOCK"] == "/tmp/agent.sock"
+            pairs = [
+                (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                for i in range(int(env["GIT_CONFIG_COUNT"]))
+            ]
+            assert ("http.sslVerify", "true") in pairs
+
+    def test_git_follow_redirects_reaches_both_sides(self, mocker, tmp_path: Path) -> None:
+        clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        push = mocker.patch("gitbit.sync.git_ops.push_mirror")
+        for follow, value in ((False, "false"), (True, "initial")):
+            assert sync_repo(
+                _make_repo(), str(tmp_path), timeout=60, dry_run=True, git_follow_redirects=follow
+            ).success
+            for mock in (clone, push):
+                env = mock.call_args.kwargs["env"]
+                pairs = [
+                    (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                    for i in range(int(env["GIT_CONFIG_COUNT"]))
+                ]
+                assert ("http.followRedirects", value) in pairs
+
     def test_missing_token_returns_failure_result(
         self, mocker, tmp_path: Path, monkeypatch
     ) -> None:
         monkeypatch.delenv("NOPE_TOKEN", raising=False)
         mocker.patch("gitbit.sync.git_ops.clone_mirror")
         repo = _make_repo().model_copy(
-            update={"auth": AuthConfig(type="https", token_env="NOPE_TOKEN")}
+            update={
+                "source": "https://gitlab.example.com/org/test.git",
+                "auth": AuthConfig(type="https", token_env="NOPE_TOKEN"),
+            }
         )
         result = import_repo(repo, str(tmp_path), timeout=60, dry_run=False)
         assert result.success is False
         assert "NOPE_TOKEN" in result.message
+
+    def test_https_auth_with_ssh_url_needs_no_token(
+        self, mocker, tmp_path: Path, monkeypatch
+    ) -> None:
+        # The helper is only ever scoped to an https:// remote, so an ssh URL
+        # with https auth gets no token (and does not need one).
+        monkeypatch.delenv("NOPE_TOKEN", raising=False)
+        clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        repo = _make_repo().model_copy(
+            update={"auth": AuthConfig(type="https", token_env="NOPE_TOKEN")}
+        )
+        assert import_repo(repo, str(tmp_path), timeout=60, dry_run=False).success
+        assert "GITBIT_GIT_TOKEN" not in clone.call_args.kwargs["env"]
 
     def test_clones_when_local_dir_missing(self, mocker, tmp_path: Path) -> None:
         mock_clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")

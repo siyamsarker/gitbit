@@ -17,6 +17,8 @@ Each subclass represents a distinct failure category with different handling:
   DiskSpaceError    — Pre-flight guard triggered. Free up disk before retrying.
   PrerequisiteError — A required tool or capability is missing (git too old,
                       git-lfs not installed). NOT retried.
+  UnsafeLfsConfigError — A repository's committed .lfsconfig sets a key
+                      gitbit does not allow. NOT retried.
   LockError         — Another gitbit run holds the mirrors directory lock.
   GitLabAPIError    — A GitLab REST API call failed or returned bad data.
   MigrationError    — A GitLab project migration step failed a safety check.
@@ -28,7 +30,12 @@ Exception hierarchy:
     ├── AuthError
     ├── DiskSpaceError
     ├── PrerequisiteError
+    │   └── UnsafeGitConfigError
+    │       ├── TLSVerificationDisabledError
+    │       ├── TLSTrustOverrideError
+    │       └── GitUrlRewriteError
     ├── RemoteRejectedError
+    ├── UnsafeLfsConfigError
     ├── LockError
     ├── GitLabAPIError
     └── MigrationError
@@ -117,6 +124,45 @@ class PrerequisiteError(GitMirrorError):
     """
 
 
+class UnsafeGitConfigError(PrerequisiteError):
+    """Base class: git's configuration would make a network operation unsafe.
+
+    Before every git / git-lfs network operation over http(s), gitbit asks
+    git — in the operation's environment and directory — which settings
+    apply to the URL (git_ops.ensure_tls_verification). A config file
+    (~/.gitconfig, /etc/gitconfig or the mirror's own config) that disables
+    or re-anchors TLS verification, or rewrites the URL, refuses the
+    operation before any request is sent.
+
+    A PrerequisiteError: like a missing tool, it is a condition of this
+    machine's configuration — not a credential problem and not transient —
+    so it is never retried and callers that handle PrerequisiteError keep
+    working.
+    """
+
+
+class TLSVerificationDisabledError(UnsafeGitConfigError):
+    """Raised when git's configuration would disable TLS verification for a URL."""
+
+
+class TLSTrustOverrideError(UnsafeGitConfigError):
+    """Raised when git's configuration changes TLS trust or client identity for a URL.
+
+    http.sslCAInfo / sslCAPath / proxySSLCAInfo would let a planted CA make
+    "verified" TLS meaningless; sslCert / sslKey / sslCertPasswordProtected /
+    sslBackend change the TLS client. gitbit trusts only the system store or
+    the configured ca_bundle (passed as GIT_SSL_CAINFO, not as git config).
+    """
+
+
+class GitUrlRewriteError(UnsafeGitConfigError):
+    """Raised when a url.<base>.insteadOf / pushInsteadOf rule rewrites a remote URL.
+
+    git (and git-lfs, for its endpoints) would then talk to a different URL
+    than the one gitbit checked and holds credentials for.
+    """
+
+
 class RemoteRejectedError(GitMirrorError):
     """Raised when the remote refuses some or all refs of a push.
 
@@ -126,6 +172,21 @@ class RemoteRejectedError(GitMirrorError):
 
     Never retried: the server's answer does not change between attempts.
     The message lists every rejected ref with the reason git reported.
+    """
+
+
+class UnsafeLfsConfigError(GitMirrorError):
+    """Raised when a repository's .lfsconfig sets a key gitbit does not allow.
+
+    git-lfs reads settings such as lfs.url from the .lfsconfig file committed
+    at HEAD (also in a bare mirror), so anyone who can push to the source
+    could redirect LFS transfers — and the credentials sent with them — or
+    weaken them. gitbit forces the safe values itself and accepts only an
+    allowlist of keys (see git_ops "Git LFS safety"); any other key, or an
+    endpoint other than the remote's own, stops LFS commands until the file
+    is fixed or removed.
+
+    Never retried: the committed file does not change between attempts.
     """
 
 

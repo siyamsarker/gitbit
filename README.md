@@ -278,6 +278,7 @@ $EDITOR repos.json
 | `verbose` | boolean | `false` | Enable DEBUG-level logging |
 | `mirrors_dir` | string | `~/.gitbit/mirrors` | Directory where bare mirror clones are stored |
 | `exclude_refs` | list | GitLab hidden refs | Ref patterns never pushed and never pruned (`refs/merge-requests/*`, `refs/pipelines/*`, `refs/environments/*`, `refs/keep-around/*`, `refs/tmp/*`) |
+| `git_follow_redirects` | boolean | `false` | Let git follow HTTP redirects (git's default, `initial`). Off by default so a server or proxy cannot silently redirect a mirror to other content; turn on for legitimate `http`→`https` or proxy redirects. git-lfs uses its own HTTP client and is not affected |
 
 ### `repos[]` options
 
@@ -290,6 +291,7 @@ $EDITOR repos.json
 | `source_auth` | object | No | Authentication for the source only (overrides `auth`) |
 | `dest_auth` | object | No | Authentication for the destination only (overrides `auth`) |
 | `lfs` | boolean | No | Transfer Git LFS objects — default `false`. If the repository tracks LFS files and this is `false`, the repository fails instead of losing the files |
+| `allow_insecure_http` | boolean | No | Allow an `http://` source or dest on a side that uses HTTPS token auth — default `false` (rejected). The token is still never sent over `http://`, so that remote must allow anonymous access |
 
 ---
 
@@ -398,6 +400,7 @@ Mirrors a single repository without a config file. Credentials are picked up fro
 | `--name` | `adhoc` | Label for the local mirror directory |
 | `--lfs` | off | Also mirror Git LFS objects |
 | `--mirrors-dir` | `~/.gitbit/mirrors` | Directory for local mirror storage |
+| `--git-follow-redirects` | off | Let git follow HTTP redirects (see `git_follow_redirects`) |
 | `--dry-run` | off | Print commands without executing |
 | `--timeout` | `300` | Max seconds per operation |
 | `--verbose` | off | Enable DEBUG-level logging |
@@ -484,9 +487,12 @@ Also per GitLab's documentation: members with the Owner role are imported as Mai
 | `global.api_timeout` | `600` | Seconds to wait for a GitLab API response (including after a large upload) |
 | `global.work_dir` | `~/.gitbit/migration` | Export archives (kept as a backup), local mirrors, reports |
 | `global.exclude_refs` | GitLab hidden refs | As for `repos.json` |
+| `global.git_follow_redirects` | `false` | As for `repos.json` |
 | `gitlab.*.url` | — | Server base URL (no `/api/v4`) |
 | `gitlab.*.token_env` | — | Environment variable holding the admin token |
 | `gitlab.*.username` / `ca_bundle` | `oauth2` / — | As in [HTTPS authentication](#https-token-based) |
+| `gitlab.*.allowed_redirect_hosts` | `[]` | Bare hostnames or IPv4 addresses (letters, digits, `.`, `-`, `_`; no scheme, port, brackets, user or path) the API client may follow a redirect to on another origin — typically the object storage GitLab sends export downloads to, e.g. `["minio.internal"]`. Matched exactly, case-insensitively; GET only; the token is never sent there. Loopback, link-local and unspecified targets (incl. `169.254.169.254`, and IPv6 forms embedding them: IPv4-mapped/-compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) are always refused; private (RFC 1918) addresses are allowed. Any other cross-origin redirect fails with an error naming the host |
+| `gitlab.*.allow_insecure_http` | `false` | Allow an `http://` `url`. The admin API token is then sent in cleartext; git never gets a token over `http://`, so git steps work only for anonymously readable projects |
 | `projects[].source_path` | — | Full path on the old server, e.g. `group/subgroup/project` |
 | `projects[].dest_path` | `source_path` | Full path on the new server |
 | `projects[].lfs` | `false` | Required (`true`) if the project stores LFS objects — the project fails otherwise |
@@ -660,13 +666,27 @@ gitbit logs -f --command sync-all --level ERROR
 
 ### SSH
 
-Gitbit sets `GIT_SSH_COMMAND` to force use of the specified key (`-i <key> -o IdentitiesOnly=yes`, so a key loaded in your ssh-agent can never authenticate as a different user), with `StrictHostKeyChecking=accept-new` and `BatchMode=yes` for fully non-interactive operation. Key paths support `~` and environment variable expansion.
+Gitbit sets `GIT_SSH_COMMAND` to force use of the specified key (`-i <key> -o IdentitiesOnly=yes`, so a key loaded in your ssh-agent can never authenticate as a different user), with a host-key policy and `BatchMode=yes` for fully non-interactive operation. Paths support `~` and environment variable expansion.
 
 ```json
 { "type": "ssh", "private_key": "~/.ssh/id_deploy" }
 ```
 
-If no `auth` block is provided, Gitbit inherits the SSH agent and default keys from the calling environment, still in `BatchMode` so nothing can hang on a prompt.
+To pin host keys, pre-seed a known_hosts file and point Gitbit at it:
+
+```json
+{ "type": "ssh", "private_key": "~/.ssh/id_deploy", "known_hosts_file": "~/.gitbit/known_hosts" }
+```
+
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `private_key` | — | SSH private key to use (exclusively). Symlinks are resolved and ssh is given the resolved path, which must be a regular file and may only contain letters, digits, spaces and `_./+@:,-` (OpenSSH expands `%` tokens and `${VAR}` in key paths when it loads them; it does not split them on spaces). ssh itself refuses a key readable by group or others |
+| `known_hosts_file` | — | known_hosts file used instead of `~/.ssh/known_hosts`. It must be a regular file owned by you or root, not group/world-writable, in directories nobody else can write to (sticky directories like `/tmp` are fine); otherwise `validate` reports an error and the run fails. Symlinks are resolved and ssh is given the checked path, which may only contain letters, digits and `_./+@:,-` (ssh splits, unquotes and expands `%`, `${VAR}` and `~` in this value, so other characters would make it read different files) |
+| `ssh_host_key_policy` | `accept-new`, or `yes` when `known_hosts_file` is set | `accept-new` trusts a host the first time it is seen and rejects changed keys; `yes` accepts only keys already in the known_hosts file. Setting `accept-new` together with `known_hosts_file` weakens pinning (`validate` warns) |
+
+Gitbit's `StrictHostKeyChecking`, `UserKnownHostsFile` and `BatchMode` options are placed first in the ssh command, so they win over the same options in an inherited `GIT_SSH_COMMAND` (ssh uses the first value it sees; Gitbit logs a warning when it overrides one). For an SSH remote, an inherited `GIT_SSH_COMMAND` must start with the ssh program (exactly `ssh`/`ssh.exe` or a path ending in that component, no backslashes; a wrapper such as `sshpass … ssh` is an error, because Gitbit's options would reach the wrapper instead); it is re-quoted, so shell syntax in it is not interpreted. HTTPS and local remotes never run ssh, so an unusable inherited command is simply replaced by `ssh` for them.
+
+If no `auth` block is provided, Gitbit inherits the SSH agent and default keys from the calling environment, still with `StrictHostKeyChecking=accept-new` and in `BatchMode` so nothing can hang on a prompt.
 
 ### HTTPS (token-based)
 
@@ -688,7 +708,9 @@ gitbit sync-all -c repos.json
 | `username` | `oauth2` | Username sent with the token. GitLab accepts `oauth2` for personal access tokens |
 | `ca_bundle` | — | PEM file of CAs to trust, for servers using an internal or self-signed certificate. TLS verification is never disabled |
 
-The token is handed to git through a credential helper defined in environment variables for that one git process. It never appears in a URL, on a command line (`ps`), in the mirror's `.git/config`, or in logs.
+The token is handed to git through a credential helper defined in environment variables for that one git process. It never appears in a URL, on a command line (`ps`), in the mirror's `.git/config`, or in logs. The helper is registered only for the remote's own `https://host[:port]` (`credential.https://<host>.helper`), and it answers only requests for exactly that host over `https` — so a redirect, an LFS endpoint on another server, another port or `http://` never receives the token. A remote that is not `https://` (SSH, local path, an allowed `http://`) gets no token at all.
+
+Remote URLs on a side that uses `https` auth must be `https://`; an `http://` URL is a config error unless the repository sets `"allow_insecure_http": true` (and even then the token is not sent).
 
 ---
 
@@ -697,15 +719,28 @@ The token is handed to git through a credential helper defined in environment va
 Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 
 - **No shell injection** — all subprocess calls use list arguments; `shell=True` is never used.
-- **SSH key quoting** — key paths are shell-quoted via `shlex.quote()` before insertion into `GIT_SSH_COMMAND`, preventing issues with spaces or special characters.
+- **SSH key paths** — the resolved `private_key` path is shell-quoted (`shlex`) into `GIT_SSH_COMMAND`, so spaces are safe; characters ssh would expand or reinterpret (`%`, `$`, quotes, backslashes, tabs and other special characters) are refused.
 - **Tokens never touch URLs or disk** — HTTPS tokens are read from environment variables and passed to git through an environment-scoped credential helper, never through URLs or command-line arguments, so they are never stored in a mirror's `.git/config`. API tokens are sent in the `PRIVATE-TOKEN` header.
+- **Tokens go only to their own server** — the git credential helper is scoped to the remote's `https://` origin and checks protocol and host itself; the GitLab API client follows redirects itself and sends `PRIVATE-TOKEN` only to the configured origin. A cross-origin API redirect is followed for GET only, without the token, and only to a host in `allowed_redirect_hosts` that is not a loopback or link-local address; https→http redirects and redirects back to the server after leaving it are refused.
+- **No silent redirects for git** — `http.followRedirects=false` unless `git_follow_redirects` is enabled. The GitLab API client only follows redirects it has checked, using the same URL parser that decides where the request goes; a `Location` with a backslash, whitespace, control or non-ASCII characters is refused.
+- **Minimal child environment** — git and git-lfs get only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, the proxy variables (`http_proxy`, `https_proxy`, `no_proxy`, `all_proxy`, both cases) and `GIT_SSH_COMMAND` from Gitbit's environment, plus the one token they need. Other tokens, `GIT_SSL_NO_VERIFY`, `GIT_ASKPASS` and `SSH_ASKPASS` are never passed.
+- **Committed `.lfsconfig` cannot redirect or weaken LFS** — every LFS command runs with the LFS endpoint forced to the remote's own (`<repo>.git/info/lfs` for HTTPS, SSH discovery for SSH remotes), include/exclude filters cleared, and `lfs.allowincompletepush` / `lfs.skipdownloaderrors` off. In addition, a `.lfsconfig` containing any key outside a small allowlist (`lfs.fetchinclude`, `lfs.fetchexclude`, `lfs.allowincompletepush`, `lfs.skipdownloaderrors`, `lfs.locksverify`, and endpoint keys equal to the remote's own endpoint) fails the repository.
 - **Redaction backstop** — every token Gitbit reads is registered as a secret and masked (`***`) in log lines, error messages, tracebacks and the state file, even if git or a server echoes it back.
 - **No interactive prompts** — stdin is closed and `GIT_TERMINAL_PROMPT=0` / SSH `BatchMode` are always set, so a bad credential fails immediately instead of hanging.
 - **Owner-only files** — the state file, log files, lock files and verification reports are created with mode `0600`.
-- **TLS always verified** — for both git and the GitLab API; use `ca_bundle` for internal CAs.
+- **TLS always verified** — for both git and the GitLab API; use `ca_bundle` for internal CAs. `http.sslVerify=true` is forced for git and git-lfs, also for the exact remote URL and LFS server (a repository's or user's `http.sslVerify=false`, even one scoped to that server's URL, has no effect). As a final check before every git / git-lfs network operation over HTTPS, Gitbit asks git, in the operation's environment, for the effective settings of the exact URL (and of the LFS endpoints) and stops the repository before any request is sent if `http.sslVerify` is not `true`, if any config file sets an `http.*` setting outside a small allowlist (proxy, timeouts/retries/buffers/keep-alive, `http.version`, `http.userAgent`, `http.followRedirects=false|initial`) — e.g. `http.sslCAInfo`, `sslCert`, `sslVersion`, `curloptResolve`, `extraHeader` or cookies; use `ca_bundle` for an internal CA — or if a `url.<base>.insteadOf` / `pushInsteadOf` rule would rewrite the URL (git-lfs applies those rules too), and a configured `ca_bundle` is used for every API request even when `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE` are set. `http://` URLs are rejected unless `allow_insecure_http` is set.
+- **SSH host keys** — `StrictHostKeyChecking` defaults to `accept-new`; pin keys with `known_hosts_file` (implies `yes`). Gitbit's host-key options cannot be overridden by an inherited `GIT_SSH_COMMAND`.
+- **Bounded waits** — a GitLab `Retry-After` (seconds or HTTP-date) is honoured up to 300 s; a server asking for longer fails the request instead of stalling the run.
 - **Path safety** — repository names cannot contain path separators or start with `.`, so they can never escape `mirrors_dir`; export archives are never extracted to disk.
 - **Fail-fast on permanent errors** — authentication failures, refused pushes (protected branch, declined hook, hidden ref, missing LFS objects) and missing prerequisites are not retried.
 - **Config hygiene** — `repos.json` and `migrate.json` are in `.gitignore` by default. Do not commit them to version control.
+
+### Known limitations
+
+- **LFS over SSH remotes:** for an SSH remote, `git-lfs-authenticate` may send LFS traffic to an HTTPS host that cannot be known in advance. Gitbit forces `http.sslVerify=true` (generic and for the remote's own HTTPS endpoint), but a URL-scoped `http.<that host>.sslVerify=false` in your own git config would still apply to that unknown host.
+- **git-lfs and redirects:** `git_follow_redirects` controls git only; git-lfs uses its own HTTP client.
+- **LFS object-storage hosts:** for any remote (HTTPS or SSH), the LFS batch response may tell git-lfs to download or upload objects from other hosts (e.g. S3 or MinIO). Per-host git config for those hosts cannot be checked in advance; the generic `http.sslVerify=true` still applies, and the scoped credential helper keeps the Gitbit token away from them.
+- **DNS rebinding:** the API client checks the addresses a redirect host resolves to before requests connects; an answer that changes between the two lookups is not detected. `allowed_redirect_hosts` is the primary control.
 
 ---
 
@@ -717,6 +752,16 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **Default `mirrors_dir` fixed.** When `mirrors_dir` was omitted, 0.3.x created mirrors in a literal `./~/.gitbit/mirrors` folder under the current directory. 0.4.0 uses your real home directory; existing repositories are cloned again there on the next run (no data is lost, the old folder can be deleted).
 - **Git 2.31+ is required** (was 2.29).
 - **Separate credentials:** `source_auth` / `dest_auth` are new; `auth` still works and applies to both.
+
+### Upgrading to the hardened network and auth defaults
+
+- **git gets a minimal environment.** Only the variables listed under [Security](#security) reach git and git-lfs. No longer passed: `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_SSL_CAINFO`, `GIT_SSL_NO_VERIFY`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`, `GIT_TRACE*`, your own `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`, askpass helpers and any other token. To trust a corporate or internal CA, set `ca_bundle` in the auth block (or on the GitLab server in `migrate.json`) — that is the supported way.
+- **`http://` remotes with token auth are rejected** unless `allow_insecure_http: true` is set; the token is never sent over `http://` either way.
+- **git no longer follows HTTP redirects** by default; set `"git_follow_redirects": true` in `global` if your server or proxy redirects legitimately.
+- **API redirects to other hosts need `allowed_redirect_hosts`** (e.g. object storage for export downloads).
+- **SSH:** `GIT_SSH_COMMAND` must start with `ssh`; a `known_hosts_file` implies `StrictHostKeyChecking=yes`; `known_hosts_file` must live at a path of plain characters (no spaces — e.g. not under `Work Dir` — no `%`, `$`, quotes or backslashes); `private_key` may contain spaces but none of the other characters.
+- **`.lfsconfig`:** repositories whose committed `.lfsconfig` sets keys outside the allowlist (see [Security](#security)) now fail until the file is fixed.
+- **git config that changes TLS or URLs is refused:** `http.*` settings outside the allowlist (see [Security](#security); e.g. `http.sslCAInfo`, `sslCert`, `sslVersion`, `extraHeader`, `cookieFile`) in `~/.gitconfig`, the system config, a mirror's config or a conditionally included file, and `url.<base>.insteadOf` / `pushInsteadOf` rules that match a remote, now stop the repository. Use `ca_bundle` for an internal CA and put the real URL in the gitbit config.
 
 ---
 

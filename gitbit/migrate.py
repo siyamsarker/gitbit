@@ -31,11 +31,13 @@ import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
+
+from pydantic import ValidationError
 
 from . import git_ops
 from .archive import check_archive
-from .auth import build_auth_env
+from .auth import build_auth_env, child_env
 from .config import MigrationConfig, MigrationProject, RepoConfig
 from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
 from .gitlab_api import GitLabClient, Version
@@ -110,9 +112,29 @@ def _heads_and_tags(refs: dict[str, str]) -> dict[str, str]:
     return {r: s for r, s in refs.items() if r.startswith(("refs/heads/", "refs/tags/"))}
 
 
-def _ls(url: str, auth: Any, timeout: int) -> dict[str, str]:
-    env = build_auth_env(auth, os.environ.copy())
+def _ls(
+    url: str,
+    auth: Any,
+    timeout: int,
+    *,
+    exclude: Iterable[str] = (),
+    follow_redirects: bool = False,
+) -> dict[str, str]:
+    """git ls-remote with an allowlisted environment (see auth.child_env).
+
+    `exclude` names token variables never passed to git: both servers'
+    token_env, so this process only receives `auth`'s token as GITBIT_GIT_TOKEN.
+    `follow_redirects` is MigrationGlobal.git_follow_redirects.
+    """
+    env = build_auth_env(
+        auth, child_env(exclude=exclude), url=url, follow_redirects=follow_redirects
+    )
     return git_ops.ls_remote(url, env=env, timeout=timeout)
+
+
+def _token_vars(ctx: MigrationContext) -> tuple[str, str]:
+    """Names of both servers' token variables (excluded from every git environment)."""
+    return ctx.cfg.gitlab.source.token_env, ctx.cfg.gitlab.dest.token_env
 
 
 def dest_is_empty(dst: GitLabClient, project: dict[str, Any]) -> bool:
@@ -156,11 +178,25 @@ def snapshot(ctx: MigrationContext, project: MigrationProject) -> Snapshot:
     """
     gl = ctx.cfg.gitlab.source
     timeout = ctx.cfg.global_config.timeout
-    repo_refs = _ls(gl.git_url(project.source_path), gl.auth(), timeout)
+    secrets = _token_vars(ctx)
+    follow = ctx.cfg.global_config.git_follow_redirects
+    repo_refs = _ls(
+        gl.git_url(project.source_path),
+        gl.auth(),
+        timeout,
+        exclude=secrets,
+        follow_redirects=follow,
+    )
     wiki_refs: dict[str, str] = {}
     if project.wiki:
         try:
-            wiki_refs = _ls(gl.git_url(project.source_path, wiki=True), gl.auth(), timeout)
+            wiki_refs = _ls(
+                gl.git_url(project.source_path, wiki=True),
+                gl.auth(),
+                timeout,
+                exclude=secrets,
+                follow_redirects=follow,
+            )
         except GitOperationError:
             # GitLab has no wiki repository until the first page is created.
             # Only accept that if the API agrees the wiki has no pages.
@@ -351,16 +387,28 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
     if snap.wiki_refs:
         targets.append((f"{project.name}__wiki", True))
     for name, wiki in targets:
-        repo = RepoConfig(
-            name=name,
-            source=src.git_url(project.source_path, wiki=wiki),
-            dest=dst.git_url(project.target_path, wiki=wiki),
-            source_auth=src.auth(),
-            dest_auth=dst.auth(),
-            lfs=project.lfs and not wiki,
-        )
+        try:
+            repo = RepoConfig(
+                name=name,
+                source=src.git_url(project.source_path, wiki=wiki),
+                dest=dst.git_url(project.target_path, wiki=wiki),
+                source_auth=src.auth(),
+                dest_auth=dst.auth(),
+                lfs=project.lfs and not wiki,
+                # Each server URL was already checked by GitLabServerConfig, so a
+                # server allowed over http stays allowed here (git still gets no
+                # token over http; the https server is unaffected).
+                allow_insecure_http=src.allow_insecure_http or dst.allow_insecure_http,
+            )
+        except ValidationError as e:
+            raise MigrationError(f"cannot build the git parity config for {name}: {e}") from e
         result = sync_repo(
-            repo, g.mirrors_dir, timeout=g.timeout, dry_run=False, exclude_refs=g.exclude_refs
+            repo,
+            g.mirrors_dir,
+            timeout=g.timeout,
+            dry_run=False,
+            exclude_refs=g.exclude_refs,
+            git_follow_redirects=g.git_follow_redirects,
         )
         if not result.success:
             raise MigrationError(f"git parity sync of {name} failed: {result.message}")
@@ -386,15 +434,28 @@ def verify_project(
     targets = [("repo_refs", False)]
     if project.wiki:
         targets.append(("wiki_refs", True))
+    secrets = _token_vars(ctx)
     for label, wiki in targets:
         try:
-            src_refs = _ls(gl_src.git_url(project.source_path, wiki=wiki), gl_src.auth(), g.timeout)
+            src_refs = _ls(
+                gl_src.git_url(project.source_path, wiki=wiki),
+                gl_src.auth(),
+                g.timeout,
+                exclude=secrets,
+                follow_redirects=g.git_follow_redirects,
+            )
         except GitOperationError:
             if not wiki:
                 raise
             src_refs = {}
         try:
-            dst_refs = _ls(gl_dst.git_url(project.target_path, wiki=wiki), gl_dst.auth(), g.timeout)
+            dst_refs = _ls(
+                gl_dst.git_url(project.target_path, wiki=wiki),
+                gl_dst.auth(),
+                g.timeout,
+                exclude=secrets,
+                follow_redirects=g.git_follow_redirects,
+            )
         except GitOperationError:
             if not wiki:
                 raise

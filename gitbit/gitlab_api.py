@@ -3,10 +3,19 @@ Minimal GitLab REST API (v4) client for gitbit's migration commands.
 
 Only the endpoints the migration needs are implemented. Every request:
 
-  - sends the token in the PRIVATE-TOKEN header (never in a URL),
-  - verifies TLS (optionally against a custom CA bundle; never disabled),
+  - sends the token in the PRIVATE-TOKEN header (never in a URL), and only to
+    the configured server's origin (scheme, host, port),
+  - verifies TLS (optionally against a custom CA bundle; never disabled).
+    verify= is passed explicitly on every request: requests would otherwise
+    let $REQUESTS_CA_BUNDLE / $CURL_CA_BUNDLE replace the configured CA
+    bundle. Without a configured bundle requests' default applies (an env
+    bundle may replace the trust store but cannot disable verification);
+    proxy variables keep working because trust_env stays enabled,
+  - follows redirects itself (see "Redirects" below),
   - retries idempotent requests (GET) on connection errors, HTTP 429 and
-    HTTP 5xx with exponential backoff, honouring Retry-After,
+    HTTP 5xx with exponential backoff, honouring Retry-After (seconds or an
+    HTTP-date) up to _MAX_RETRY_AFTER seconds; a server asking for a longer
+    wait fails the request instead of stalling the run,
   - retries non-idempotent requests (POST) only on HTTP 429, where GitLab
     guarantees the request was not processed,
   - raises GitLabAPIError with a redacted message on failure.
@@ -14,21 +23,61 @@ Only the endpoints the migration needs are implemented. Every request:
 Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
 so multi-gigabyte projects never have to fit in memory.
+
+Redirects
+---------
+requests' built-in redirect handling strips only the Authorization header on
+a cross-host redirect, so it would forward PRIVATE-TOKEN to whatever host a
+redirect names (GitLab sends export downloads to object storage this way).
+Every request is therefore sent with allow_redirects=False and up to
+_MAX_REDIRECTS redirects (301, 302, 303, 307, 308) are followed here:
+
+  - same origin as the configured server: followed with the token,
+  - another origin: followed for GET only, WITHOUT the PRIVATE-TOKEN header,
+    and only to a host listed in allowed_redirect_hosts (exact, case-
+    insensitive hostname match) — anything else is refused, so a server
+    cannot steer gitbit to arbitrary hosts (SSRF),
+  - once the chain has left the configured origin the token is never sent
+    again, and a redirect leading back to the configured origin is refused
+    (a real object-storage download never bounces back to the API),
+  - a cross-origin target that is, or resolves to, a loopback, link-local
+    (incl. 169.254.169.254 cloud metadata) or unspecified address is refused
+    even when allowlisted. Private (RFC 1918) addresses are allowed: a
+    self-hosted GitLab commonly redirects to an internal MinIO,
+  - origins are decided with urllib3's parse of the URL as requests prepares
+    it, and exactly that prepared URL is sent, so the checked host is the
+    host connected to; a Location containing a backslash, whitespace,
+    control or non-ASCII characters is refused before parsing (parsers
+    disagree on them, e.g. 'https://evil\\@gitlab/' is gitlab for
+    urllib.parse but evil for urllib3),
+  - https -> http, or to a non-http(s) URL: refused (GitLabAPIError),
+  - non-GET requests: only 307/308 to the same origin are followed (method
+    and a freshly built body are re-sent); 301/302/303 would turn the request
+    into a GET and drop its body, so they are refused.
+
+The address check resolves the hostname before requests connects, so a DNS
+answer that changes between the two lookups (DNS rebinding) is not caught;
+the hostname allowlist is the primary control.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import math
 import os
 import re
+import socket
 import time
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Iterator, Optional
-from urllib.parse import quote
+from typing import Any, Callable, Iterable, Iterator, Optional
+from urllib.parse import quote, urljoin
 
 import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder
+from urllib3.util import parse_url
 
 from .exceptions import GitLabAPIError
 from .redact import redact, register_secret
@@ -37,8 +86,108 @@ logger = logging.getLogger(__name__)
 
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 _MAX_ATTEMPTS = 6
+# Longest server-requested Retry-After wait gitbit honours, in seconds.
+_MAX_RETRY_AFTER = 300
 _DOWNLOAD_CHUNK = 4 * 1024 * 1024
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 5
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+# (scheme, host, port) — two URLs with the same origin talk to the same server.
+_Origin = tuple[str, str, int]
+
+
+# A Location that contains any of these is refused before parsing: parsers
+# disagree about backslashes (urllib.parse treats '\\' as part of userinfo,
+# urllib3 as a path separator), and whitespace, control and non-ASCII
+# characters are not valid in a URL (RFC 3986) and are normalised differently.
+_UNSAFE_LOCATION_RE = re.compile(r"[\\\x00-\x20\x7f-\U0010ffff]")
+
+
+def _origin(url: str) -> _Origin:
+    """Return the (scheme, lowercase host, port) origin of a PREPARED URL.
+
+    Uses urllib3's parser — the one that decides where requests connects — so
+    the origin can never differ from the host the request actually goes to.
+    IPv6 brackets are removed and default ports filled in.
+
+    Raises:
+        ValueError: If urllib3 cannot parse the URL (LocationParseError is a
+                    ValueError).
+    """
+    u = parse_url(url)
+    scheme = (u.scheme or "").lower()
+    host = (u.host or "").strip("[]").lower()
+    return scheme, host, u.port or _DEFAULT_PORTS.get(scheme, 0)
+
+
+def _prepared(url: str) -> str:
+    """Return the URL exactly as requests will send it (requests' own normalisation)."""
+    return str(requests.Request("GET", url).prepare().url)
+
+
+def _redirect_target(current_url: str, location: str) -> tuple[str, _Origin]:
+    """Resolve a redirect Location to (URL to send, its origin).
+
+    The Location is joined to the current URL, prepared by requests, and the
+    origin is derived from urllib3's parse of that prepared URL, which is then
+    sent unchanged — origin checks and the connection use the same parser.
+
+    Raises:
+        GitLabAPIError: If the Location contains a backslash, whitespace,
+                        control or non-ASCII characters, or cannot be parsed.
+    """
+    if _UNSAFE_LOCATION_RE.search(location):
+        raise GitLabAPIError(
+            "refusing unsafe redirect location (backslash, whitespace, control or non-ASCII "
+            "characters)"
+        )
+    try:
+        prepared = _prepared(urljoin(current_url, location))
+        return prepared, _origin(prepared)
+    except (ValueError, requests.RequestException) as e:
+        raise GitLabAPIError(f"invalid redirect location: {e}") from e
+
+
+def _resolve(host: str) -> list[str]:
+    """Return every address `host` resolves to (the default redirect resolver).
+
+    Raises:
+        GitLabAPIError: If the name cannot be resolved.
+    """
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except OSError as e:  # socket.gaierror is an OSError
+        raise GitLabAPIError(f"cannot resolve redirect host {host!r}: {e}") from e
+    return [str(info[4][0]) for info in infos]
+
+
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_internal_address(address: str) -> bool:
+    """True for loopback, link-local and unspecified addresses.
+
+    IPv6 addresses that embed an IPv4 address are judged by that IPv4
+    address: IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), the
+    NAT64 well-known prefix (64:ff9b::/96) and 6to4 (2002::/16).
+    """
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address):
+        value = int(ip)
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif ip in _NAT64_WELL_KNOWN or (value >> 32 == 0 and value > 1):
+            ip = ipaddress.IPv4Address(value & 0xFFFFFFFF)  # :: and ::1 judged as IPv6
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified
+
+
+def _origin_str(origin: _Origin) -> str:
+    """Format an origin for messages (never the full URL: it may carry a signature)."""
+    return f"{origin[0]}://{origin[1]}:{origin[2]}"
 
 
 @dataclass(frozen=True, order=True)
@@ -75,6 +224,12 @@ class GitLabClient:
         timeout:   Seconds allowed for connecting and for each read.
         session:   Optional requests.Session (tests inject one).
         sleep:     Sleep function used between retries (tests inject a no-op).
+        clock:     Current Unix time; used to turn an HTTP-date Retry-After
+                   into a delay (tests inject a fixed clock).
+        allowed_redirect_hosts: Hostnames a GET may be redirected to on another
+                   origin (case-insensitive exact match), e.g. object storage.
+        resolver:  Returns the addresses of a hostname; used to refuse
+                   redirects to loopback/link-local hosts (tests inject one).
     """
 
     def __init__(
@@ -86,15 +241,24 @@ class GitLabClient:
         timeout: int = 120,
         session: Optional[requests.Session] = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
+        allowed_redirect_hosts: Iterable[str] = (),
+        resolver: Callable[[str], list[str]] = _resolve,
     ) -> None:
         register_secret(token)
         self.base_url = base_url.rstrip("/")
         self.api = f"{self.base_url}/api/v4"
+        self._origin = _origin(_prepared(self.base_url))
+        self._redirect_hosts = frozenset(h.lower() for h in allowed_redirect_hosts)
+        self._resolver = resolver
         self.timeout = timeout
         self._sleep = sleep
+        self._clock = clock
         self._session = session or requests.Session()
         self._session.headers["PRIVATE-TOKEN"] = token
-        self._session.verify = ca_bundle if ca_bundle else True
+        # Passed as verify= on every request; see the module docstring.
+        self._verify: str | bool = ca_bundle if ca_bundle else True
+        self._session.verify = self._verify
 
     # ------------------------------------------------------------------
     # Transport
@@ -125,14 +289,15 @@ class GitLabClient:
             if body_factory is not None:
                 data, headers = body_factory()
             try:
-                resp = self._session.request(
+                resp = self._send(
                     method,
                     url,
+                    label=f"{method} {path}",
                     params=params,
                     data=data,
                     headers=headers,
                     stream=stream,
-                    timeout=self.timeout,
+                    body_factory=body_factory,
                 )
             except requests.RequestException as e:
                 if idempotent and attempt < _MAX_ATTEMPTS:
@@ -148,7 +313,12 @@ class GitLabClient:
                 idempotent and resp.status_code in _RETRY_STATUSES
             )
             if retryable and attempt < _MAX_ATTEMPTS:
-                self._backoff(attempt, resp.headers.get("Retry-After"), f"HTTP {resp.status_code}")
+                self._backoff(
+                    attempt,
+                    resp.headers.get("Retry-After"),
+                    f"{method} {path}: HTTP {resp.status_code}",
+                    status=resp.status_code,
+                )
                 continue
             raise GitLabAPIError(
                 redact(f"{method} {path} returned HTTP {resp.status_code}: {resp.text[:500]}"),
@@ -156,13 +326,212 @@ class GitLabClient:
             )
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _backoff(self, attempt: int, retry_after: Optional[str], reason: str) -> None:
-        """Sleep before the next attempt: Retry-After if given, else exponential."""
+    def _send(
+        self,
+        method: str,
+        url: str,
+        *,
+        label: str,
+        params: Optional[dict[str, Any]],
+        data: Any,
+        headers: Optional[dict[str, str]],
+        stream: bool,
+        body_factory: Optional[Callable[[], tuple[Any, dict[str, str]]]],
+    ) -> requests.Response:
+        """Send one request, following up to _MAX_REDIRECTS redirects safely.
+
+        See "Redirects" in the module docstring for the rules. The token is
+        sent only until the chain first leaves the configured server's origin.
+
+        Args:
+            method:       HTTP method of the original request.
+            url:          Absolute URL of the original request.
+            label:        "<METHOD> <path>" used in error messages.
+            params:       Query parameters for the first hop only; a redirect's
+                          Location carries its own query.
+            data:         Request body for the first hop.
+            headers:      Extra request headers for the first hop.
+            stream:       Stream the response body (export downloads).
+            body_factory: Rebuilds (data, headers) when a 307/308 redirect
+                          requires the body to be sent again.
+
+        Returns:
+            The first response that is not a followed redirect.
+
+        Raises:
+            GitLabAPIError: If a redirect is refused or there are too many.
+            requests.RequestException: On network errors (retried by the caller).
+        """
+        left_origin = False  # becomes True for good once a hop leaves the server
+        current = self._origin  # url is always under self.api on the first hop
+        for hop in range(_MAX_REDIRECTS + 1):
+            send_headers: dict[str, Optional[str]] = dict(headers or {})
+            if left_origin:
+                # requests drops headers whose merged value is None, which
+                # removes the session-level PRIVATE-TOKEN for this request.
+                send_headers["PRIVATE-TOKEN"] = None
+            try:
+                resp = self._session.request(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    headers=send_headers,
+                    stream=stream,
+                    timeout=self.timeout,
+                    verify=self._verify,
+                    allow_redirects=False,
+                )
+            except requests.RequestException:
+                raise  # network errors: retried by the caller
+            except ValueError as e:
+                # Even with allow_redirects=False, Session.send pre-parses the
+                # next redirect with urllib, which raises on e.g. 'http://[x]/'.
+                raise GitLabAPIError(
+                    redact(f"{label}: invalid redirect location or URL: {e}")
+                ) from e
+            location = resp.headers.get("Location")
+            if resp.status_code not in _REDIRECT_STATUSES or not location:
+                return resp
+            resp.close()  # release the connection of a streamed redirect response
+            if hop == _MAX_REDIRECTS:
+                raise GitLabAPIError(f"{label}: too many redirects (more than {_MAX_REDIRECTS})")
+            try:
+                target_url, target = _redirect_target(resp.url or url, location)
+            except GitLabAPIError as e:
+                raise GitLabAPIError(f"{label}: {e}") from e
+            self._check_redirect(label, method, resp.status_code, current, target, left_origin)
+            logger.debug("%s: following HTTP %s redirect to %s", label, resp.status_code, target)
+            left_origin = left_origin or target != self._origin
+            if method != "GET" and body_factory is not None:
+                data, headers = body_factory()
+            url, params, current = target_url, None, target
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _check_redirect(
+        self,
+        label: str,
+        method: str,
+        status: int,
+        current: _Origin,
+        target: _Origin,
+        left_origin: bool,
+    ) -> None:
+        """Raise GitLabAPIError unless a redirect from `current` to `target` may be followed.
+
+        Args:
+            label:       "<METHOD> <path>" used in error messages.
+            method:      HTTP method of the request being redirected.
+            status:      The redirect's HTTP status.
+            current:     Origin of the URL that answered with the redirect.
+            target:      Origin of the redirect's Location.
+            left_origin: True if an earlier hop already left the configured origin.
+        """
+        where = f"{_origin_str(current)} -> {_origin_str(target)}"
+        if target[0] not in _DEFAULT_PORTS or not target[1]:
+            raise GitLabAPIError(f"{label}: refusing unsupported redirect ({where})")
+        if current[0] == "https" and target[0] == "http":
+            raise GitLabAPIError(
+                f"{label}: refusing insecure redirect from https to http ({where})"
+            )
+        if target == self._origin:
+            if left_origin:
+                raise GitLabAPIError(
+                    f"{label}: refusing redirect back to the GitLab server after leaving it "
+                    f"({where})"
+                )
+        elif method != "GET":
+            raise GitLabAPIError(
+                f"{label}: refusing to follow a {method} redirect to another server ({where})"
+            )
+        else:
+            self._check_foreign_host(label, target[1])
+        if method != "GET" and status not in (307, 308):
+            raise GitLabAPIError(
+                f"{label}: refusing HTTP {status} redirect that would turn {method} into "
+                f"GET and drop the request body ({where})"
+            )
+
+    def _check_foreign_host(self, label: str, host: str) -> None:
+        """Allow a cross-origin redirect host only if allowlisted and not internal.
+
+        Raises:
+            GitLabAPIError: If `host` is not in allowed_redirect_hosts, or it is
+                            (or resolves to) a loopback, link-local or
+                            unspecified address.
+        """
+        if host not in self._redirect_hosts:
+            raise GitLabAPIError(
+                f"{label}: refusing redirect to host '{host}', which is not in "
+                f"allowed_redirect_hosts for {self.base_url}. If this is the server's object "
+                f'storage (e.g. for export downloads), add "{host}" to that server\'s '
+                '"allowed_redirect_hosts" list in migrate.json'
+            )
+        try:
+            addresses = [str(ipaddress.ip_address(host))]  # an IP literal: no DNS lookup
+        except ValueError:
+            addresses = self._resolver(host)
+        bad = sorted({a for a in addresses if _is_internal_address(a)})
+        if bad:
+            raise GitLabAPIError(
+                f"{label}: refusing redirect to host '{host}': it is or resolves to a loopback "
+                f"or link-local address ({', '.join(bad)})"
+            )
+
+    def _backoff(
+        self,
+        attempt: int,
+        retry_after: Optional[str],
+        reason: str,
+        status: Optional[int] = None,
+    ) -> None:
+        """Sleep before the next attempt: Retry-After if usable, else exponential.
+
+        Args:
+            attempt:     The attempt that just failed (1-based).
+            retry_after: The response's Retry-After header, if any: delay
+                         seconds or an HTTP-date. Unparseable values are ignored.
+            reason:      Why the attempt failed, for the log line.
+            status:      HTTP status of the failed attempt, for the error.
+
+        Raises:
+            GitLabAPIError: If the server asks to wait longer than
+                            _MAX_RETRY_AFTER seconds.
+        """
         delay = min(2**attempt, 60)
-        if retry_after and retry_after.isdigit():
-            delay = int(retry_after)
+        requested = self._retry_after_seconds(retry_after)
+        if requested is not None:
+            if requested > _MAX_RETRY_AFTER:
+                raise GitLabAPIError(
+                    f"{reason}: server asked to retry after {requested}s (Retry-After "
+                    f"{retry_after!r}), more than the {_MAX_RETRY_AFTER}s gitbit waits; "
+                    "try again later",
+                    status=status,
+                )
+            delay = requested
         logger.warning("GitLab API retry %d/%d in %ss (%s)", attempt, _MAX_ATTEMPTS, delay, reason)
         self._sleep(delay)
+
+    def _retry_after_seconds(self, value: Optional[str]) -> Optional[int]:
+        """Return the delay a Retry-After value asks for, or None if absent/unparseable.
+
+        Accepts both forms allowed by RFC 9110: delay-seconds and an HTTP-date
+        (a date in the past means "now").
+        """
+        if not value:
+            return None
+        value = value.strip()
+        try:
+            # isascii(): str.isdigit() also accepts e.g. '²', which int() rejects.
+            if value.isascii() and value.isdigit():
+                # A huge number is just "longer than the cap"; never int() it.
+                return int(value) if len(value) <= 9 else _MAX_RETRY_AFTER + 1
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)  # HTTP-dates are always GMT
+            return max(0, math.ceil(when.timestamp() - self._clock()))
+        except (TypeError, ValueError, OverflowError):
+            return None
 
     def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         """GET a JSON resource."""
@@ -362,4 +731,11 @@ def client_for(
     token = os.environ.get(server.token_env, "")
     if not token:
         raise GitLabAPIError(f"Environment variable '{server.token_env}' is not set or empty")
-    return GitLabClient(server.url, token, ca_bundle=server.ca_bundle, timeout=timeout, sleep=sleep)
+    return GitLabClient(
+        server.url,
+        token,
+        ca_bundle=server.ca_bundle,
+        timeout=timeout,
+        sleep=sleep,
+        allowed_redirect_hosts=server.allowed_redirect_hosts,
+    )

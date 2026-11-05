@@ -76,9 +76,13 @@ class World:
         self.src_wiki: dict[str, str] = {}
         self.wiki_error = False
         self.ls_calls = 0
+        self.ls_excludes: list[set[str]] = []
+        self.ls_follow: list[object] = []
 
-        def fake_ls(url: str, auth: Any, timeout: int) -> dict[str, str]:
+        def fake_ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict[str, str]:
             self.ls_calls += 1
+            self.ls_excludes.append(set(kw.get("exclude", ())))
+            self.ls_follow.append(kw.get("follow_redirects"))
             if url.endswith(".wiki.git"):
                 if self.wiki_error:
                     raise GitOperationError("repository not found")
@@ -269,6 +273,65 @@ class TestImportFailures:
         assert "1 failed relation" in result.message and "merge_requests" in result.message
 
 
+class TestGitFollowRedirects:
+    @pytest.mark.parametrize("follow", [False, True])
+    def test_setting_reaches_ls_and_parity_sync(self, world: World, follow: bool) -> None:
+        world.cfg.global_config.git_follow_redirects = follow
+        assert world.run().success
+        assert world.ls_follow and all(f is follow for f in world.ls_follow)
+        assert all(c[1]["git_follow_redirects"] is follow for c in world.sync.call_args_list)
+
+    def test_ls_passes_follow_redirects_to_git_env(self, mocker: Any) -> None:
+        ls = mocker.patch("gitbit.migrate.git_ops.ls_remote", return_value={})
+        migrate._ls("git@h:g/a.git", None, 30, follow_redirects=True)
+        env = ls.call_args[1]["env"]
+        values = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(2)}
+        assert values["http.followRedirects"] == "initial"
+
+
+class TestParitySyncConfig:
+    """Internal RepoConfig objects inherit allow_insecure_http and never raise raw errors."""
+
+    def _snap(self) -> migrate.Snapshot:
+        return migrate.Snapshot(dict(REFS), {}, None)
+
+    def test_http_source_server_allowed_over_http(self, world: World) -> None:
+        from gitbit.config import GitLabServerConfig
+
+        world.cfg.gitlab.source = GitLabServerConfig(
+            url="http://old.example.com", token_env="OLD_T", allow_insecure_http=True
+        )
+        migrate.parity_sync(world.ctx, world.project, self._snap())
+        repo = world.sync.call_args_list[0][0][0]
+        assert repo.source == "http://old.example.com/g/app.git"
+        assert repo.allow_insecure_http is True
+        assert repo.dest.startswith("https://")
+
+    def test_https_servers_keep_strict_repo_config(self, world: World) -> None:
+        migrate.parity_sync(world.ctx, world.project, self._snap())
+        assert world.sync.call_args_list[0][0][0].allow_insecure_http is False
+
+    def test_invalid_internal_repo_config_is_a_migration_error(
+        self, world: World, mocker: Any
+    ) -> None:
+        from pydantic import BaseModel, ValidationError
+
+        class Strict(BaseModel):
+            x: int
+
+        try:
+            Strict(x="nope")  # type: ignore[arg-type]
+        except ValidationError as e:
+            error = e
+        mocker.patch("gitbit.migrate.RepoConfig", side_effect=error)
+        with pytest.raises(MigrationError, match="cannot build the git parity config"):
+            migrate.parity_sync(world.ctx, world.project, self._snap())
+        # Through migrate_project it is an ordinary project failure, not "unexpected".
+        result = world.run()
+        assert not result.success
+        assert "cannot build the git parity config" in result.message
+
+
 class TestAfterImport:
     def test_parity_sync_failure(self, world: World) -> None:
         world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
@@ -439,6 +502,27 @@ class TestLsAndVerifyBranches:
         assert refs == {"refs/heads/a": "1"}
         assert ls.call_args[1]["env"]["GITBIT_GIT_TOKEN"] == "glpat-ls-token"
 
+    def test_ls_env_excludes_other_server_token(
+        self, mocker: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TOK", "glpat-ls-token")
+        monkeypatch.setenv("LC_OTHER_TOKEN", "glpat-other-server")
+        monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
+        ls = mocker.patch("gitbit.migrate.git_ops.ls_remote", return_value={})
+        from gitbit.config import AuthConfig
+
+        auth = AuthConfig(type="https", token_env="TOK")
+        migrate._ls("https://h/g/a.git", auth, 30, exclude=["TOK", "LC_OTHER_TOKEN"])
+        env = ls.call_args[1]["env"]
+        assert "LC_OTHER_TOKEN" not in env
+        assert "GIT_SSL_NO_VERIFY" not in env
+        assert env["GITBIT_GIT_TOKEN"] == "glpat-ls-token"
+
+    def test_every_ls_excludes_both_server_tokens(self, world: World) -> None:
+        assert world.run().success
+        assert world.ls_excludes
+        assert all(names == {"OLD_T", "NEW_T"} for names in world.ls_excludes)
+
     def test_verify_source_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
         assert world.run().success
         mocker.patch("gitbit.migrate._ls", side_effect=GitOperationError("timeout"))
@@ -448,7 +532,7 @@ class TestLsAndVerifyBranches:
     def test_verify_destination_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
         assert world.run().success
 
-        def ls(url: str, auth: Any, timeout: int) -> dict:
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
             if url.startswith(DST_URL):
                 raise GitOperationError("connection refused")
             return dict(REFS)
@@ -460,7 +544,7 @@ class TestLsAndVerifyBranches:
     def test_verify_missing_wikis_on_both_sides_is_empty(self, world: World, mocker: Any) -> None:
         assert world.run().success
 
-        def ls(url: str, auth: Any, timeout: int) -> dict:
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
             if url.endswith(".wiki.git"):
                 raise GitOperationError("not found")
             return dict(REFS)

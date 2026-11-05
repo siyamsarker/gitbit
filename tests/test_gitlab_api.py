@@ -1,9 +1,13 @@
-"""Tests for gitbit.gitlab_api (HTTP mocked with `responses`)."""
+"""Tests for gitbit.gitlab_api (HTTP mocked with `responses`, plus real local servers)."""
 
 from __future__ import annotations
 
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable, Iterator
 
 import pytest
 import requests
@@ -60,6 +64,31 @@ class TestTransport:
         assert GitLabClient(BASE, "tok-1234", ca_bundle="/ca.pem")._session.verify == "/ca.pem"
 
     @responses.activate
+    def test_configured_ca_bundle_beats_env_ca_bundle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # requests replaces a verify of None/True with $REQUESTS_CA_BUNDLE, so the
+        # configured CA must be passed explicitly on every request to win.
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/env/requests-ca.pem")
+        monkeypatch.setenv("CURL_CA_BUNDLE", "/env/curl-ca.pem")
+        c = GitLabClient(BASE, "tok-1234", ca_bundle="/cfg/ca.pem")
+        merged = c._session.merge_environment_settings(API, {}, None, c._verify, None)
+        assert merged["verify"] == "/cfg/ca.pem"
+        responses.get(f"{API}/user", json={})
+        c.current_user()
+        assert responses.calls[0].request.req_kwargs["verify"] == "/cfg/ca.pem"
+
+    @responses.activate
+    def test_env_cannot_disable_tls_verification(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Without a configured CA, requests' own environment handling applies:
+        # an env bundle may replace the trust store, but never turn verification off.
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "")
+        monkeypatch.setenv("CURL_CA_BUNDLE", "")
+        responses.get(f"{API}/user", json={})
+        GitLabClient(BASE, "tok-1234").current_user()
+        assert responses.calls[0].request.req_kwargs["verify"] is True
+
+    @responses.activate
     def test_get_retries_5xx_then_succeeds(self, client: GitLabClient, sleeps: list) -> None:
         responses.get(f"{API}/user", status=503)
         responses.get(f"{API}/user", status=502)
@@ -73,6 +102,39 @@ class TestTransport:
         responses.get(f"{API}/user", json={})
         client.current_user()
         assert sleeps == [17]
+
+    @pytest.mark.parametrize(
+        "retry_after, expected",
+        [
+            ("Thu, 01 Jan 1970 00:01:40 GMT", 40),  # 100 s after epoch, clock at 60 s
+            ("Thu, 01 Jan 1970 00:01:40 -0000", 40),  # no timezone: HTTP-dates are GMT
+            ("Thu, 01 Jan 1970 00:00:10 GMT", 0),  # already in the past
+            ("300", 300),  # exactly the cap
+            ("soon", 2),  # unparseable: exponential backoff
+            ("\u00b2", 2),  # superscript two: str.isdigit() but not an ASCII number
+            ("\u0661\u0662", 2),  # Arabic-Indic digits
+        ],
+    )
+    @responses.activate
+    def test_retry_after_forms(self, sleeps: list, retry_after: str, expected: int) -> None:
+        c = GitLabClient(BASE, "tok-1234", sleep=sleeps.append, clock=lambda: 60.0)
+        responses.get(f"{API}/user", status=503, headers={"Retry-After": retry_after})
+        responses.get(f"{API}/user", json={})
+        c.current_user()
+        assert sleeps == [expected]
+
+    @pytest.mark.parametrize("retry_after", ["301", "Thu, 01 Jan 1970 00:06:01 GMT", "9" * 4000])
+    @responses.activate
+    def test_retry_after_above_cap_fails_instead_of_sleeping(
+        self, sleeps: list, retry_after: str
+    ) -> None:
+        c = GitLabClient(BASE, "tok-1234", sleep=sleeps.append, clock=lambda: 0.0)
+        responses.get(f"{API}/user", status=429, headers={"Retry-After": retry_after})
+        with pytest.raises(GitLabAPIError, match="Retry-After .* more than the 300s") as exc:
+            c.current_user()
+        assert exc.value.status == 429
+        assert sleeps == []
+        assert len(responses.calls) == 1
 
     @responses.activate
     def test_get_gives_up_after_max_attempts(self, client: GitLabClient, sleeps: list) -> None:
@@ -132,6 +194,441 @@ class TestTransport:
         responses.get(f"{API}/application/settings", json={"import_sources": []})
         assert client.namespace("g/sub") == {"id": 9}
         assert client.app_settings() == {"import_sources": []}
+
+
+def public_dns(host: str) -> list[str]:
+    """Test resolver: every hostname resolves to a public address."""
+    return ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+
+
+def no_dns(host: str) -> list[str]:
+    raise AssertionError(f"unexpected DNS lookup of {host}")
+
+
+@pytest.fixture()
+def storage_client(sleeps: list) -> GitLabClient:
+    """A client allowed to follow redirects to an object store and a CDN."""
+    return GitLabClient(
+        BASE,
+        "glpat-api-token-xyz",
+        sleep=sleeps.append,
+        allowed_redirect_hosts=["Objects.Example.NET", "cdn.example.org", "gl.example.com"],
+        resolver=public_dns,
+    )
+
+
+class TestRedirects:
+    """Redirects are followed by gitbit itself so PRIVATE-TOKEN never leaves the server."""
+
+    FOREIGN = "https://objects.example.net/bucket/export.tar.gz?signature=abc"
+
+    @responses.activate
+    def test_cross_origin_redirect_drops_token_and_streams(
+        self, storage_client: GitLabClient, tmp_path: Path
+    ) -> None:
+        responses.get(
+            f"{API}/projects/7/export/download", status=302, headers={"Location": self.FOREIGN}
+        )
+        responses.get(self.FOREIGN, body=b"archive-bytes")
+        dest = tmp_path / "a.tar.gz"
+        assert storage_client.download_export(7, str(dest)) == len(b"archive-bytes")
+        assert dest.read_bytes() == b"archive-bytes"
+        assert responses.calls[0].request.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+        assert responses.calls[1].request.url == self.FOREIGN
+
+    @responses.activate
+    def test_other_port_on_same_host_is_another_origin(self, storage_client: GitLabClient) -> None:
+        other = "https://gl.example.com:8443/api/v4/user"
+        responses.get(f"{API}/user", status=302, headers={"Location": other})
+        responses.get(other, json={"username": "u"})
+        storage_client.current_user()
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+
+    @responses.activate
+    def test_token_absent_on_every_off_origin_hop(self, storage_client: GitLabClient) -> None:
+        cdn = "https://cdn.example.org/a"
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        responses.get(self.FOREIGN, status=307, headers={"Location": cdn})
+        responses.get(cdn, json={"username": "u"})
+        assert storage_client.current_user() == {"username": "u"}
+        assert [("PRIVATE-TOKEN" in c.request.headers) for c in responses.calls] == [
+            True,
+            False,
+            False,
+        ]
+
+    @responses.activate
+    def test_redirect_back_to_origin_after_leaving_refused(
+        self, storage_client: GitLabClient
+    ) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        responses.get(self.FOREIGN, status=302, headers={"Location": f"{API}/users/1"})
+        with pytest.raises(GitLabAPIError, match="back to the GitLab server"):
+            storage_client.current_user()
+        assert len(responses.calls) == 2
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+
+    @responses.activate
+    def test_host_not_allowlisted_refused(self, sleeps: list) -> None:
+        c = GitLabClient(BASE, "glpat-api-token-xyz", sleep=sleeps.append, resolver=no_dns)
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError) as exc:
+            c.current_user()
+        assert "objects.example.net" in str(exc.value)
+        assert "allowed_redirect_hosts" in str(exc.value)
+        assert len(responses.calls) == 1
+        assert sleeps == []  # refused, not retried
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "169.254.169.254",
+            "127.0.0.1",
+            "::1",
+            "fe80::1%en0",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::127.0.0.1",  # IPv4-compatible
+            "64:ff9b::7f00:1",  # NAT64 well-known prefix -> 127.0.0.1
+            "64:ff9b::a9fe:a9fe",  # NAT64 -> 169.254.169.254
+            "2002:7f00:1::1",  # 6to4 -> 127.0.0.1
+            "2002:a9fe:a9fe::",  # 6to4 -> 169.254.169.254
+        ],
+    )
+    @responses.activate
+    def test_allowlisted_host_resolving_to_internal_address_refused(
+        self, sleeps: list, address: str
+    ) -> None:
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=["objects.example.net"],
+            resolver=lambda host: ["93.184.216.34", address],  # any bad address refuses
+        )
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError, match="loopback or link-local"):
+            c.current_user()
+        assert len(responses.calls) == 1
+
+    @pytest.mark.parametrize(
+        "location, host",
+        [
+            ("https://127.0.0.1/latest/meta-data", "127.0.0.1"),
+            ("https://[::1]:8443/x", "::1"),
+            ("https://169.254.169.254/latest/meta-data", "169.254.169.254"),
+        ],
+    )
+    @responses.activate
+    def test_ip_literal_internal_address_refused_even_if_allowlisted(
+        self, sleeps: list, location: str, host: str
+    ) -> None:
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=[host],
+            resolver=no_dns,
+        )
+        responses.get(f"{API}/user", status=302, headers={"Location": location})
+        with pytest.raises(GitLabAPIError, match="loopback or link-local"):
+            c.current_user()
+        assert len(responses.calls) == 1
+
+    @pytest.mark.parametrize(
+        "address", ["64:ff9b::5db8:d822", "2002:5db8:d822::1", "::5db8:d822", "10.1.2.3"]
+    )
+    def test_embedded_public_or_private_ipv4_is_not_internal(self, address: str) -> None:
+        from gitbit.gitlab_api import _is_internal_address
+
+        assert _is_internal_address(address) is False
+
+    @responses.activate
+    def test_private_network_object_store_allowed(self, sleeps: list) -> None:
+        """Self-hosted MinIO on an RFC 1918 address is a normal setup and is allowed."""
+        minio_ip = "https://10.0.0.5:9000/exports/a.tar.gz"
+        minio_name = "https://minio.internal/exports/b.tar.gz"
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=["10.0.0.5", "minio.internal"],
+            resolver=lambda host: ["192.168.10.20"],
+        )
+        responses.get(f"{API}/projects/1/export", status=302, headers={"Location": minio_ip})
+        responses.get(minio_ip, json={"export_status": "finished"})
+        responses.get(f"{API}/projects/2/export", status=302, headers={"Location": minio_name})
+        responses.get(minio_name, json={"export_status": "finished"})
+        assert c.export_status(1) == "finished"
+        assert c.export_status(2) == "finished"
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+        assert "PRIVATE-TOKEN" not in responses.calls[3].request.headers
+
+    def test_default_resolver_uses_getaddrinfo(self, mocker) -> None:
+        from gitbit import gitlab_api
+
+        gai = mocker.patch(
+            "gitbit.gitlab_api.socket.getaddrinfo",
+            return_value=[
+                (2, 1, 6, "", ("10.1.2.3", 0)),
+                (30, 1, 6, "", ("fe80::1%en0", 0, 0, 4)),
+            ],
+        )
+        assert gitlab_api._resolve("minio.internal") == ["10.1.2.3", "fe80::1%en0"]
+        assert gai.call_args[0][0] == "minio.internal"
+
+    @responses.activate
+    def test_unresolvable_redirect_host_refused(self, mocker, sleeps: list) -> None:
+        import socket
+
+        mocker.patch(
+            "gitbit.gitlab_api.socket.getaddrinfo", side_effect=socket.gaierror("no such host")
+        )
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=["objects.example.net"],
+        )
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError, match="cannot resolve redirect host"):
+            c.current_user()
+
+    @responses.activate
+    def test_same_origin_redirect_keeps_token(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=301, headers={"Location": "/api/v4/users/1"})
+        responses.get(f"{API}/users/1", json={"username": "root"})
+        assert client.current_user() == {"username": "root"}
+        assert responses.calls[1].request.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
+
+    @responses.activate
+    def test_query_comes_from_location_after_redirect(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/users", status=302, headers={"Location": f"{API}/users2?page=1&per_page=100"}
+        )
+        responses.get(f"{API}/users2", json=[{"id": 1}])
+        assert client.users() == [{"id": 1}]
+        assert responses.calls[1].request.url == f"{API}/users2?page=1&per_page=100"
+
+    @responses.activate
+    def test_https_to_http_redirect_refused(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/user", status=302, headers={"Location": "http://gl.example.com/api/v4/user"}
+        )
+        with pytest.raises(GitLabAPIError, match="insecure redirect"):
+            client.current_user()
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_non_http_redirect_refused(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": "file:///etc/passwd"})
+        with pytest.raises(GitLabAPIError, match="unsupported redirect"):
+            client.current_user()
+
+    @responses.activate
+    def test_invalid_redirect_location_refused(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": "https://h:notaport/x"})
+        with pytest.raises(GitLabAPIError, match="invalid redirect"):
+            client.current_user()
+
+    @responses.activate
+    def test_too_many_redirects(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": f"{API}/user"})
+        with pytest.raises(GitLabAPIError, match="too many redirects"):
+            client.current_user()
+        assert len(responses.calls) == 6  # the request plus 5 followed redirects
+
+    @responses.activate
+    def test_redirect_without_location_is_an_error(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert exc.value.status == 302
+
+    @responses.activate
+    def test_post_cross_origin_redirect_refused(self, storage_client: GitLabClient) -> None:
+        # Refused even though the host is allowlisted: only GET may leave the server.
+        responses.post(f"{API}/projects/5/export", status=307, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError, match="another server"):
+            storage_client.schedule_export(5)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_post_same_origin_307_resends_fresh_body(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        archive = tmp_path / "export.tar.gz"
+        archive.write_bytes(b"archive-bytes")
+        responses.post(
+            f"{API}/projects/import", status=307, headers={"Location": f"{API}/projects/import2"}
+        )
+        responses.post(f"{API}/projects/import2", status=201, json={"id": 9})
+        result = client.import_project(
+            str(archive),
+            namespace="g",
+            path="a",
+            name="a",
+            overwrite=False,
+            server_version=Version(16, 0),
+        )
+        assert result == {"id": 9}
+        req = responses.calls[1].request
+        assert req.method == "POST"
+        assert req.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
+        body = req.body.read() if hasattr(req.body, "read") else req.body
+        assert b"archive-bytes" in (body if isinstance(body, bytes) else body.to_string())
+
+    @responses.activate
+    def test_post_redirect_that_would_become_get_refused(self, client: GitLabClient) -> None:
+        responses.post(
+            f"{API}/projects/5/export", status=302, headers={"Location": f"{API}/elsewhere"}
+        )
+        with pytest.raises(GitLabAPIError, match="would turn POST into GET"):
+            client.schedule_export(5)
+        assert len(responses.calls) == 1
+
+
+@contextmanager
+def http_server(respond: Callable[[BaseHTTPRequestHandler], None]) -> Iterator[tuple[int, list]]:
+    """Run a real HTTP server on 127.0.0.1; yield (port, [(path, PRIVATE-TOKEN), ...])."""
+    seen: list = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, self.headers.get("PRIVATE-TOKEN")))
+            respond(self)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_port, seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _json_ok(h: BaseHTTPRequestHandler) -> None:
+    h.send_response(200)
+    h.send_header("Content-Type", "application/json")
+    h.send_header("Content-Length", "2")
+    h.end_headers()
+    h.wfile.write(b"{}")
+
+
+class TestRedirectParserConsistency:
+    """D1: origin decisions use the parser that decides where requests connects."""
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "http://127.0.0.1:{evil}\\@localhost:{origin}/x",
+            "//127.0.0.1:{evil}\\@localhost:{origin}/x",
+        ],
+    )
+    def test_backslash_userinfo_never_reaches_second_server(self, location: str) -> None:
+        """Real servers: python's urlsplit sees 'localhost', urllib3 connects to the other."""
+        with http_server(_json_ok) as (evil, evil_seen):
+            target = location.format(evil=evil, origin="{origin}")
+
+            def redirect(h: BaseHTTPRequestHandler) -> None:
+                h.send_response(302)
+                h.send_header("Location", target.format(origin=h.server.server_port))
+                h.send_header("Content-Length", "0")
+                h.end_headers()
+
+            with http_server(redirect) as (origin, origin_seen):
+                client = GitLabClient(f"http://localhost:{origin}", "glpat-real-secret")
+                with pytest.raises(GitLabAPIError, match="unsafe redirect location"):
+                    client.get("/projects")
+        assert origin_seen and origin_seen[0][1] == "glpat-real-secret"
+        assert evil_seen == []  # the second server was never contacted at all
+
+    def test_real_same_origin_redirect_still_works(self) -> None:
+        def respond(h: BaseHTTPRequestHandler) -> None:
+            if h.path.startswith("/api/v4/projects"):
+                h.send_response(301)
+                h.send_header("Location", "/api/v4/moved")
+                h.send_header("Content-Length", "0")
+                h.end_headers()
+            else:
+                _json_ok(h)
+
+        with http_server(respond) as (port, seen):
+            assert (
+                GitLabClient(f"http://localhost:{port}", "glpat-real-secret").get("/projects") == {}
+            )
+        assert seen == [
+            ("/api/v4/projects", "glpat-real-secret"),
+            ("/api/v4/moved", "glpat-real-secret"),
+        ]
+
+    # Candidates from the review (exp_diff.py), relative to the API URL.
+    CANDIDATES = [
+        "https://evil.com\\@gl.example.com/",
+        "https://evil.com\t@gl.example.com/",
+        "https://evil.com%5C@gl.example.com/",
+        "https:evil.com",
+        "https:/evil.com",
+        "//evil.com\\@gl.example.com/",
+        "\\\\evil.com",
+        "/\\evil.com",
+        "https://evil.com#@gl.example.com/",
+        "https://evil.com?@gl.example.com/",
+        "https://gl.example.com\\.evil.com/",
+        "https://evil.com;@gl.example.com/",
+        " https://evil.com/",
+        "https://evil.com\r@gl.example.com/",
+        "HTTPS://GL.EXAMPLE.COM:443/x",
+        "https://gl.example.com./x",
+        "https://evil.com\u3002@gl.example.com/",
+        "https://evil.com\uff3c@gl.example.com/",
+        "https://[::1]\\@gl.example.com/",
+        "http://[not-an-ip]/x",
+    ]
+
+    @pytest.mark.parametrize("location", CANDIDATES)
+    def test_origin_matches_where_requests_connects(self, location: str) -> None:
+        from urllib3.util import parse_url
+
+        from gitbit.gitlab_api import _redirect_target
+
+        try:
+            prepared, origin = _redirect_target(f"{API}/projects", location)
+        except GitLabAPIError:
+            return  # refused: nothing is sent
+        u = parse_url(requests.Request("GET", prepared).prepare().url)
+        assert requests.Request("GET", prepared).prepare().url == prepared  # sent as-is
+        assert origin[1] == (u.host or "").strip("[]").lower()
+        assert origin[2] == (u.port or {"http": 80, "https": 443}[u.scheme])
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "https://evil.com\\@gl.example.com/",
+            "/\\evil.com",
+            "https://evil.com\t@x/",
+            "https://evil.com\u3002@gl.example.com/",
+            " https://evil.com/",
+            "/x\x7f",
+        ],
+    )
+    def test_backslash_control_and_non_ascii_locations_refused(self, location: str) -> None:
+        from gitbit.gitlab_api import _redirect_target
+
+        with pytest.raises(GitLabAPIError, match="unsafe redirect location"):
+            _redirect_target(f"{API}/projects", location)
+
+    @responses.activate
+    def test_unparseable_location_is_api_error(self, client: GitLabClient) -> None:
+        """D3: a malformed Location surfaces as GitLabAPIError, never a raw ValueError."""
+        responses.get(f"{API}/user", status=302, headers={"Location": "http://[not-an-ip]/x"})
+        with pytest.raises(GitLabAPIError, match="invalid redirect location"):
+            client.current_user()
 
 
 class TestPagination:
@@ -296,6 +793,14 @@ class TestClientFor:
 
     def test_builds_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TOK", "glpat-client-for")
-        c = client_for(SimpleNamespace(url=BASE, token_env="TOK", ca_bundle="/ca.pem"))
+        c = client_for(
+            SimpleNamespace(
+                url=BASE,
+                token_env="TOK",
+                ca_bundle="/ca.pem",
+                allowed_redirect_hosts=["minio.internal"],
+            )
+        )
         assert c.api == API
         assert c._session.verify == "/ca.pem"
+        assert c._redirect_hosts == frozenset({"minio.internal"})

@@ -337,6 +337,22 @@ class TestSyncSingle:
         repo_arg = mock_sync.call_args[0][0]
         assert repo_arg.lfs is True
 
+    @pytest.mark.parametrize("flag, expected", [([], False), (["--git-follow-redirects"], True)])
+    def test_git_follow_redirects_flag_propagated(self, flag, expected):
+        with patch("gitbit.cli.sync_repo", return_value=_ok()) as mock_sync:
+            CliRunner().invoke(
+                main,
+                [
+                    "sync",
+                    "--source",
+                    "https://old.example.com/g/p.git",
+                    "--dest",
+                    "https://new.example.com/g/p.git",
+                    *flag,
+                ],
+            )
+        assert mock_sync.call_args.kwargs["git_follow_redirects"] is expected
+
     def test_custom_name_propagated(self):
         runner = CliRunner()
         with patch("gitbit.cli.sync_repo", return_value=_ok()) as mock_sync:
@@ -1342,6 +1358,7 @@ class TestBatchGuards:
         ):
             CliRunner().invoke(main, ["sync-all", "-c", config])
         assert "refs/merge-requests/*" in mock_rp.call_args[1]["extra_kwargs"]["exclude_refs"]
+        assert mock_rp.call_args[1]["extra_kwargs"]["git_follow_redirects"] is False
 
     def test_import_gets_no_exclude_refs(self, tmp_path):
         config = _make_config_file(tmp_path)
@@ -1350,7 +1367,7 @@ class TestBatchGuards:
             patch("gitbit.cli.print_summary"),
         ):
             CliRunner().invoke(main, ["import-all", "-c", config])
-        assert mock_rp.call_args[1]["extra_kwargs"] == {}
+        assert mock_rp.call_args[1]["extra_kwargs"] == {"git_follow_redirects": False}
 
     def test_sync_invalid_name_exits_one(self):
         result = CliRunner().invoke(

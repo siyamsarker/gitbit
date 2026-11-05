@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from gitbit.config import Config, GlobalConfig, load_config, validate_config
 from gitbit.exceptions import ConfigError
@@ -87,6 +88,21 @@ class TestAuthConfigExpansion:
 
         auth = AuthConfig(type="ssh", private_key="$KEYDIR/id_rsa")
         assert auth.private_key == "/opt/keys/id_rsa"
+
+    def test_known_hosts_file_expanded_and_policy_validated(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gitbit.config import AuthConfig
+
+        monkeypatch.setenv("KHDIR", "/opt/ssh")
+        auth = AuthConfig(type="ssh", known_hosts_file="$KHDIR/known_hosts")
+        assert auth.known_hosts_file == "/opt/ssh/known_hosts"
+        assert auth.ssh_host_key_policy == "accept-new"
+        assert AuthConfig(type="ssh", known_hosts_file="~/kh").known_hosts_file == (
+            os.path.expanduser("~/kh")
+        )
+        with pytest.raises(ValidationError):
+            AuthConfig(type="ssh", ssh_host_key_policy="no")  # type: ignore[arg-type]
 
     def test_private_key_none_stays_none(self) -> None:
         from gitbit.config import AuthConfig
@@ -189,6 +205,143 @@ class TestValidateConfig:
             i.severity == "error" and "private_key" in i.field and i.repo == "R" for i in issues
         )
 
+    def test_missing_known_hosts_file_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            dest_auth=AuthConfig(type="ssh", known_hosts_file=str(tmp_path / "nope")),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert [(i.severity, i.field, i.repo) for i in issues] == [
+            ("error", "dest_auth.known_hosts_file", "R")
+        ]
+        assert "known_hosts file not found" in issues[0].message
+
+    def test_existing_known_hosts_file_passes(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", ssh_host_key_policy="yes", known_hosts_file=str(known)),
+        )
+        assert validate_config(self._cfg(tmp_path, repos=[repo])) == []
+
+    def test_untrusted_known_hosts_file_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        known.chmod(0o666)
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", known_hosts_file=str(known)),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert {(i.severity, i.field) for i in issues} == {
+            ("error", "source_auth.known_hosts_file"),
+            ("error", "dest_auth.known_hosts_file"),
+        }
+        assert "group- or world-writable" in issues[0].message
+
+    def test_known_hosts_file_in_group_writable_ancestor_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        outer = tmp_path / "outer"
+        (outer / "inner").mkdir(parents=True)
+        known = outer / "inner" / "known_hosts"
+        known.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            dest_auth=AuthConfig(type="ssh", known_hosts_file=str(known)),
+        )
+        cfg = self._cfg(tmp_path, repos=[repo])
+        outer.chmod(0o775)
+        try:
+            issues = validate_config(cfg)
+        finally:
+            outer.chmod(0o755)
+        assert [(i.severity, i.field) for i in issues] == [("error", "dest_auth.known_hosts_file")]
+        assert str(outer.resolve()) in issues[0].message
+
+    def test_known_hosts_path_with_space_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        known = tmp_path / "known hosts"
+        known.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            source_auth=AuthConfig(type="ssh", known_hosts_file=str(known)),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert [(i.severity, i.field) for i in issues] == [
+            ("error", "source_auth.known_hosts_file")
+        ]
+        assert "because ssh would parse" in issues[0].message
+
+    def test_explicit_accept_new_with_known_hosts_file_warns(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            dest_auth=AuthConfig(
+                type="ssh", known_hosts_file=str(known), ssh_host_key_policy="accept-new"
+            ),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert [(i.severity, i.field) for i in issues] == [
+            ("warning", "dest_auth.ssh_host_key_policy")
+        ]
+        assert "weakens" in issues[0].message
+
+    def test_ssh_key_path_ssh_would_expand_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        key = tmp_path / "id%h"
+        key.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", private_key=str(key)),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert {(i.severity, i.field) for i in issues} == {
+            ("error", "source_auth.private_key"),
+            ("error", "dest_auth.private_key"),
+        }
+        assert "because ssh would parse" in issues[0].message
+
+    def test_ssh_key_path_with_space_passes(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        (tmp_path / "Work Dir").mkdir()
+        key = tmp_path / "Work Dir" / "id_rsa"
+        key.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", private_key=str(key)),
+        )
+        assert validate_config(self._cfg(tmp_path, repos=[repo])) == []
+
     def test_existing_ssh_key_file_passes(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig
 
@@ -203,6 +356,130 @@ class TestValidateConfig:
         cfg = self._cfg(tmp_path, repos=[repo])
         issues = [i for i in validate_config(cfg) if i.severity == "error"]
         assert issues == []
+
+
+class TestGitFollowRedirects:
+    def test_defaults_off_and_parses(self) -> None:
+        from gitbit.config import MigrationGlobal
+
+        assert GlobalConfig().git_follow_redirects is False
+        assert MigrationGlobal().git_follow_redirects is False
+        assert GlobalConfig(git_follow_redirects=True).git_follow_redirects is True
+        assert MigrationGlobal(git_follow_redirects=True).git_follow_redirects is True
+
+
+class TestInsecureHttp:
+    """S3: http:// is refused where HTTPS token auth applies, unless explicitly allowed."""
+
+    HTTPS = {"type": "https", "token_env": "T"}
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"source": "http://old.example.com/g/p.git", "auth": HTTPS},
+            {"source": "HTTP://old.example.com/g/p.git", "source_auth": HTTPS},
+            {"dest": "http://new.example.com/g/p.git", "auth": HTTPS},
+            {"dest": "http://new.example.com/g/p.git", "dest_auth": HTTPS},
+        ],
+    )
+    def test_http_with_token_auth_rejected(self, fields: dict) -> None:
+        from gitbit.config import RepoConfig
+
+        data = {
+            "name": "R",
+            "source": "https://old.example.com/g/p.git",
+            "dest": "https://new.example.com/g/p.git",
+            **fields,
+        }
+        with pytest.raises(ValidationError, match="allow_insecure_http"):
+            RepoConfig.model_validate(data)
+        assert RepoConfig.model_validate({**data, "allow_insecure_http": True})
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"source": "http://old.example.com/g/p.git"},  # no auth at all
+            {"source": "http://old.example.com/g/p.git", "auth": {"type": "ssh"}},
+            # token auth only on the other side
+            {"source": "http://old.example.com/g/p.git", "dest_auth": HTTPS},
+        ],
+    )
+    def test_http_without_token_auth_on_that_side_allowed(self, fields: dict) -> None:
+        from gitbit.config import RepoConfig
+
+        data = {"name": "R", "source": "s", "dest": "https://new.example.com/g/p.git", **fields}
+        assert RepoConfig.model_validate(data).allow_insecure_http is False
+
+    def test_load_config_reports_http_error(self, tmp_path: Path) -> None:
+        p = tmp_path / "repos.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "repos": [
+                        {
+                            "name": "R",
+                            "source": "http://old.example.com/g/p.git",
+                            "dest": "https://new.example.com/g/p.git",
+                            "auth": self.HTTPS,
+                        }
+                    ]
+                }
+            )
+        )
+        with pytest.raises(ConfigError, match="source URL uses http://"):
+            load_config(str(p))
+
+    def test_gitlab_server_http_rejected_unless_allowed(self) -> None:
+        from gitbit.config import GitLabServerConfig
+
+        with pytest.raises(ValidationError, match="allow_insecure_http"):
+            GitLabServerConfig(url="http://gitlab.internal", token_env="T")
+        server = GitLabServerConfig(
+            url="http://gitlab.internal/", token_env="T", allow_insecure_http=True
+        )
+        assert server.url == "http://gitlab.internal"
+        assert GitLabServerConfig(url="https://gitlab.internal", token_env="T")
+
+    def test_gitlab_server_bad_port_rejected(self) -> None:
+        from gitbit.config import GitLabServerConfig
+
+        with pytest.raises(ValidationError, match="must be an http"):
+            GitLabServerConfig(url="https://gitlab.internal:notaport", token_env="T")
+
+    def test_token_never_sent_over_allowed_http(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Even with allow_insecure_http, git gets no token for an http:// remote."""
+        import subprocess
+
+        from gitbit.auth import child_env
+        from gitbit.config import RepoConfig
+        from gitbit.sync import _git_env
+
+        monkeypatch.setenv("T", "glpat-never-over-http")
+        repo = RepoConfig.model_validate(
+            {
+                "name": "R",
+                "source": "http://old.example.com/g/p.git",
+                "dest": "https://new.example.com/g/p.git",
+                "auth": self.HTTPS,
+                "allow_insecure_http": True,
+            }
+        )
+        env = _git_env(repo, repo.get_source_auth(), repo.source)
+        assert "glpat-never-over-http" not in env.values()
+        result = subprocess.run(
+            ["git", "credential", "fill"],
+            input=f"url={repo.source}\n\n",
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert result.returncode != 0
+        assert "password=" not in result.stdout
+        # The https side of the same repo still gets its token.
+        assert _git_env(repo, repo.get_dest_auth(), repo.dest)["GITBIT_GIT_TOKEN"] == (
+            "glpat-never-over-http"
+        )
+        assert child_env()  # allowlisted base is non-empty (PATH, HOME)
 
 
 class TestRepoAndGlobalValidation:
@@ -344,6 +621,40 @@ class TestMigrationConfig:
         assert auth.type == "https" and auth.token_env == "B" and auth.username == "oauth2"
         assert cfg.global_config.parallel == 2
         assert cfg.global_config.mirrors_dir.endswith(os.path.join("migration", "mirrors"))
+
+    def test_allowed_redirect_hosts(self, tmp_path: Path) -> None:
+        from gitbit.config import load_migration_config
+
+        cfg = load_migration_config(self._write(tmp_path, self._data()))
+        assert cfg.gitlab.source.allowed_redirect_hosts == []
+        data = self._data()
+        data["gitlab"]["source"]["allowed_redirect_hosts"] = [" MinIO.Internal ", "10.0.0.5"]
+        cfg = load_migration_config(self._write(tmp_path, data))
+        assert cfg.gitlab.source.allowed_redirect_hosts == ["minio.internal", "10.0.0.5"]
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "",
+            "https://minio.internal",
+            "minio.internal/x",
+            "u@minio",
+            "a b",
+            "minio.internal:9000",
+            "[::1]",
+            "::1",
+            "minio.internal?x",
+            "minio.internal#x",
+            "min\u00edo.internal",
+        ],
+    )
+    def test_bad_allowed_redirect_host(self, tmp_path: Path, entry: str) -> None:
+        from gitbit.config import load_migration_config
+
+        data = self._data()
+        data["gitlab"]["dest"]["allowed_redirect_hosts"] = [entry]
+        with pytest.raises(ConfigError, match="allowed_redirect_hosts"):
+            load_migration_config(self._write(tmp_path, data))
 
     @pytest.mark.parametrize("url", ["ftp://x.com", "https://", "https://u:p@x.com"])
     def test_bad_server_url(self, tmp_path: Path, url: str) -> None:

@@ -47,12 +47,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from .exceptions import ConfigError
 
@@ -76,6 +77,15 @@ def _check_exclude_refs(patterns: list[str]) -> list[str]:
     return patterns
 
 
+# A bare ASCII hostname or IPv4 address (allowed_redirect_hosts entries).
+_BARE_HOST_RE = re.compile(r"[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?")
+
+
+def _is_http(url: str) -> bool:
+    """True for a plain-text http:// URL (scheme compared case-insensitively)."""
+    return urlparse(url).scheme.lower() == "http"
+
+
 # Repo names become directory names under mirrors_dir. Disallowing path
 # separators and a leading dot rules out traversal ("..", "../x") and hidden
 # directories.
@@ -95,8 +105,10 @@ class AuthConfig(BaseModel):
 
     HTTPS token authentication (type='https'):
         gitbit reads a bearer token from the named environment variable at
-        runtime and injects it into the URL as oauth2:<token>@host. The token
-        itself is never stored in this config; only the variable name is.
+        runtime and hands it to git through a credential helper scoped to the
+        remote's https:// origin (see auth.py); it is never put in a URL and
+        never sent over http://. The token itself is never stored in this
+        config; only the variable name is.
 
     Attributes:
         type:        Authentication method. Must be 'ssh' or 'https'.
@@ -110,6 +122,19 @@ class AuthConfig(BaseModel):
         ca_bundle:   Path to a PEM CA bundle used to verify the server's TLS
                      certificate (internal CA / self-signed). TLS verification
                      is never disabled. ~ and $ENVVAR are expanded.
+        ssh_host_key_policy: ssh StrictHostKeyChecking value. 'accept-new'
+                     trusts a host key the first time it is seen and rejects
+                     changed keys; 'yes' accepts only keys that are already
+                     known (pre-seed known_hosts_file). When not set, it is
+                     'yes' if known_hosts_file is set, else 'accept-new'
+                     (see effective_host_key_policy).
+        known_hosts_file: Path of the known_hosts file ssh uses instead of
+                     ~/.ssh/known_hosts. ~ and $ENVVAR are expanded. It must
+                     be a regular file owned by the current user or root and
+                     not group/world-writable, in directories nobody else can
+                     write to (trusted_known_hosts_path());
+                     validate_config() reports violations as errors and
+                     auth.build_auth_env() refuses to run with them.
     """
 
     type: Literal["ssh", "https"]
@@ -117,11 +142,13 @@ class AuthConfig(BaseModel):
     ca_bundle: Optional[str] = None  # PEM file of CAs trusted for HTTPS (self-signed servers)
     private_key: Optional[str] = None  # path to SSH private key; ~ and $VAR expanded
     token_env: Optional[str] = None  # name of env var holding the HTTPS bearer token
+    ssh_host_key_policy: Literal["accept-new", "yes"] = "accept-new"
+    known_hosts_file: Optional[str] = None  # ssh UserKnownHostsFile; ~ and $VAR expanded
 
-    @field_validator("private_key", "ca_bundle")
+    @field_validator("private_key", "ca_bundle", "known_hosts_file")
     @classmethod
     def expand_key_path(cls, v: Optional[str]) -> Optional[str]:
-        """Expand ~ and $ENVVAR references in the SSH key path at parse time.
+        """Expand ~ and $ENVVAR references in file paths at parse time.
 
         Expanding at parse time (rather than at use time) means the stored path
         is always a fully resolved absolute path, avoiding repeated expansion and
@@ -130,6 +157,17 @@ class AuthConfig(BaseModel):
         if v:
             return os.path.expandvars(os.path.expanduser(v))
         return v
+
+    @property
+    def effective_host_key_policy(self) -> Literal["accept-new", "yes"]:
+        """The StrictHostKeyChecking value to use.
+
+        A pinned known_hosts_file means "trust only these keys", so unless
+        ssh_host_key_policy was set explicitly it defaults to 'yes' then.
+        """
+        if self.known_hosts_file and "ssh_host_key_policy" not in self.model_fields_set:
+            return "yes"
+        return self.ssh_host_key_policy
 
 
 class RepoConfig(BaseModel):
@@ -160,6 +198,11 @@ class RepoConfig(BaseModel):
         lfs:    When True, fetch and push Git LFS objects in addition to
                 standard refs. Requires git-lfs to be installed on the system.
                 Defaults to False.
+        allow_insecure_http: Permit an http:// source or dest on a side that
+                uses HTTPS token auth (rejected otherwise). The token is
+                still never sent over http (the credential helper only
+                answers https://), so such a remote must allow anonymous
+                access. Defaults to False.
     """
 
     name: str
@@ -169,6 +212,7 @@ class RepoConfig(BaseModel):
     source_auth: Optional[AuthConfig] = None
     dest_auth: Optional[AuthConfig] = None
     lfs: bool = False
+    allow_insecure_http: bool = False
 
     @field_validator("name")
     @classmethod
@@ -180,6 +224,23 @@ class RepoConfig(BaseModel):
                 "only, and do not start with '.'"
             )
         return v
+
+    @model_validator(mode="after")
+    def check_insecure_http(self) -> "RepoConfig":
+        """Reject http:// on a side that uses HTTPS token auth unless explicitly allowed."""
+        if self.allow_insecure_http:
+            return self
+        for side, url, auth in (
+            ("source", self.source, self.get_source_auth()),
+            ("dest", self.dest, self.get_dest_auth()),
+        ):
+            if auth is not None and auth.type == "https" and _is_http(url):
+                raise ValueError(
+                    f"{side} URL uses http:// but the {side} uses HTTPS token auth; use "
+                    "https:// (or set allow_insecure_http: true for a remote that allows "
+                    "anonymous access — the token is never sent over http)"
+                )
+        return self
 
     def get_source_auth(self) -> Optional[AuthConfig]:
         """Return the auth used for the source remote (source_auth, else auth)."""
@@ -213,6 +274,11 @@ class GlobalConfig(BaseModel):
         exclude_refs: Ref patterns that are never pushed and never pruned on
                      the destination. Defaults to GitLab's internal hidden ref
                      namespaces (DEFAULT_EXCLUDED_REFS).
+        git_follow_redirects: Let git follow HTTP redirects (git's default,
+                     "initial"). Default False: http.followRedirects=false, so a
+                     server or proxy cannot silently redirect a mirror to other
+                     content; set True for legitimate http->https or proxy
+                     redirects. Does not affect git-lfs (own HTTP client).
     """
 
     parallel: int = Field(default=4, ge=1, le=32)
@@ -220,6 +286,7 @@ class GlobalConfig(BaseModel):
     verbose: bool = False
     mirrors_dir: str = Field(default="~/.gitbit/mirrors", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
+    git_follow_redirects: bool = False
 
     @field_validator("exclude_refs")
     @classmethod
@@ -345,7 +412,10 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
          now. A missing token causes an immediate AuthError at sync time.
       4. SSH key file exists (error): If a repo specifies a private_key path,
          that file must exist on disk. A missing key file causes an immediate
-         AuthError at sync time.
+         AuthError at sync time. Likewise a configured known_hosts_file
+         must pass known_hosts_problem() (exists, regular file, owned by
+         the user or root, not group/world-writable); an explicit
+         'accept-new' policy next to it is a warning (weakened pinning).
       Checks 3 and 4 run for both the source and the destination auth.
       5. Credentials embedded in a source/dest URL (error): they would be
          stored in the mirror's .git/config and appear in logs.
@@ -452,18 +522,171 @@ def _check_auth(
                     repo=repo_name,
                 )
             ]
-    elif auth.private_key and not Path(auth.private_key).exists():
+    elif auth.private_key:
         # The key path was already expanded (~ / $VAR) by the Pydantic
-        # validator, so we can check existence directly without re-expanding.
-        return [
-            ValidationIssue(
-                field=f"{field_name}.private_key",
-                message=f"SSH key not found: {auth.private_key}",
-                severity="error",
-                repo=repo_name,
-            )
-        ]
+        # validator; check it exactly as build_auth_env() will.
+        try:
+            trusted_private_key_path(auth.private_key)
+        except ValueError as e:
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.private_key",
+                    message=str(e),
+                    severity="error",
+                    repo=repo_name,
+                )
+            ]
+    if auth.known_hosts_file:
+        # A missing file would make ssh treat every host as unknown; a file
+        # others can write could be filled with an attacker's host key.
+        problem = known_hosts_problem(auth.known_hosts_file)
+        if problem:
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.known_hosts_file",
+                    message=problem,
+                    severity="error",
+                    repo=repo_name,
+                )
+            ]
+        if auth.effective_host_key_policy == "accept-new":
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.ssh_host_key_policy",
+                    message=(
+                        "ssh_host_key_policy 'accept-new' with a known_hosts_file weakens "
+                        "pinning: hosts missing from the file are trusted on first use and "
+                        "added to it. Remove the setting (pinned files default to 'yes')"
+                    ),
+                    severity="warning",
+                    repo=repo_name,
+                )
+            ]
     return []
+
+
+# The only characters allowed in a known_hosts path handed to ssh. ssh parses
+# the UserKnownHostsFile value itself: whitespace separates a list of files,
+# quotes and backslashes are interpreted, and %-tokens, ${VAR} and a leading
+# ~ are expanded (all confirmed with `ssh -G`). Letters, digits, '_', '.',
+# '-' and '/' are ordinary path characters; '+', '@', ':' and ',' have no
+# meaning in that parser. Everything else is refused (allowlist, fail-closed).
+_SSH_PATH_SAFE_RE = re.compile(r"[A-Za-z0-9_./+@:,-]+")
+
+# private_key goes to ssh as its own argv element (`-i <path>`), which ssh
+# does not split on whitespace (proven with `ssh -v`), so a plain space is
+# allowed there too; %-tokens, ${VAR}, quotes and backslashes still are not.
+_SSH_KEY_PATH_SAFE_RE = re.compile(r"[A-Za-z0-9_./+@:, -]+")
+
+
+def trusted_known_hosts_path(path: str) -> str:
+    """Resolve a known_hosts_file and check that nobody else can change it.
+
+    Symlinks are resolved first, and the RESOLVED path is returned so ssh
+    opens exactly the file that was checked (ssh opens the file itself, so
+    gitbit cannot hand it an already-open, fstat-ed descriptor instead).
+    Then, from the root down, every ancestor directory must be owned by the
+    current user or root and must not be writable by group or others unless
+    it has the sticky bit (like /tmp, where others cannot rename or delete
+    entries they do not own). Finally the file must be a regular file owned by
+    the current user or root and not writable by group or others. The
+    resolved path may only contain the characters of _SSH_PATH_SAFE_RE: ssh
+    parses the UserKnownHostsFile value as a whitespace-separated list with
+    quoting, %-token and ${VAR} expansion, so it would open other files.
+
+    Args:
+        path: The configured (already ~/$VAR-expanded) known_hosts_file.
+
+    Returns:
+        The resolved absolute path of the file.
+
+    Raises:
+        ValueError: With a human-readable reason when the file is unacceptable.
+    """
+    uid = os.getuid()
+    try:
+        real = Path(path).resolve(strict=True)
+        st = real.stat()
+    except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
+        raise ValueError(f"SSH known_hosts file not found: {path}")
+    _check_ssh_path_characters(real, "SSH known_hosts file")
+    for directory in reversed(real.parents):  # "/" first
+        dst = directory.stat()
+        if dst.st_uid not in (uid, 0):
+            raise ValueError(
+                f"directory {directory} of SSH known_hosts file {path} is owned by uid "
+                f"{dst.st_uid}, not by the current user or root"
+            )
+        if dst.st_mode & 0o022 and not dst.st_mode & stat.S_ISVTX:
+            raise ValueError(
+                f"directory {directory} of SSH known_hosts file {path} is group- or "
+                "world-writable without the sticky bit (others could replace the file)"
+            )
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"SSH known_hosts file is not a regular file: {path}")
+    if st.st_uid not in (uid, 0):
+        raise ValueError(
+            f"SSH known_hosts file {path} is owned by uid {st.st_uid}, "
+            "not by the current user or root"
+        )
+    if st.st_mode & 0o022:
+        raise ValueError(
+            f"SSH known_hosts file {path} is group- or world-writable; run chmod go-w on it"
+        )
+    return str(real)
+
+
+def _check_ssh_path_characters(
+    real: Path, what: str, allowed: re.Pattern[str] = _SSH_PATH_SAFE_RE
+) -> None:
+    """Raise ValueError unless a resolved path only has `allowed` characters.
+
+    ssh would expand or split such a path and read another file than the one
+    gitbit checked (see _SSH_PATH_SAFE_RE / _SSH_KEY_PATH_SAFE_RE).
+    """
+    if not allowed.fullmatch(str(real)):
+        extra = "space and " if " " in allowed.pattern else ""
+        raise ValueError(
+            f"{what} path {str(real)!r} may only contain letters, digits, {extra}"
+            "'_./+@:,-' (no other whitespace, quotes, backslashes, '%', '$', '~' ...) because "
+            "ssh would parse it as different files; move the file to a path without them"
+        )
+
+
+def trusted_private_key_path(path: str) -> str:
+    """Resolve an SSH private_key and check ssh will open exactly that file.
+
+    Symlinks are resolved (strict) and the RESOLVED path is returned for
+    `ssh -i`. It must be a regular file whose path only has the characters of
+    _SSH_KEY_PATH_SAFE_RE (like known_hosts, plus a plain space): OpenSSH
+    expands %-tokens and ${VAR} in -i values when it loads keys (proven in
+    tests/test_auth.py), but does not split them on whitespace. No ownership or mode check
+    is added: ssh itself refuses private keys readable by group or others.
+
+    Raises:
+        ValueError: With a human-readable reason when the key is unusable.
+    """
+    try:
+        real = Path(path).resolve(strict=True)
+        st = real.stat()
+    except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
+        raise ValueError(f"SSH key not found: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"SSH key is not a regular file: {path}")
+    _check_ssh_path_characters(real, "SSH private key", _SSH_KEY_PATH_SAFE_RE)
+    return str(real)
+
+
+def known_hosts_problem(path: str) -> Optional[str]:
+    """Return why `path` cannot be trusted as an SSH known_hosts file, or None if it can.
+
+    See trusted_known_hosts_path() for the rules.
+    """
+    try:
+        trusted_known_hosts_path(path)
+    except ValueError as e:
+        return str(e)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -481,23 +704,68 @@ class GitLabServerConfig(BaseModel):
                    through the credential helper, for git over HTTPS.
         username:  HTTPS username sent with the token for git. Default 'oauth2'.
         ca_bundle: Optional PEM CA bundle for servers with an internal CA.
+        allowed_redirect_hosts: Hostnames (no scheme, port or path) the API
+                   client may follow a GET redirect to on another origin,
+                   typically the object storage GitLab sends export downloads
+                   to. Matched exactly, case-insensitively; the token is never
+                   sent there. Default: none, so any cross-origin redirect fails.
+        allow_insecure_http: Permit an http:// url (rejected otherwise). The
+                   API token is then sent in cleartext in the PRIVATE-TOKEN
+                   header; git never receives a token over http (the
+                   credential helper only answers https://), so git steps
+                   work only for projects readable anonymously.
     """
 
     url: str
     token_env: str
     username: str = "oauth2"
     ca_bundle: Optional[str] = None
+    allowed_redirect_hosts: list[str] = []
+    allow_insecure_http: bool = False
+
+    @field_validator("allowed_redirect_hosts")
+    @classmethod
+    def check_redirect_hosts(cls, v: list[str]) -> list[str]:
+        """Require bare ASCII hostnames or IPv4 addresses; store them lowercased.
+
+        Letters, digits, '.', '-' and '_' only: no scheme, port, brackets
+        (IPv6 literals are not supported), path, query or userinfo.
+        """
+        hosts = []
+        for entry in v:
+            host = entry.strip().lower()
+            if not _BARE_HOST_RE.fullmatch(host):
+                raise ValueError(
+                    f"allowed_redirect_hosts entry {entry!r} must be a bare hostname "
+                    "(letters, digits, '.', '-', '_'; no scheme, port, brackets, user or path)"
+                )
+            hosts.append(host)
+        return hosts
 
     @field_validator("url")
     @classmethod
     def check_url(cls, v: str) -> str:
         """Require an http(s) base URL without credentials; strip trailing '/'."""
         parsed = urlparse(v)
+        try:
+            parsed.port  # raises ValueError for a non-numeric or out-of-range port
+        except ValueError:
+            raise ValueError(f"url {v!r} must be an http(s) URL with a valid port")
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"url {v!r} must be an http(s) URL")
         if parsed.username or parsed.password:
             raise ValueError("url must not contain credentials; use token_env")
         return v.rstrip("/")
+
+    @model_validator(mode="after")
+    def check_insecure_http(self) -> "GitLabServerConfig":
+        """Reject an http:// url unless allow_insecure_http is set."""
+        if _is_http(self.url) and not self.allow_insecure_http:
+            raise ValueError(
+                f"url {self.url!r} uses http://, which would send the admin API token in "
+                "cleartext; use https:// (or set allow_insecure_http: true)"
+            )
+        return self
 
     @field_validator("ca_bundle")
     @classmethod
@@ -582,6 +850,7 @@ class MigrationGlobal(BaseModel):
         work_dir:      Directory for export archives (kept as a backup),
                        local mirrors and verification reports.
         exclude_refs:  GitLab-internal ref namespaces never pushed or pruned.
+        git_follow_redirects: As GlobalConfig.git_follow_redirects (default False).
     """
 
     parallel: int = Field(default=2, ge=1, le=8)
@@ -591,6 +860,7 @@ class MigrationGlobal(BaseModel):
     api_timeout: int = Field(default=600, ge=10)
     work_dir: str = Field(default="~/.gitbit/migration", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
+    git_follow_redirects: bool = False
 
     @field_validator("work_dir")
     @classmethod
