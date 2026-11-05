@@ -50,7 +50,13 @@ from pydantic import ValidationError
 from . import git_ops
 from .archive import check_archive
 from .auth import build_auth_env, child_env, safe_url
-from .config import MigrationConfig, MigrationProject, RepoConfig, is_gitbit_owned
+from .config import (
+    MigrationConfig,
+    MigrationProject,
+    RepoConfig,
+    format_validation_error,
+    is_gitbit_owned,
+)
 from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
 from .fsutil import restrict_file, secure_mkdir
 from .gitlab_api import GitLabClient, Version
@@ -505,7 +511,9 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
                 allow_insecure_http=src.allow_insecure_http or dst.allow_insecure_http,
             )
         except ValidationError as e:
-            raise MigrationError(f"cannot build the git parity config for {label}: {e}") from e
+            raise MigrationError(
+                f"cannot build the git parity config for {label}: {format_validation_error(e)}"
+            ) from e
         result = sync_repo(
             repo,
             mirrors_dir,

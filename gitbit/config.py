@@ -28,7 +28,11 @@ Config file structure (repos.json):
 Loading vs. validation
 -----------------------
 load_config()     — Parses JSON and validates schema structure. Fast, offline.
-                    Raises ConfigError on any structural problem.
+                    Raises ConfigError on any structural problem, including
+                    a source/dest URL with embedded credentials. Messages
+                    are built by format_validation_error(): field location
+                    and reason only, never the offending value (pydantic's
+                    own text would echo it, and with it a token).
 
 validate_config() — Performs semantic checks that schema validation cannot do:
                     env var existence, SSH key file presence, duplicate names.
@@ -58,10 +62,18 @@ from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from .exceptions import ConfigError
 from .fsutil import resolve_trusted
+from .redact import redact
 
 # GitLab-internal ref namespaces that GitLab (Gitaly) manages itself and rejects
 # on push with "deny updating a hidden ref". They are fetched from the source
@@ -90,6 +102,80 @@ _BARE_HOST_RE = re.compile(r"[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?")
 def _is_http(url: str) -> bool:
     """True for a plain-text http:// URL (scheme compared case-insensitively)."""
     return urlparse(url).scheme.lower() == "http"
+
+
+# 'scheme://' at the start of a URL (RFC 3986 scheme characters).
+_URL_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
+
+
+# git transports that run a command or use inherited file descriptors
+# ('ext::<command>', 'fd::<n>'); git matches the name case-insensitively.
+_COMMAND_TRANSPORTS = ("ext::", "fd::")
+
+
+def remote_url_problem(url: str) -> Optional[str]:
+    """Return why a source/dest URL must not be used, or None if it is acceptable.
+
+    Argument injection: a value starting with '-' would be read by git as an
+    option ('--upload-pack=<cmd>', '-oProxyCommand=<cmd>'), and git's ext::
+    transport runs an arbitrary command ('ext::sh -c ...'; fd:: is refused
+    with it). Both are refused here; git_ops also passes URLs after '--' and
+    auth.build_auth_env() allows only the https, http, ssh and file
+    transports, so each layer holds on its own.
+
+    Credentials: everything between 'scheme://' and the first '/' is treated
+    as the authority, and an '@' in it means userinfo. git and curl end the
+    authority at '?' and '#' too; stopping only at '/' also catches a
+    password containing them (which they would misread as a garbled host).
+
+      - http(s): any userinfo is refused — 'user:password@', a bare token as
+        the user name ('https://TOKEN@host') and an empty one. It would end
+        up in git's argv (visible in `ps`), the mirror's .git/config and
+        error output; auth.token_env hands the token over safely.
+      - any other scheme (ssh://, git+ssh://, file://): a user name is fine
+        (ssh://git@host is how ssh remotes name the account), a password
+        ('user:password@') is refused — ssh never uses it.
+      - scp-like 'user@host:path' has no password syntax: always accepted.
+
+    The returned text never contains the URL itself.
+    """
+    if url.startswith("-"):
+        return "URL must not start with '-' (git would read it as a command-line option)"
+    if url.lower().startswith(_COMMAND_TRANSPORTS):
+        return "URL must not use git's ext:: or fd:: transport (ext:: runs a command)"
+    scheme = _URL_SCHEME_RE.match(url)
+    if scheme is None:
+        return None
+    authority = url[scheme.end() :].split("/", 1)[0]
+    userinfo, at, _ = authority.rpartition("@")
+    if not at:
+        return None
+    if scheme.group(1).lower() in ("http", "https"):
+        return (
+            "URL contains credentials (a user name or token before '@'); remove them and "
+            "set auth.token_env to the name of an environment variable holding the token"
+        )
+    if ":" in userinfo:
+        return (
+            "URL contains a password, which ssh never uses; remove it (authenticate with "
+            "auth.private_key or an SSH agent, or use https with auth.token_env)"
+        )
+    return None
+
+
+def format_validation_error(error: ValidationError) -> str:
+    """Render a pydantic ValidationError without the offending input values.
+
+    str(ValidationError) includes `input_value=...` for every error — for a
+    model validator that is the whole input dict, so a token in any field
+    would be printed. Only each error's location and message are used, and
+    the result is passed through redact() as a backstop.
+    """
+    lines = [f"{error.error_count()} validation error(s) for {error.title}"]
+    for item in error.errors():
+        location = ".".join(str(part) for part in item["loc"]) or "(root)"
+        lines.append(f"{location}\n  {item['msg']}")
+    return redact("\n".join(lines))
 
 
 # Repo names become directory names under mirrors_dir. Disallowing path
@@ -193,9 +279,10 @@ class RepoConfig(BaseModel):
                 mirrors_dir.
         source: URL of the source repository to clone/fetch from.
                 Supports SSH format (git@host:org/repo.git) and
-                HTTPS format (https://host/org/repo.git).
+                HTTPS format (https://host/org/repo.git). Must not embed
+                credentials (remote_url_problem): rejected at load time.
         dest:   URL of the destination repository to push to.
-                Same format options as source.
+                Same format options and rules as source.
         auth:   Authentication used for both source and dest unless
                 source_auth / dest_auth override it. When all are None, gitbit
                 inherits credentials from the calling environment (SSH agent).
@@ -230,6 +317,15 @@ class RepoConfig(BaseModel):
                 f"invalid repo name {v!r}: use letters, digits, space and '_.@+-' "
                 "only, and do not start with '.'"
             )
+        return v
+
+    @field_validator("source", "dest")
+    @classmethod
+    def check_remote_url(cls, v: str, info: ValidationInfo) -> str:
+        """Reject a URL remote_url_problem() refuses; the value itself is never echoed."""
+        problem = remote_url_problem(v)
+        if problem:
+            raise ValueError(f"{info.field_name} {problem}")
         return v
 
     @model_validator(mode="after")
@@ -404,7 +500,7 @@ def load_config(path: str) -> Config:
     try:
         cfg = Config.model_validate(data)
     except ValidationError as e:
-        raise ConfigError(f"Config validation failed:\n{e}")
+        raise ConfigError(f"Config validation failed:\n{format_validation_error(e)}")
     dupes = _same_directory_groups([r.name for r in cfg.repos])
     if dupes:
         raise ConfigError(
@@ -468,8 +564,10 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
          the user or root, not group/world-writable); an explicit
          'accept-new' policy next to it is a warning (weakened pinning).
       Checks 3 and 4 run for both the source and the destination auth.
-      5. Credentials embedded in a source/dest URL (error): they would be
-         stored in the mirror's .git/config and appear in logs.
+
+    Unsafe source/dest URLs (embedded credentials, see remote_url_problem)
+    are not checked here: RepoConfig refuses them, so load_config() already
+    failed with a message naming the field.
 
     Args:
         cfg: A fully loaded and schema-validated Config instance, as returned
@@ -523,28 +621,7 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
         ):
             issues.extend(_check_auth(auth, field_name, repo.name))
 
-    # --- Check 5: credentials embedded in URLs ---
-    # A token inside a URL would be stored in the mirror's .git/config and
-    # shown in logs and process listings. Use auth.token_env instead.
-    for repo in cfg.repos:
-        for field_name, url in (("source", repo.source), ("dest", repo.dest)):
-            if _url_has_credentials(url):
-                issues.append(
-                    ValidationIssue(
-                        field=field_name,
-                        message="URL contains embedded credentials; use auth.token_env instead",
-                        severity="error",
-                        repo=repo.name,
-                    )
-                )
-
     return issues
-
-
-def _url_has_credentials(url: str) -> bool:
-    """Return True if an http(s) URL embeds user:password credentials."""
-    parsed = urlparse(url)
-    return parsed.scheme in ("http", "https") and bool(parsed.username or parsed.password)
 
 
 def _check_auth(
@@ -797,7 +874,12 @@ class GitLabServerConfig(BaseModel):
     @field_validator("url")
     @classmethod
     def check_url(cls, v: str) -> str:
-        """Require an http(s) base URL without credentials; strip trailing '/'."""
+        """Require an http(s) base URL without credentials; strip trailing '/'.
+
+        Credentials are checked first, so no message below can echo them.
+        """
+        if remote_url_problem(v):
+            raise ValueError("url must not contain credentials; use token_env")
         parsed = urlparse(v)
         try:
             parsed.port  # raises ValueError for a non-numeric or out-of-range port
@@ -805,8 +887,6 @@ class GitLabServerConfig(BaseModel):
             raise ValueError(f"url {v!r} must be an http(s) URL with a valid port")
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"url {v!r} must be an http(s) URL")
-        if parsed.username or parsed.password:
-            raise ValueError("url must not contain credentials; use token_env")
         return v.rstrip("/")
 
     @model_validator(mode="after")
@@ -967,7 +1047,7 @@ def load_migration_config(path: str) -> MigrationConfig:
     try:
         cfg = MigrationConfig.model_validate(data)
     except ValidationError as e:
-        raise ConfigError(f"Config validation failed:\n{e}")
+        raise ConfigError(f"Config validation failed:\n{format_validation_error(e)}")
     names = _same_directory_groups([p.name for p in cfg.projects])
     if names:
         raise ConfigError(

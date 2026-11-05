@@ -586,12 +586,166 @@ class TestValidateConfigNewChecks:
         fields = {i.field for i in validate_config(self._cfg(tmp_path, repo))}
         assert {"source_auth.token_env", "dest_auth.token_env"} <= fields
 
-    def test_credentials_in_url_are_error(self, tmp_path: "Path") -> None:
+    def test_credentials_in_url_rejected_before_validate(self) -> None:
+        """S5: no Config with a credential URL can exist, so validate needs no check of its own."""
         from gitbit.config import RepoConfig
 
-        repo = RepoConfig(name="R", source="https://oauth2:tok@x/r.git", dest="git@y:r.git")
-        issues = validate_config(self._cfg(tmp_path, repo))
-        assert any(i.field == "source" and "credentials" in i.message for i in issues)
+        with pytest.raises(ValidationError, match="token_env"):
+            RepoConfig(name="R", source="https://oauth2:tok@x/r.git", dest="git@y:r.git")
+
+
+# Token-like secret used in every S5 case below; it must never be echoed back.
+_SECRET = "glpat-S5secretVALUE"
+
+
+class TestCredentialsInUrls:
+    """S5: credentials in a source/dest URL are rejected when the config is loaded."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f"https://oauth2:{_SECRET}@gitlab.example.com/g/p.git",  # user:password
+            f"https://{_SECRET}@gitlab.example.com/g/p.git",  # token as the user name
+            f"https://{_SECRET}:@gitlab.example.com/g/p.git",  # token, empty password
+            f"https://u:{_SECRET}?x@gitlab.example.com/g/p.git",  # '?' in the password
+            f"https://u:{_SECRET}#x@gitlab.example.com/g/p.git",  # '#' in the password
+            f"HTTPS://oauth2:{_SECRET}@gitlab.example.com/g/p.git",  # scheme case
+            f"http://oauth2:{_SECRET}@gitlab.example.com/g/p.git",
+            f"ssh://git:{_SECRET}@gitlab.example.com/g/p.git",  # ssh with a password
+            f"git+ssh://git:{_SECRET}@gitlab.example.com/g/p.git",
+        ],
+    )
+    @pytest.mark.parametrize("side", ["source", "dest"])
+    def test_rejected_without_echoing_the_secret(self, url: str, side: str) -> None:
+        from gitbit.config import RepoConfig, format_validation_error
+
+        data = {"name": "R", "source": "git@h:g/p.git", "dest": "git@h:g/q.git", side: url}
+        with pytest.raises(ValidationError) as exc:
+            RepoConfig.model_validate(data)
+        text = format_validation_error(exc.value)
+        assert side in text
+        assert "token_env" in text or "password" in text
+        assert _SECRET not in text
+        assert "input_value" not in text
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://gitlab.example.com/g/p.git",
+            "https://gitlab.example.com:8443/g/p.git",
+            "https://gitlab.example.com/g/user@corp/p.git",  # '@' in the path, not userinfo
+            "http://gitlab.example.com/g/p.git",
+            "ssh://git@gitlab.example.com/g/p.git",  # a user name is not a secret
+            "ssh://git@gitlab.example.com:2222/g/p.git",
+            "git+ssh://git@gitlab.example.com/g/p.git",
+            "git@gitlab.example.com:g/p.git",  # scp-like
+            "gitlab.example.com:g/p.git",
+            "/srv/git/p.git",
+            "file:///srv/git/p.git",
+        ],
+    )
+    def test_urls_without_secrets_accepted(self, url: str) -> None:
+        from gitbit.config import RepoConfig
+
+        assert RepoConfig(name="R", source=url, dest=url).source == url
+
+    def test_load_config_message_names_field_and_hides_secret(self, tmp_path: Path) -> None:
+        p = tmp_path / "repos.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "repos": [
+                        {
+                            "name": "R",
+                            "source": "git@h:g/p.git",
+                            "dest": f"https://oauth2:{_SECRET}@new.example.com/g/p.git",
+                        }
+                    ]
+                }
+            )
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(str(p))
+        message = str(exc.value)
+        assert "repos.0.dest" in message
+        assert "token_env" in message
+        assert _SECRET not in message
+        assert "input_value" not in message
+
+    def test_model_level_error_does_not_echo_other_fields(self, tmp_path: Path) -> None:
+        """pydantic reports a model validator's whole input dict; gitbit never prints it."""
+        p = tmp_path / "repos.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "repos": [
+                        {
+                            "name": "R",
+                            "source": f"http://old.example.com/{_SECRET}/p.git",
+                            "dest": "https://new.example.com/g/p.git",
+                            "auth": {"type": "https", "token_env": "T"},
+                        }
+                    ]
+                }
+            )
+        )
+        with pytest.raises(ConfigError, match="allow_insecure_http") as exc:
+            load_config(str(p))
+        assert _SECRET not in str(exc.value)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "--upload-pack=touch /tmp/pwned",  # would be parsed as a git option
+            "-oProxyCommand=touch /tmp/pwned",
+            "-",
+            "ext::sh -c touch% /tmp/pwned",  # git's ext transport runs a command
+            "EXT::sh -c id",
+            "Ext::sh",
+            "fd::3",  # git's fd transport talks over inherited file descriptors
+            "FD::3,4",
+        ],
+    )
+    @pytest.mark.parametrize("side", ["source", "dest"])
+    def test_option_like_and_command_transport_urls_rejected(self, url: str, side: str) -> None:
+        """S6(a): values git would read as options, or ext::/fd:: transports, never load."""
+        from gitbit.config import RepoConfig
+
+        data = {"name": "R", "source": "git@h:g/p.git", "dest": "git@h:g/q.git", side: url}
+        with pytest.raises(ValidationError, match=side):
+            RepoConfig.model_validate(data)
+
+    def test_load_config_rejects_option_like_url(self, tmp_path: Path) -> None:
+        p = tmp_path / "repos.json"
+        p.write_text(
+            json.dumps({"repos": [{"name": "R", "source": "-oProxyCommand=x", "dest": "d"}]})
+        )
+        with pytest.raises(ConfigError, match="repos.0.source") as exc:
+            load_config(str(p))
+        assert "'-'" in str(exc.value)
+
+    @pytest.mark.parametrize(
+        "url", ["https://h/ext::x.git", "/srv/fd::3", "git@h:ext::p.git", "a-b/c", "x-"]
+    )
+    def test_transport_names_elsewhere_in_url_accepted(self, url: str) -> None:
+        from gitbit.config import RepoConfig
+
+        assert RepoConfig(name="R", source=url, dest=url).dest == url
+
+    def test_migration_server_url_errors_hide_credentials(self, tmp_path: Path) -> None:
+        from gitbit.config import load_migration_config
+
+        server = {"url": f"https://u:{_SECRET}@gitlab.example.com:bad", "token_env": "T"}
+        p = tmp_path / "migrate.json"
+        p.write_text(
+            json.dumps(
+                {"gitlab": {"source": server, "dest": {"url": "https://n", "token_env": "U"}}}
+            )
+        )
+        with pytest.raises(ConfigError, match="token_env") as exc:
+            load_migration_config(str(p))
+        assert _SECRET not in str(exc.value)
+        assert "input_value" not in str(exc.value)
 
 
 class TestDefaultPathsExpanded:

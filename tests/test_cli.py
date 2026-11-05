@@ -428,6 +428,80 @@ class TestSyncSingle:
 # ---------------------------------------------------------------------------
 
 
+_URL_SECRET = "glpat-CLIsecretVALUE"
+
+
+class TestRemoteUrlSafety:
+    """S5 / S6: unsafe source/dest URLs are refused before any git command runs."""
+
+    CREDENTIAL_URLS = [
+        f"https://oauth2:{_URL_SECRET}@gitlab.example.com/g/p.git",
+        f"https://{_URL_SECRET}@gitlab.example.com/g/p.git",
+        f"https://{_URL_SECRET}:@gitlab.example.com/g/p.git",
+    ]
+
+    @staticmethod
+    def _all_output(result) -> str:
+        log = Path.home() / ".gitbit" / "logs" / "gitbit.log"
+        return result.output + (log.read_text() if log.exists() else "")
+
+    @pytest.mark.parametrize("url", CREDENTIAL_URLS)
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all", "validate"])
+    def test_config_commands_reject_credentials(self, tmp_path, url: str, command: str):
+        config = _make_config_file(
+            tmp_path, [{"name": "RepoA", "source": url, "dest": "git@h:g/p.git"}]
+        )
+        with patch("gitbit.cli.run_parallel") as run:
+            result = CliRunner().invoke(main, [command, "-c", config])
+        assert result.exit_code == 1
+        run.assert_not_called()
+        assert "repos.0.source" in result.output
+        assert "token_env" in result.output
+        assert _URL_SECRET not in self._all_output(result)
+
+    @pytest.mark.parametrize("url", CREDENTIAL_URLS)
+    @pytest.mark.parametrize("option", ["--source", "--dest"])
+    def test_sync_rejects_credentials(self, url: str, option: str):
+        args = {"--source": "git@h:g/p.git", "--dest": "git@h:g/q.git", option: url}
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(main, ["sync", *[x for kv in args.items() for x in kv]])
+        assert result.exit_code == 1
+        sync.assert_not_called()
+        assert "token_env" in result.output
+        assert _URL_SECRET not in self._all_output(result)
+
+    @pytest.mark.parametrize(
+        "url", ["--upload-pack=touch /tmp/pwned", "-oProxyCommand=x", "ext::sh -c id", "FD::3"]
+    )
+    @pytest.mark.parametrize("option", ["--source", "--dest"])
+    def test_sync_rejects_option_like_and_command_transports(self, url: str, option: str):
+        """S6(a): the value is refused before any git command could parse it."""
+        other = "--dest" if option == "--source" else "--source"
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(main, ["sync", f"{option}={url}", other, "git@h:g/p.git"])
+        assert result.exit_code == 1
+        sync.assert_not_called()
+        assert option.lstrip("-") in result.output
+
+    @pytest.mark.parametrize("url", ["-oProxyCommand=x", "ext::sh -c id"])
+    def test_config_commands_reject_option_like_and_command_transports(self, tmp_path, url):
+        config = _make_config_file(
+            tmp_path, [{"name": "RepoA", "source": "git@h:g/p.git", "dest": url}]
+        )
+        with patch("gitbit.cli.run_parallel") as run:
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 1
+        run.assert_not_called()
+        assert "repos.0.dest" in result.output
+
+    @pytest.mark.parametrize("url", ["ssh://git@h.example.com/g/p.git", "git@h.example.com:g/p"])
+    def test_sync_accepts_ssh_user_names(self, url: str):
+        with patch("gitbit.cli.sync_repo", return_value=_ok()) as sync:
+            result = CliRunner().invoke(main, ["sync", "--source", url, "--dest", url])
+        assert result.exit_code == 0, result.output
+        assert sync.call_args[0][0].source == url
+
+
 class TestValidateCmd:
     def test_valid_config_exits_zero(self, tmp_path):
         config = _make_config_file(tmp_path)
