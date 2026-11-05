@@ -38,6 +38,12 @@ class TestRedact:
             ("'https://oauth2:tok@h' failed", "'https://***@h' failed"),
             ("https://tok@h?x=1", "https://***@h?x=1"),
             ("https://u:it's@h/x", "https://***@h/x"),  # "'" is legal in userinfo
+            # git prints configured URLs raw: any character may be in a password
+            ("https://u:p?x@h/x", "https://***@h/x"),
+            ("https://u:p#x@h/x", "https://***@h/x"),
+            ("https://u:p\\x@h/x", "https://***@h/x"),
+            ('https://u:p"x@h/x', "https://***@h/x"),
+            ("https://u:p<x>`y@h/x", "https://***@h/x"),
             ('url="https://u:t@h"', 'url="https://***@h"'),
             # other schemes: ssh user names are masked too (acceptable)
             ("ssh://git@host:2222/g/p.git", "ssh://***@host:2222/g/p.git"),
@@ -56,6 +62,7 @@ class TestRedact:
             "contact a@b.com for access",
             "mailto:a@b.com",
             "https://h/x?email=a@b.com",
+            "https://h/path?x=a@b",
             "https://h/users/@me",
             "git@github.com:org/repo.git",  # scp-like: no credentials, nothing to mask
             "https://example.com and a@b.com",

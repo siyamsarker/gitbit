@@ -25,13 +25,14 @@ _lock = threading.Lock()
 _secrets: set[str] = set()
 
 # Matches the userinfo of scheme://userinfo@host URLs: everything between
-# '://' and the LAST '@' of the authority. The authority ends at '/', '?',
-# '#', whitespace, '"', '<', '>', '`' or a backslash (none valid in
-# userinfo). Covers 'user:password@', a bare token as user name
-# ('glpat-x@'), and a raw '@' inside a password.
-# ssh://git@host becomes ssh://***@host (user names are masked too).
-# Plain-text e-mail addresses have no '://' and are never touched.
-_URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#\s\"<>`\\]*@")
+# '://' and the LAST '@' before the first '/' or whitespace. git prints
+# configured URLs raw, so a password may contain any character ('?', '#',
+# '"', '\\', even '@'); stopping only at '/' or whitespace masks all of it.
+# Covers 'user:password@' and a bare token as user name ('glpat-x@').
+# ssh://git@host becomes ssh://***@host (user names are masked too). A query
+# or fragment after a '/' is never touched; plain-text e-mail addresses have
+# no '://' and are never touched either.
+_URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]*@")
 
 # Secrets shorter than this are not registered: replacing very short strings
 # would mangle unrelated text, and no real access token is this short.
