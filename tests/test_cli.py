@@ -697,6 +697,36 @@ class TestRemoteUrlSafety:
         run.assert_not_called()
         assert "repos.0.dest" in result.output
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f" https://oauth2:{_URL_SECRET}@h/g/p.git",
+            f"ht\ttps://oauth2:{_URL_SECRET}@h/g/p.git",
+            f"https::https://{_URL_SECRET}@h/g/p.git",
+        ],
+    )
+    def test_sync_rejects_disguised_urls(self, url: str):
+        """D1 / helper syntax: refused before git writes anything (the token never lands)."""
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(main, ["sync", f"--source={url}", "--dest", "git@h:p"])
+        assert result.exit_code == 1
+        sync.assert_not_called()
+        assert _URL_SECRET not in self._all_output(result)
+
+    def test_cli_output_is_cleaned(self, tmp_path):
+        """D3: user and external text echoed by the CLI carries no terminal control."""
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        config = _make_config_file(tmp_path)
+        result = CliRunner().invoke(main, ["sync-all", "-c", config, "--only", f"x{PAYLOAD}"])
+        assert result.exit_code == 1
+        assert "--only 'xlinkred' is not defined" in result.output
+        assert_clean(result.output)
+        with patch("gitbit.cli.sync_repo", return_value=RepoResult("adhoc", False, PAYLOAD)):
+            result = CliRunner().invoke(main, ["sync", "--source", "/s", "--dest", "/d"])
+        assert result.exit_code == 1
+        assert_clean(result.output)
+
     @pytest.mark.parametrize("url", ["ssh://git@h.example.com/g/p.git", "git@h.example.com:g/p"])
     def test_sync_accepts_ssh_user_names(self, url: str):
         with patch("gitbit.cli.sync_repo", return_value=_ok()) as sync:

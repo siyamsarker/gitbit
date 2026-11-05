@@ -47,6 +47,22 @@ class TestInstance:
         world.dst.user["is_admin"] = False
         assert any("destination token user" in m for m in messages(run(world), "error"))
 
+    def test_server_text_in_findings_is_cleaned(self, world: World) -> None:
+        """D3: usernames and versions come from the servers and are printed by the CLI."""
+        from gitbit.preflight import Finding
+        from gitbit.redact import register_secret
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        world.dst.user["is_admin"] = False
+        world.dst.user["username"] = f"adm{PAYLOAD}"
+        errors = messages(run(world), "error")
+        assert any("token user 'admlinkred'" in m for m in errors)
+        for message in errors:
+            assert_clean(message)
+        register_secret("glpat-preflight-SECRET")
+        finding = Finding("info", f"g/{PAYLOAD}", "token glpat-preflight-SECRET")
+        assert (finding.scope, finding.message) == ("g/linkred", "token ***")
+
     def test_settings(self, world: World) -> None:
         world.src.settings["project_export_enabled"] = False
         world.dst.settings["import_sources"] = []

@@ -13,7 +13,7 @@ is passed through clean() first.
                             with '***'.
   sanitize(text)          — remove terminal control sequences (CSI, OSC, ...)
                             and control characters except '\\n' and '\\t'.
-  clean(text)             — redact(sanitize(text)): what every sink uses
+  clean(text)             — redact(sanitize(redact(text))): what every sink uses
                             (console, log, exceptions, state file, reports).
                             Sanitising first means a token a server splits
                             with escape codes is reassembled, then masked.
@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import unicodedata
 
 _lock = threading.Lock()
 _secrets: set[str] = set()
@@ -105,8 +106,11 @@ def sanitize(text: str) -> str:
     overwrite lines ('\\r'), write the clipboard. Removed: every C0 control
     except '\\n' and '\\t' (including '\\r'), DEL, every C1 control, and the
     whole ESC/C1-introduced sequence (CSI, OSC, DCS, SOS, PM, APC and other
-    escape sequences), not just its introducer. Printable non-ASCII text is
-    kept.
+    escape sequences), not just its introducer. Unicode format characters
+    (category Cf: bidi overrides and isolates as in "Trojan Source",
+    zero-width characters, BOM, soft hyphen) and the line/paragraph
+    separators U+2028 / U+2029 are removed too, so text cannot be reordered
+    or hidden on screen. Other printable non-ASCII text is kept.
 
     Args:
         text: Any string that may contain terminal control sequences.
@@ -114,18 +118,27 @@ def sanitize(text: str) -> str:
     Returns:
         The string with them removed.
     """
-    return _CONTROL_RE.sub("", text)
+    text = _CONTROL_RE.sub("", text)
+    return "".join(c for c in text if not _is_invisible(c))
+
+
+def _is_invisible(char: str) -> bool:
+    """True for a Unicode format character (Cf) or U+2028 / U+2029 (see sanitize())."""
+    return char in "  " or (char > "\x7f" and unicodedata.category(char) == "Cf")
 
 
 def clean(text: str) -> str:
-    """Make untrusted text safe to print or store: redact(sanitize(text)).
+    """Make untrusted text safe to print or store: redact(sanitize(redact(text))).
 
-    The order matters: a server can split a registered token with control
-    sequences ('glp<ESC>[0mat-...'), which redact() alone would not match;
-    removing the sequences first reassembles the token, and redact() then
-    masks it. Use this at every sink (console, log, state file, reports).
+    Both passes are needed. A server can split a registered token with
+    control sequences ('glp<ESC>[0mat-...'), which only the redact() after
+    sanitize() matches. And an introducer right before a token ('<ESC>[' +
+    token) makes sanitize() take the token's first character as the
+    sequence's final byte, leaving a fragment the second redact() no longer
+    recognises; the first redact() masks the intact token before that. Use
+    this at every sink (console, log, exceptions, state file, reports).
     """
-    return redact(sanitize(text))
+    return redact(sanitize(redact(text)))
 
 
 class RedactingFilter(logging.Filter):

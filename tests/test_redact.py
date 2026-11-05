@@ -142,6 +142,14 @@ class TestSanitize:
             ("before\x1b]0;title\x07after", "beforeafter"),
             ("a\x1b", "a"),  # lone ESC at the end
             ("tab\tand\nnewline", "tab\tand\nnewline"),  # kept
+            # Unicode format characters (Trojan Source reordering, invisible
+            # characters) and the Unicode line/paragraph separators.
+            ("a‮evil‬b", "aevilb"),
+            ("a⁦x⁩b", "axb"),
+            ("zero​width‌‍", "zerowidth"),
+            ("﻿bom", "bom"),
+            ("soft­hyphen", "softhyphen"),
+            ("a b c", "abc"),
             ("ünïcödé ✓ 漢字", "ünïcödé ✓ 漢字"),  # printable non-ASCII kept
         ],
     )
@@ -191,6 +199,26 @@ class TestClean:
             assert SPLIT_TOKEN in sanitize(redact(split))
         assert_no_token(clean(f"error: {split} end"))
         assert "***" in clean(split)
+
+    @pytest.mark.parametrize("intro", ["\x1b[", "\x1b", "\x9b", "\x1b(", "\x1b[1;"])
+    def test_introducer_right_before_a_token_cannot_eat_its_first_char(self, intro: str) -> None:
+        """D2: sanitize() alone would swallow 'g' as a final byte, leaving 'lpat-...'."""
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        text = f"token={intro}{token} end"
+        assert "INTROsecret" in redact(sanitize(text))  # the threat (any order without a pre-pass)
+        result = clean(text)
+        # The mask may itself be taken into the sequence ('*' is a CSI
+        # intermediate byte); what matters is that no part of the token shows.
+        assert "INTROsecret" not in result and "lpat-" not in result
+        assert_clean(result)
+
+    @pytest.mark.parametrize("char", ["​", "‎", "‏", "‪", "‮", "⁦", "⁩", "﻿"])
+    def test_format_characters_cannot_split_a_token(self, char: str) -> None:
+        register_secret(SPLIT_TOKEN)
+        result = clean(f"x glpat-SPLIT{char}secret-77 y")
+        assert result == "x *** y"  # the invisible character is gone, the token masked
+        assert_no_token(result)
 
     @pytest.mark.parametrize("split", SPLITS)
     def test_filter_masks_split_token(self, split: str) -> None:
