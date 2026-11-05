@@ -151,7 +151,8 @@ class TestMainGroup:
         del obj
         gc.collect()
         err = capsys.readouterr().err
-        assert "Exception ignored in" in err and "Leaky.__del__" in err
+        # err_msg wording differs by version ("ignored in"; 3.14: "ignored while calling")
+        assert "Exception ignored" in err and "Leaky.__del__" in err
         assert "RuntimeError: finalizer" in err
         assert_no_token(err)
         # The hook also shows repr(args.object) (e.g. a weakref callback's owner).
