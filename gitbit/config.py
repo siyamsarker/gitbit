@@ -503,12 +503,33 @@ class GitLabServerConfig(BaseModel):
                    through the credential helper, for git over HTTPS.
         username:  HTTPS username sent with the token for git. Default 'oauth2'.
         ca_bundle: Optional PEM CA bundle for servers with an internal CA.
+        allowed_redirect_hosts: Hostnames (no scheme, port or path) the API
+                   client may follow a GET redirect to on another origin,
+                   typically the object storage GitLab sends export downloads
+                   to. Matched exactly, case-insensitively; the token is never
+                   sent there. Default: none, so any cross-origin redirect fails.
     """
 
     url: str
     token_env: str
     username: str = "oauth2"
     ca_bundle: Optional[str] = None
+    allowed_redirect_hosts: list[str] = []
+
+    @field_validator("allowed_redirect_hosts")
+    @classmethod
+    def check_redirect_hosts(cls, v: list[str]) -> list[str]:
+        """Require bare hostnames or IP addresses; store them lowercased."""
+        hosts = []
+        for entry in v:
+            host = entry.strip().lower()
+            if not host or any(c in host for c in "/@ \t"):
+                raise ValueError(
+                    f"allowed_redirect_hosts entry {entry!r} must be a bare hostname "
+                    "(no scheme, user, path or spaces)"
+                )
+            hosts.append(host)
+        return hosts
 
     @field_validator("url")
     @classmethod

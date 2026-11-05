@@ -190,6 +190,27 @@ class TestTransport:
         assert client.app_settings() == {"import_sources": []}
 
 
+def public_dns(host: str) -> list[str]:
+    """Test resolver: every hostname resolves to a public address."""
+    return ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+
+
+def no_dns(host: str) -> list[str]:
+    raise AssertionError(f"unexpected DNS lookup of {host}")
+
+
+@pytest.fixture()
+def storage_client(sleeps: list) -> GitLabClient:
+    """A client allowed to follow redirects to an object store and a CDN."""
+    return GitLabClient(
+        BASE,
+        "glpat-api-token-xyz",
+        sleep=sleeps.append,
+        allowed_redirect_hosts=["Objects.Example.NET", "cdn.example.org", "gl.example.com"],
+        resolver=public_dns,
+    )
+
+
 class TestRedirects:
     """Redirects are followed by gitbit itself so PRIVATE-TOKEN never leaves the server."""
 
@@ -197,26 +218,156 @@ class TestRedirects:
 
     @responses.activate
     def test_cross_origin_redirect_drops_token_and_streams(
-        self, client: GitLabClient, tmp_path: Path
+        self, storage_client: GitLabClient, tmp_path: Path
     ) -> None:
         responses.get(
             f"{API}/projects/7/export/download", status=302, headers={"Location": self.FOREIGN}
         )
         responses.get(self.FOREIGN, body=b"archive-bytes")
         dest = tmp_path / "a.tar.gz"
-        assert client.download_export(7, str(dest)) == len(b"archive-bytes")
+        assert storage_client.download_export(7, str(dest)) == len(b"archive-bytes")
         assert dest.read_bytes() == b"archive-bytes"
         assert responses.calls[0].request.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
         assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
         assert responses.calls[1].request.url == self.FOREIGN
 
     @responses.activate
-    def test_other_port_on_same_host_is_another_origin(self, client: GitLabClient) -> None:
+    def test_other_port_on_same_host_is_another_origin(self, storage_client: GitLabClient) -> None:
         other = "https://gl.example.com:8443/api/v4/user"
         responses.get(f"{API}/user", status=302, headers={"Location": other})
         responses.get(other, json={"username": "u"})
-        client.current_user()
+        storage_client.current_user()
         assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+
+    @responses.activate
+    def test_token_absent_on_every_off_origin_hop(self, storage_client: GitLabClient) -> None:
+        cdn = "https://cdn.example.org/a"
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        responses.get(self.FOREIGN, status=307, headers={"Location": cdn})
+        responses.get(cdn, json={"username": "u"})
+        assert storage_client.current_user() == {"username": "u"}
+        assert [("PRIVATE-TOKEN" in c.request.headers) for c in responses.calls] == [
+            True,
+            False,
+            False,
+        ]
+
+    @responses.activate
+    def test_redirect_back_to_origin_after_leaving_refused(
+        self, storage_client: GitLabClient
+    ) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        responses.get(self.FOREIGN, status=302, headers={"Location": f"{API}/users/1"})
+        with pytest.raises(GitLabAPIError, match="back to the GitLab server"):
+            storage_client.current_user()
+        assert len(responses.calls) == 2
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+
+    @responses.activate
+    def test_host_not_allowlisted_refused(self, sleeps: list) -> None:
+        c = GitLabClient(BASE, "glpat-api-token-xyz", sleep=sleeps.append, resolver=no_dns)
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError) as exc:
+            c.current_user()
+        assert "objects.example.net" in str(exc.value)
+        assert "allowed_redirect_hosts" in str(exc.value)
+        assert len(responses.calls) == 1
+        assert sleeps == []  # refused, not retried
+
+    @pytest.mark.parametrize(
+        "address",
+        ["169.254.169.254", "127.0.0.1", "::1", "fe80::1%en0", "::ffff:127.0.0.1", "0.0.0.0"],
+    )
+    @responses.activate
+    def test_allowlisted_host_resolving_to_internal_address_refused(
+        self, sleeps: list, address: str
+    ) -> None:
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=["objects.example.net"],
+            resolver=lambda host: ["93.184.216.34", address],  # any bad address refuses
+        )
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError, match="loopback or link-local"):
+            c.current_user()
+        assert len(responses.calls) == 1
+
+    @pytest.mark.parametrize(
+        "location, host",
+        [
+            ("https://127.0.0.1/latest/meta-data", "127.0.0.1"),
+            ("https://[::1]:8443/x", "::1"),
+            ("https://169.254.169.254/latest/meta-data", "169.254.169.254"),
+        ],
+    )
+    @responses.activate
+    def test_ip_literal_internal_address_refused_even_if_allowlisted(
+        self, sleeps: list, location: str, host: str
+    ) -> None:
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=[host],
+            resolver=no_dns,
+        )
+        responses.get(f"{API}/user", status=302, headers={"Location": location})
+        with pytest.raises(GitLabAPIError, match="loopback or link-local"):
+            c.current_user()
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_private_network_object_store_allowed(self, sleeps: list) -> None:
+        """Self-hosted MinIO on an RFC 1918 address is a normal setup and is allowed."""
+        minio_ip = "https://10.0.0.5:9000/exports/a.tar.gz"
+        minio_name = "https://minio.internal/exports/b.tar.gz"
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=["10.0.0.5", "minio.internal"],
+            resolver=lambda host: ["192.168.10.20"],
+        )
+        responses.get(f"{API}/projects/1/export", status=302, headers={"Location": minio_ip})
+        responses.get(minio_ip, json={"export_status": "finished"})
+        responses.get(f"{API}/projects/2/export", status=302, headers={"Location": minio_name})
+        responses.get(minio_name, json={"export_status": "finished"})
+        assert c.export_status(1) == "finished"
+        assert c.export_status(2) == "finished"
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+        assert "PRIVATE-TOKEN" not in responses.calls[3].request.headers
+
+    def test_default_resolver_uses_getaddrinfo(self, mocker) -> None:
+        from gitbit import gitlab_api
+
+        gai = mocker.patch(
+            "gitbit.gitlab_api.socket.getaddrinfo",
+            return_value=[
+                (2, 1, 6, "", ("10.1.2.3", 0)),
+                (30, 1, 6, "", ("fe80::1%en0", 0, 0, 4)),
+            ],
+        )
+        assert gitlab_api._resolve("minio.internal") == ["10.1.2.3", "fe80::1%en0"]
+        assert gai.call_args[0][0] == "minio.internal"
+
+    @responses.activate
+    def test_unresolvable_redirect_host_refused(self, mocker, sleeps: list) -> None:
+        import socket
+
+        mocker.patch(
+            "gitbit.gitlab_api.socket.getaddrinfo", side_effect=socket.gaierror("no such host")
+        )
+        c = GitLabClient(
+            BASE,
+            "glpat-api-token-xyz",
+            sleep=sleeps.append,
+            allowed_redirect_hosts=["objects.example.net"],
+        )
+        responses.get(f"{API}/user", status=302, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError, match="cannot resolve redirect host"):
+            c.current_user()
 
     @responses.activate
     def test_same_origin_redirect_keeps_token(self, client: GitLabClient) -> None:
@@ -270,10 +421,11 @@ class TestRedirects:
         assert exc.value.status == 302
 
     @responses.activate
-    def test_post_cross_origin_redirect_refused(self, client: GitLabClient) -> None:
+    def test_post_cross_origin_redirect_refused(self, storage_client: GitLabClient) -> None:
+        # Refused even though the host is allowlisted: only GET may leave the server.
         responses.post(f"{API}/projects/5/export", status=307, headers={"Location": self.FOREIGN})
         with pytest.raises(GitLabAPIError, match="another server"):
-            client.schedule_export(5)
+            storage_client.schedule_export(5)
         assert len(responses.calls) == 1
 
     @responses.activate
@@ -473,6 +625,14 @@ class TestClientFor:
 
     def test_builds_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TOK", "glpat-client-for")
-        c = client_for(SimpleNamespace(url=BASE, token_env="TOK", ca_bundle="/ca.pem"))
+        c = client_for(
+            SimpleNamespace(
+                url=BASE,
+                token_env="TOK",
+                ca_bundle="/ca.pem",
+                allowed_redirect_hosts=["minio.internal"],
+            )
+        )
         assert c.api == API
         assert c._session.verify == "/ca.pem"
+        assert c._redirect_hosts == frozenset({"minio.internal"})

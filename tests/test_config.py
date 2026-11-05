@@ -389,6 +389,27 @@ class TestMigrationConfig:
         assert cfg.global_config.parallel == 2
         assert cfg.global_config.mirrors_dir.endswith(os.path.join("migration", "mirrors"))
 
+    def test_allowed_redirect_hosts(self, tmp_path: Path) -> None:
+        from gitbit.config import load_migration_config
+
+        cfg = load_migration_config(self._write(tmp_path, self._data()))
+        assert cfg.gitlab.source.allowed_redirect_hosts == []
+        data = self._data()
+        data["gitlab"]["source"]["allowed_redirect_hosts"] = [" MinIO.Internal ", "10.0.0.5"]
+        cfg = load_migration_config(self._write(tmp_path, data))
+        assert cfg.gitlab.source.allowed_redirect_hosts == ["minio.internal", "10.0.0.5"]
+
+    @pytest.mark.parametrize(
+        "entry", ["", "https://minio.internal", "minio.internal/x", "u@minio", "a b"]
+    )
+    def test_bad_allowed_redirect_host(self, tmp_path: Path, entry: str) -> None:
+        from gitbit.config import load_migration_config
+
+        data = self._data()
+        data["gitlab"]["dest"]["allowed_redirect_hosts"] = [entry]
+        with pytest.raises(ConfigError, match="allowed_redirect_hosts"):
+            load_migration_config(self._write(tmp_path, data))
+
     @pytest.mark.parametrize("url", ["ftp://x.com", "https://", "https://u:p@x.com"])
     def test_bad_server_url(self, tmp_path: Path, url: str) -> None:
         from gitbit.config import load_migration_config
