@@ -460,3 +460,49 @@ class TestLfsConfigGuard:
         )
         assert result.success, result.message
         assert has_object(Path(mirrors) / "proj")
+
+
+class TestCloneMirrorParity:
+    """N3: clone_mirror (init + configure + guard + fetch) equals `git clone --mirror`."""
+
+    @staticmethod
+    def _describe(mirror: Path) -> tuple:
+        return (
+            refs(mirror),
+            git(mirror, "symbolic-ref", "HEAD"),
+            git(mirror, "config", "--local", "--get-regexp", r"^remote\."),
+            git(mirror, "config", "--local", "--bool", "core.bare"),
+        )
+
+    @pytest.mark.parametrize("head", ["main", "feature"])
+    def test_same_refs_head_and_remote_config(self, world, tmp_path: Path, head: str) -> None:
+        work, _, _, _ = world
+        git(work, "checkout", "-q", head)  # the source's HEAD symref must be carried over
+        expected = tmp_path / "expected.git"
+        git(tmp_path, "clone", "-q", "--mirror", str(work), str(expected))
+        actual = tmp_path / "actual.git"
+        git_ops.clone_mirror(str(work), str(actual), env=dict(_GIT_ENV), timeout=60, dry_run=False)
+        assert self._describe(actual) == self._describe(expected)
+        assert git(actual, "symbolic-ref", "HEAD") == f"refs/heads/{head}"
+        assert not Path(str(actual) + git_ops.PARTIAL_SUFFIX).exists()
+
+    def test_empty_source(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
+            monkeypatch.setenv(key, _GIT_ENV[key])
+        source = tmp_path / "empty.git"
+        git(tmp_path, "init", "-q", "--bare", "-b", "trunk", str(source))
+        expected = tmp_path / "expected.git"
+        git(tmp_path, "clone", "-q", "--mirror", str(source), str(expected))
+        actual = tmp_path / "actual.git"
+        git_ops.clone_mirror(
+            str(source), str(actual), env=dict(_GIT_ENV), timeout=60, dry_run=False
+        )
+        # Refs (none) and origin config match. An unborn source HEAD is only
+        # sent to `git clone` (protocol v2 "unborn"), not to ls-remote, so the
+        # mirror keeps git init's default HEAD; HEAD is never pushed.
+        ours, clones = self._describe(actual), self._describe(expected)
+        assert (ours[0], ours[2], ours[3]) == (clones[0], clones[2], clones[3])
+        assert clones[1] == "refs/heads/trunk"
+        fresh = tmp_path / "fresh.git"
+        git(tmp_path, "init", "-q", "--bare", str(fresh))
+        assert ours[1] == git(fresh, "symbolic-ref", "HEAD")

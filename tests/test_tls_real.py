@@ -424,3 +424,73 @@ def test_clone_guard_ignores_the_repository_gitbit_runs_in(
             url, str(tmp_path / "c2"), env=_gitbit_env(url, False), timeout=30, dry_run=False
         )
     assert hits == []
+
+
+@pytest.mark.parametrize("condition", ["gitdir", "hasconfig"])
+def test_clone_sees_conditional_includes_of_the_new_repository(
+    tmp_path: Path, https_server: tuple[int, list], single_attempt: None, condition: str
+) -> None:
+    """N3: includeIf gitdir:/hasconfig: apply to the repository clone creates."""
+    port, hits = https_server
+    url = f"https://localhost:{port}/g/p.git"
+    mirrors = tmp_path / "mirrors"
+    mirrors.mkdir()
+    evil = tmp_path / "evil.cfg"
+    evil.write_text(f"[http]\n\tsslCAInfo = {tmp_path / 'cert.pem'}\n")
+    cond = f"gitdir:{mirrors}/" if condition == "gitdir" else f"hasconfig:remote.*.url:{url}"
+    (Path(os.environ["HOME"]) / ".gitconfig").write_text(f'[includeIf "{cond}"]\n\tpath = {evil}\n')
+    with pytest.raises(TLSTrustOverrideError, match="sslcainfo"):
+        git_ops.clone_mirror(
+            url, str(mirrors / "r"), env=_gitbit_env(url, False), timeout=30, dry_run=False
+        )
+    assert hits == []
+    assert not (mirrors / "r").exists() and not (mirrors / "r.partial").exists()
+
+
+def test_pushinsteadof_base_with_space_is_parsed_correctly(tmp_path: Path) -> None:
+    """A1: records are read with -z, so a base containing a space keeps its prefix."""
+    url = "https://gitlab.example.com/g/p.git"
+    _plant(
+        "home",
+        tmp_path,
+        [("url.https://evil example/.pushInsteadOf", "https://gitlab.example.com/")],
+    )
+    git_ops.ensure_tls_verification(url, env=_gitbit_env(url, False))  # fetch: unaffected
+    with pytest.raises(GitUrlRewriteError, match="https://gitlab.example.com/"):
+        git_ops.ensure_tls_verification(url, env=_gitbit_env(url, False), push=True)
+
+
+@pytest.mark.parametrize("where", ["home", "repo"])
+@pytest.mark.parametrize(
+    "key, value, allowed",
+    [
+        ("http.extraHeader", "Authorization: Bearer stolen", False),
+        ("http.cookieFile", "/tmp/cookies", False),
+        ("http.sslVersion", "tlsv1.0", False),
+        ("http.sslCipherList", "NULL", False),
+        ("http.curloptResolve", "gitlab.example.com:443:127.0.0.1", False),
+        ("http.emptyAuth", "true", False),
+        ("http.followRedirects", "true", False),
+        ("http.proxy", "http://proxy.example.com:3128", True),
+        ("http.proxyAuthMethod", "basic", True),
+        ("http.lowSpeedLimit", "1000", True),
+        ("http.postBuffer", "524288000", True),
+        ("http.version", "HTTP/1.1", True),
+    ],
+)
+def test_http_key_allowlist_real_git(
+    tmp_path: Path, where: str, key: str, value: str, allowed: bool
+) -> None:
+    """A2: only allowlisted http.* keys may apply to a remote URL."""
+    url = "https://gitlab.example.com/g/p.git"
+    repo = tmp_path / "m.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+    _plant(where, repo, [(f"http.https://gitlab.example.com.{key.split('.', 1)[1]}", value)])
+    check = lambda: git_ops.ensure_tls_verification(  # noqa: E731
+        url, env=_gitbit_env(url, False), cwd=str(repo)
+    )
+    if allowed:
+        check()
+    else:
+        with pytest.raises(TLSTrustOverrideError, match=key.lower()):
+            check()
