@@ -190,6 +190,19 @@ class TestTransport:
         assert_clean(str(exc.value))
         assert "forbidden linkred by policy" in str(exc.value)
 
+    def test_missing_response_is_an_error_not_an_assert(self, client: GitLabClient) -> None:
+        """S10(c): the check holds under `python -O`, which strips assert statements."""
+        from unittest.mock import patch
+
+        with patch.object(client, "_request", return_value=None):
+            for call in (
+                lambda: client.get("/user"),
+                lambda: list(client.paginate("/users")),
+                lambda: client.schedule_export(5),
+            ):
+                with pytest.raises(GitLabAPIError, match="no response"):
+                    call()
+
     @responses.activate
     def test_not_found_returns_none(self, client: GitLabClient) -> None:
         responses.get(f"{API}/projects/g%2Fsub%2Fapp", status=404)

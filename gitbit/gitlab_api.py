@@ -191,6 +191,20 @@ def _is_internal_address(address: str) -> bool:
     return ip.is_loopback or ip.is_link_local or ip.is_unspecified
 
 
+def _required(resp: Optional[requests.Response], label: str) -> requests.Response:
+    """Return a response that must exist; never an `assert` (`python -O` strips those).
+
+    _request() returns None only for an allowed 404, which the callers of this
+    helper never allow, so None here is an internal error.
+
+    Raises:
+        GitLabAPIError: If resp is None.
+    """
+    if resp is None:
+        raise GitLabAPIError(f"{label}: no response (internal error)")
+    return resp
+
+
 def _origin_str(origin: _Origin) -> str:
     """Format an origin for messages (never the full URL: it may carry a signature)."""
     return f"{origin[0]}://{origin[1]}:{origin[2]}"
@@ -544,7 +558,7 @@ class GitLabClient:
     def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         """GET a JSON resource."""
         resp = self._request("GET", path, params=params)
-        assert resp is not None
+        resp = _required(resp, f"GET {path}")
         return resp.json()
 
     def get_or_none(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
@@ -557,7 +571,7 @@ class GitLabClient:
         query = dict(params or {}, per_page=100, page=1)
         while True:
             resp = self._request("GET", path, params=query)
-            assert resp is not None
+            resp = _required(resp, f"GET {path}")
             yield from resp.json()
             next_page = resp.headers.get("X-Next-Page", "")
             if not next_page:
@@ -638,7 +652,7 @@ class GitLabClient:
             Used to reject a stale archive left over from an earlier export.
         """
         resp = self._request("POST", f"/projects/{project_id}/export", ok=(200, 201, 202))
-        assert resp is not None
+        resp = _required(resp, f"POST /projects/{project_id}/export")
         try:
             return parsedate_to_datetime(resp.headers["Date"]).timestamp()
         except (KeyError, TypeError, ValueError):
@@ -686,7 +700,7 @@ class GitLabClient:
         fh = os.fdopen(fd, "wb")
         try:
             resp = self._request("GET", f"/projects/{project_id}/export/download", stream=True)
-            assert resp is not None
+            resp = _required(resp, f"GET /projects/{project_id}/export/download")
             expected = resp.headers.get("Content-Length", "")
             try:
                 with fh:
@@ -750,7 +764,7 @@ class GitLabClient:
         finally:
             for fh in opened:
                 fh.close()
-        assert resp is not None
+        resp = _required(resp, "POST /projects/import")
         return dict(resp.json())
 
     def import_status(self, project_id: int) -> dict[str, Any]:
