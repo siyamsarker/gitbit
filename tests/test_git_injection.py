@@ -18,7 +18,7 @@ import pytest
 
 from gitbit import git_ops
 from gitbit.auth import NETWORK_PROTOCOLS, allowed_protocols, build_auth_env, child_env
-from gitbit.exceptions import GitMirrorError, GitOperationError
+from gitbit.exceptions import GitMirrorError, GitOperationError, PrerequisiteError
 
 _GIT_ID = {
     "GIT_AUTHOR_NAME": "t",
@@ -125,7 +125,7 @@ class TestProtocolAllowlist:
             # bypass it to prove the protocol layer holds on its own.
             monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
             env = build_auth_env(None, child_env(), url=url)
-            with pytest.raises(GitOperationError, match="transport 'file' not allowed"):
+            with pytest.raises(PrerequisiteError, match="transport 'file' not allowed"):
                 git_ops.ls_remote(url, env=env, timeout=30)
             subprocess.run(["git", "config", "--global", "--remove-section", f"url.{target}"])
 
@@ -140,7 +140,7 @@ class TestProtocolAllowlist:
     def test_ext_transport_never_runs_its_command(self, tmp_path: Path, prefix: str) -> None:
         marker = tmp_path / "pwned"
         url = _ext_url(marker).replace("ext::", f"{prefix}::", 1)
-        with pytest.raises(GitOperationError, match="not allowed"):
+        with pytest.raises(PrerequisiteError, match="not allowed"):
             git_ops.ls_remote(url, env=build_auth_env(None, child_env(), url=url), timeout=30)
         assert not marker.exists()
 
@@ -155,13 +155,33 @@ class TestProtocolAllowlist:
         subprocess.run(["git", "ls-remote", url], env=config_only, capture_output=True)
         assert marker.exists()
         marker.unlink()
-        with pytest.raises(GitOperationError, match="transport 'ext' not allowed"):
+        with pytest.raises(PrerequisiteError, match="transport 'ext' not allowed"):
             git_ops.ls_remote(url, env=env, timeout=30)
         assert not marker.exists()
 
     @pytest.mark.parametrize("url", ["fd::3", "git://127.0.0.1:1/p.git", "foo::bar"])
     def test_other_transports_refused(self, url: str) -> None:
-        with pytest.raises(GitOperationError, match="not allowed"):
+        with pytest.raises(PrerequisiteError, match="not allowed"):
+            git_ops.ls_remote(url, env=build_auth_env(None, child_env(), url=url), timeout=30)
+
+    def test_local_path_containing_scheme_separator_is_local(self, tmp_path: Path) -> None:
+        """'/x/a://b' has no valid scheme before '://', so gitbit classifies it as a path.
+
+        git itself does not open such a path: it takes '/x/a' as a remote-helper
+        name and fails with "protocol ... is not supported", with or without
+        gitbit's environment, so the file transport is never what refuses it.
+        """
+        repo = tmp_path / "a:" / "b"
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+        url = f"{tmp_path}/a://b"
+        assert allowed_protocols(url)[-1] == "file"
+        assert allowed_protocols("relative/a://b")[-1] == "file"
+        assert "file" not in allowed_protocols("https://h/a://b")
+        assert "file" not in allowed_protocols("git@h:a://b")
+        plain = subprocess.run(["git", "ls-remote", "--", url], capture_output=True, text=True)
+        assert "is not supported" in plain.stderr
+        with pytest.raises(GitOperationError, match="is not supported"):
             git_ops.ls_remote(url, env=build_auth_env(None, child_env(), url=url), timeout=30)
 
     def test_local_path_and_file_url_allowed(self, source: Path) -> None:

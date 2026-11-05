@@ -217,6 +217,10 @@ _AUTH_FAILURE_PATTERNS = (
     "the requested url returned error: 403",
 )
 
+# git's answer when the protocol allowlist (auth._allow_protocols) refuses a
+# transport: "fatal: transport 'ext' not allowed". Never retried.
+_TRANSPORT_REFUSED_RE = re.compile(r"transport '[^']*' not allowed")
+
 # Lowercase substrings that mean the remote received the push and refused it.
 # Retrying cannot change the outcome, so these fail immediately.
 _REJECTION_PATTERNS = (
@@ -316,6 +320,7 @@ def _run_command(
     Raises:
         AuthError:           Non-zero exit and stderr matches an auth pattern.
         RemoteRejectedError: Non-zero exit and the remote refused the push.
+        PrerequisiteError:   git refused the transport (protocol allowlist).
         GitOperationError:   Any other non-zero exit, a timeout, or a missing
                              executable.
     """
@@ -357,6 +362,12 @@ def _run_command(
         # AuthError and RemoteRejectedError are siblings of GitOperationError
         # (not subclasses), so the retry policy does NOT catch them — they
         # propagate immediately, skipping all retry attempts.
+        if _TRANSPORT_REFUSED_RE.search(stderr_lower):
+            # auth.build_auth_env()'s protocol allowlist: the same on every attempt.
+            raise PrerequisiteError(
+                "git refused the remote's transport (gitbit allows https, http and ssh, "
+                f"and file for a local remote) {detail}"
+            )
         if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
             raise AuthError(f"Authentication failed {detail}")
         if any(p in stderr_lower for p in _REJECTION_PATTERNS):

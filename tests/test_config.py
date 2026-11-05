@@ -725,6 +725,87 @@ class TestCredentialsInUrls:
         assert "'-'" in str(exc.value)
 
     @pytest.mark.parametrize(
+        "url",
+        [
+            f" https://u:{_SECRET}@h/x",  # urlparse strips leading spaces / C0
+            f"\x01https://u:{_SECRET}@h/x",
+            f"ht\ttps://u:{_SECRET}@h/x",  # urlparse removes tab, CR, LF
+            f"https:\t//u:{_SECRET}@h/x",
+            f"https://u:{_SECRET}@h/x ",
+            f"\nhttps://u:{_SECRET}@h/x",
+            "https://h/x\r",
+            "https://h/\x9bx",  # C1
+            "https://h/\x7fx",  # DEL
+            "https://h/​x",  # zero-width space (Unicode format character)
+            "https://h/a b",  # whitespace inside a URL
+            "git@h:g/a b.git",
+            "/srv/a\tb.git",
+        ],
+    )
+    @pytest.mark.parametrize("side", ["source", "dest"])
+    def test_whitespace_and_control_characters_rejected(self, url: str, side: str) -> None:
+        """D1: parsers strip or drop these, so 'https://' may not be where it seems."""
+        from gitbit.config import RepoConfig, format_validation_error
+
+        data = {"name": "R", "source": "git@h:g/p.git", "dest": "git@h:g/q.git", side: url}
+        with pytest.raises(ValidationError) as exc:
+            RepoConfig.model_validate(data)
+        text = format_validation_error(exc.value)
+        assert side in text and _SECRET not in text
+
+    def test_spaces_inside_a_local_path_accepted(self) -> None:
+        from gitbit.config import RepoConfig
+
+        assert RepoConfig(name="R", source="/srv/my repos/p.git", dest="d").source.endswith(".git")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f"https::https://{_SECRET}@h/x.git",  # remote-helper syntax around a real URL
+            "HtTpS::https://h/x",
+            "ssh::ssh://h/x",
+            "foo::bar",
+            "git-remote+x.y::z",
+        ],
+    )
+    def test_transport_helper_syntax_rejected(self, url: str) -> None:
+        from gitbit.config import RepoConfig, format_validation_error
+
+        with pytest.raises(ValidationError) as exc:
+            RepoConfig(name="R", source=url, dest="git@h:g/p.git")
+        text = format_validation_error(exc.value)
+        assert "'<transport>::'" in text and _SECRET not in text
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f" https://u:{_SECRET}@gitlab.example.com",
+            f"ht\ttps://u:{_SECRET}@gitlab.example.com",
+            f"https://u:{_SECRET}@gitlab.exa\nmple.com",
+            f"\x01https://u:{_SECRET}@gitlab.example.com",
+            "https://gitlab.exa\tmple.com",
+            "https://gitlab.example.com ",
+        ],
+    )
+    def test_server_url_whitespace_and_controls_rejected(self, url: str) -> None:
+        """D1: such a URL used to load, and the API client then sent Basic auth."""
+        from gitbit.config import GitLabServerConfig, format_validation_error
+
+        with pytest.raises(ValidationError) as exc:
+            GitLabServerConfig(url=url, token_env="T")
+        assert _SECRET not in format_validation_error(exc.value)
+
+    @pytest.mark.parametrize(
+        "url, reason", [("-https://h", "'-'"), ("ext::sh -c x", "'<transport>::'")]
+    )
+    def test_server_url_problems_have_accurate_messages(self, url: str, reason: str) -> None:
+        from gitbit.config import GitLabServerConfig
+
+        with pytest.raises(ValidationError, match=reason) as exc:
+            GitLabServerConfig(url=url, token_env="T")
+        assert "credentials" not in str(exc.value)
+
+    @pytest.mark.parametrize(
         "url", ["https://h/ext::x.git", "/srv/fd::3", "git@h:ext::p.git", "a-b/c", "x-"]
     )
     def test_transport_names_elsewhere_in_url_accepted(self, url: str) -> None:

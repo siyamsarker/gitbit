@@ -57,6 +57,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
@@ -108,20 +109,39 @@ def _is_http(url: str) -> bool:
 _URL_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
 
 
-# git transports that run a command or use inherited file descriptors
-# ('ext::<command>', 'fd::<n>'); git matches the name case-insensitively.
-_COMMAND_TRANSPORTS = ("ext::", "fd::")
+# git's remote-helper syntax '<transport>::<address>' (transport.c accepts
+# these characters before '::'): ext:: runs a command, fd:: uses inherited
+# file descriptors, and none of the allowed transports needs it.
+_TRANSPORT_HELPER_RE = re.compile(r"[A-Za-z0-9+.-]+::")  # used with match()
+
+# scp-like git remote: [user@]host:path, with no slash before the colon.
+_SCP_LIKE_RE = re.compile(r"(?:[^@/]+@)?[^/:]+:")  # used with match()
+
+
+def _hidden_character(char: str) -> bool:
+    """C0/DEL/C1 control, Unicode format (Cf) or whitespace other than a plain space."""
+    if char == " ":
+        return False
+    return char.isspace() or unicodedata.category(char) in ("Cc", "Cf")
 
 
 def remote_url_problem(url: str) -> Optional[str]:
     """Return why a source/dest URL must not be used, or None if it is acceptable.
 
+    Hidden characters: urllib.parse strips leading spaces and C0 controls and
+    deletes tab, CR and LF anywhere, so ' https://user:pw@host' or
+    'ht<TAB>tps://user:pw@host' would not look like a URL to the checks
+    below yet be parsed as one later (the GitLab client then sent Basic
+    auth). Leading or trailing whitespace, any control character (C0, DEL,
+    C1), Unicode format character and any whitespace but a plain space are
+    refused; a plain space only inside a local path.
+
     Argument injection: a value starting with '-' would be read by git as an
-    option ('--upload-pack=<cmd>', '-oProxyCommand=<cmd>'), and git's ext::
-    transport runs an arbitrary command ('ext::sh -c ...'; fd:: is refused
-    with it). Both are refused here; git_ops also passes URLs after '--' and
-    auth.build_auth_env() allows only the https, http and ssh transports
-    (plus file for a local remote), so each layer holds on its own.
+    option ('--upload-pack=<cmd>', '-oProxyCommand=<cmd>'), and git's
+    '<transport>::<address>' remote-helper syntax reaches arbitrary helpers
+    (ext:: runs a command). Both are refused here; git_ops also passes URLs
+    after '--' and auth.build_auth_env() allows only the https, http and ssh
+    transports (plus file for a local remote), so each layer holds on its own.
 
     Credentials: everything between 'scheme://' and the first '/' is treated
     as the authority, and an '@' in it means userinfo. git and curl end the
@@ -139,11 +159,21 @@ def remote_url_problem(url: str) -> Optional[str]:
 
     The returned text never contains the URL itself.
     """
+    scheme = _URL_SCHEME_RE.match(url)
+    if url != url.strip() or any(_hidden_character(c) for c in url):
+        return (
+            "URL must not contain control characters, invisible (format) characters or "
+            "whitespace other than a space, and must not start or end with whitespace"
+        )
     if url.startswith("-"):
         return "URL must not start with '-' (git would read it as a command-line option)"
-    if url.lower().startswith(_COMMAND_TRANSPORTS):
-        return "URL must not use git's ext:: or fd:: transport (ext:: runs a command)"
-    scheme = _URL_SCHEME_RE.match(url)
+    if _TRANSPORT_HELPER_RE.match(url):
+        return (
+            "URL must not use git's '<transport>::' remote-helper syntax "
+            "(ext:: would run a command); use an https://, ssh:// or scp-like URL or a path"
+        )
+    if " " in url and (scheme is not None or _SCP_LIKE_RE.match(url)):
+        return "URL must not contain spaces (only a local path may)"
     if scheme is None:
         return None
     authority = url[scheme.end() :].split("/", 1)[0]
@@ -876,17 +906,25 @@ class GitLabServerConfig(BaseModel):
     def check_url(cls, v: str) -> str:
         """Require an http(s) base URL without credentials; strip trailing '/'.
 
-        Credentials are checked first, so no message below can echo them.
+        remote_url_problem() runs first (hidden characters, a leading '-',
+        '<transport>::', credentials), so no message below can echo a secret;
+        urlparse's own userinfo is checked as well, as a second opinion.
         """
-        if remote_url_problem(v):
-            raise ValueError("url must not contain credentials; use token_env")
+        problem = remote_url_problem(v)
+        if problem:
+            raise ValueError(f"url: {problem}")
         parsed = urlparse(v)
         try:
             parsed.port  # raises ValueError for a non-numeric or out-of-range port
         except ValueError:
             raise ValueError(f"url {v!r} must be an http(s) URL with a valid port")
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"url {v!r} must be an http(s) URL")
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("url must be an http(s) URL with a host and no credentials")
         return v.rstrip("/")
 
     @model_validator(mode="after")

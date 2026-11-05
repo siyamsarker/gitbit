@@ -268,7 +268,10 @@ class GitLabClient:
         register_secret(token)
         self.base_url = base_url.rstrip("/")
         self.api = f"{self.base_url}/api/v4"
-        self._origin = _origin(_prepared(self.base_url))
+        try:
+            self._origin = _origin(_prepared(self.base_url))
+        except (ValueError, requests.RequestException) as e:  # LocationParseError, InvalidURL
+            raise GitLabAPIError(clean(f"invalid GitLab URL: {e}")) from e
         self._redirect_hosts = frozenset(h.lower() for h in allowed_redirect_hosts)
         self._resolver = resolver
         self.timeout = timeout

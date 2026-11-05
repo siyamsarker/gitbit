@@ -332,6 +332,9 @@ def _inherited_ssh(inherited: str | None) -> tuple[str, list[str]]:
 # scp-like git remote: [user@]host:path, with no slash before the colon.
 _SCP_LIKE_RE = re.compile(r"^(?:[^@/]+@)?[^/:]+:")
 
+# A URL: a valid scheme directly followed by '://' (as git's is_url()).
+_URL_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
+
 
 def _is_ssh_remote(url: str) -> bool:
     """True for ssh://, git+ssh://, ssh+git:// and scp-like ([user@]host:path) remotes."""
@@ -512,10 +515,14 @@ def _is_local_remote(url: str) -> bool:
     git-config(1), protocol.<name>.allow: "file: any local file-based path
     (including file:// URLs, or local paths)". Anything with a scheme other
     than file://, and scp-like [user@]host:path (ssh), is not local.
+
+    Like git (transport.c is_url / url_is_local_not_ssh), a URL needs a valid
+    scheme right before '://': '/srv/a://b' is a path, not a URL.
     """
-    if "://" in url:
-        return urlsplit(url).scheme.lower() == "file"
-    return not _is_ssh_remote(url)
+    scheme = _URL_SCHEME_RE.match(url)
+    if scheme is not None:
+        return scheme.group(1).lower() == "file"
+    return not _SCP_LIKE_RE.match(url)
 
 
 def allowed_protocols(url: Optional[str]) -> tuple[str, ...]:

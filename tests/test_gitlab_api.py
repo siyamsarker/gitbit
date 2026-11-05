@@ -202,6 +202,12 @@ class TestTransport:
             client.current_user()
         assert_no_token(str(exc.value))
 
+    @pytest.mark.parametrize("url", ["https://gl.exa\tmple.com", "https://[gl/"])
+    def test_unparseable_base_url_is_an_api_error(self, url: str) -> None:
+        """No raw urllib3/requests traceback for a URL the parsers reject."""
+        with pytest.raises(GitLabAPIError, match="invalid GitLab URL"):
+            GitLabClient(url, "glpat-x-token")
+
     def test_missing_response_is_an_error_not_an_assert(self, client: GitLabClient) -> None:
         """S10(c): the check holds under `python -O`, which strips assert statements."""
         from unittest.mock import patch

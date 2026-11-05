@@ -907,6 +907,21 @@ class TestRunCommandHardening:
         assert_clean(str(exc.value))
         assert "remote: linkred\nfatal: x" in str(exc.value)
 
+    def test_refused_transport_is_not_retried(self, mocker) -> None:
+        """git's protocol allowlist never changes between attempts."""
+        from gitbit.exceptions import PrerequisiteError
+        from gitbit.git_ops import _retryable_run
+
+        mock_run = mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                [], 128, "", "fatal: transport 'ext' not allowed"
+            ),
+        )
+        with pytest.raises(PrerequisiteError, match="transport 'ext' not allowed"):
+            _retryable_run(["git", "ls-remote", "--", "ext::x"])
+        assert mock_run.call_count == 1
+
     @pytest.mark.parametrize("index", range(6))
     def test_split_token_in_stderr_is_masked(self, mocker, index: int) -> None:
         from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
