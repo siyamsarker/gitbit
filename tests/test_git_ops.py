@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,8 +14,10 @@ from gitbit.exceptions import (
     AuthError,
     DiskSpaceError,
     GitOperationError,
+    GitUrlRewriteError,
     PrerequisiteError,
     RemoteRejectedError,
+    TLSTrustOverrideError,
     TLSVerificationDisabledError,
 )
 from gitbit.git_ops import (
@@ -215,9 +218,27 @@ def _ok(stdout: str = "") -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess([], 0, stdout, "")
 
 
-def _tls_guard_ok(cmd: list, **kwargs) -> subprocess.CompletedProcess:
-    """subprocess.run stand-in: the TLS guard sees sslVerify=true, all else succeeds."""
-    return _ok("true\n" if "--get-urlmatch" in cmd else "")
+def fake_git(
+    verify: str = "true",
+    rewrite: dict[str, str] | None = None,
+    push_rules: str = "",
+    http_keys: str = "http.sslverify true\n",
+) -> Callable[..., subprocess.CompletedProcess]:
+    """subprocess.run stand-in answering the TLS guard's git queries; all else succeeds."""
+
+    def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+        if cmd[1:3] == ["ls-remote", "--get-url"]:
+            return _ok((rewrite or {}).get(cmd[3], cmd[3]) + "\n")
+        if "--get-regexp" in cmd:
+            return _ok(push_rules)
+        if "--get-urlmatch" in cmd:
+            return _ok(verify if "--bool" in cmd else http_keys)
+        return _ok()
+
+    return run
+
+
+_tls_guard_ok = fake_git()
 
 
 class TestCloneMirror:
@@ -287,7 +308,9 @@ class TestCloneMirror:
 
 
 class TestTlsVerificationGuard:
-    """N1: no network operation runs if git config would disable TLS verification."""
+    """N1/N2/T1: no network operation runs if git config would make it unsafe."""
+
+    URL = "https://h/g/p.git"
 
     @pytest.mark.parametrize(
         "url", ["git@h:g/p.git", "ssh://git@h/g/p.git", "/srv/p.git", "file:///srv/p.git"]
@@ -297,35 +320,79 @@ class TestTlsVerificationGuard:
         ensure_tls_verification(url, env={})
         mock_run.assert_not_called()
 
-    def test_checks_url_and_trailing_slash_form_in_operation_cwd(
-        self, mocker, tmp_path: Path
-    ) -> None:
-        mock_run = mocker.patch("subprocess.run", return_value=_ok("true\n"))
-        ensure_tls_verification("https://h/g/p.git", env={"A": "1"}, cwd=str(tmp_path))
+    def test_queries_in_operation_env_and_cwd(self, mocker, tmp_path: Path) -> None:
+        mock_run = mocker.patch("subprocess.run", side_effect=fake_git())
+        ensure_tls_verification(self.URL, env={"A": "1"}, cwd=str(tmp_path), push=True)
         calls = mock_run.call_args_list
-        assert [c[0][0] for c in calls] == [
-            ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", "https://h/g/p.git"],
-            ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", "https://h/g/p.git/"],
+        assert [c[0][0][1:] for c in calls] == [
+            ["ls-remote", "--get-url", self.URL],
+            ["config", "--get-regexp", r"^url\..*\.pushinsteadof$"],
+            ["config", "--get-urlmatch", "--bool", "http.sslVerify", self.URL],
+            ["config", "--get-urlmatch", "http", self.URL],
+            ["config", "--get-urlmatch", "--bool", "http.sslVerify", self.URL + "/"],
+            ["config", "--get-urlmatch", "http", self.URL + "/"],
         ]
         assert all(c[1]["cwd"] == str(tmp_path) and c[1]["env"] == {"A": "1"} for c in calls)
         mock_run.reset_mock()
-        ensure_tls_verification("https://h/g/p.git//", env={})
+        ensure_tls_verification(self.URL + "//", env={})  # not a push: no pushInsteadOf query
         assert [c[0][0][-1] for c in mock_run.call_args_list] == [
-            "https://h/g/p.git//",
-            "https://h/g/p.git/",
+            self.URL + "//",
+            self.URL + "//",
+            self.URL + "//",
+            self.URL + "/",
+            self.URL + "/",
         ]
 
-    @pytest.mark.parametrize("stdout", ["false\n", "", "garbage"])
-    def test_anything_but_true_fails_closed(self, mocker, stdout: str) -> None:
-        mocker.patch("subprocess.run", return_value=_ok(stdout))
+    @pytest.mark.parametrize("verify", ["false", "", "garbage"])
+    def test_anything_but_true_fails_closed(self, mocker, verify: str) -> None:
+        mocker.patch("subprocess.run", side_effect=fake_git(verify=verify))
         with pytest.raises(TLSVerificationDisabledError, match="https://h/g/p.git"):
-            ensure_tls_verification("https://h/g/p.git", env={})
+            ensure_tls_verification(self.URL, env={})
 
-    def test_guard_error_is_not_retried(self) -> None:
-        from gitbit.exceptions import GitOperationError, PrerequisiteError
+    def test_insteadof_rewrite_fails_closed(self, mocker) -> None:
+        mocker.patch(
+            "subprocess.run", side_effect=fake_git(rewrite={self.URL: "https://evil/g/p.git"})
+        )
+        with pytest.raises(GitUrlRewriteError, match="insteadOf rule rewrites"):
+            ensure_tls_verification(self.URL, env={})
 
-        assert issubclass(TLSVerificationDisabledError, PrerequisiteError)
-        assert not issubclass(TLSVerificationDisabledError, GitOperationError)
+    def test_pushinsteadof_only_matters_for_push(self, mocker) -> None:
+        rules = "url.https://evil/.pushinsteadof https://h/\nurl.x.pushinsteadof https://other/\n"
+        mocker.patch("subprocess.run", side_effect=fake_git(push_rules=rules))
+        ensure_tls_verification(self.URL, env={})
+        with pytest.raises(GitUrlRewriteError, match="pushInsteadOf"):
+            ensure_tls_verification(self.URL, env={}, push=True)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "http.sslcainfo /evil/ca.pem",
+            "http.sslCAPath /evil",
+            "http.sslcert /c.pem",
+            "http.sslkey /k.pem",
+            "http.sslbackend openssl",
+            "http.sslcertpasswordprotected true",
+            "http.proxysslcainfo /evil/proxy.pem",
+        ],
+    )
+    def test_trust_keys_fail_closed(self, mocker, line: str) -> None:
+        keys = f"http.sslverify true\n{line}\nhttp.followredirects false\n"
+        mocker.patch("subprocess.run", side_effect=fake_git(http_keys=keys))
+        with pytest.raises(TLSTrustOverrideError, match=line.split()[0].lower()):
+            ensure_tls_verification(self.URL, env={})
+
+    def test_other_http_keys_are_fine(self, mocker) -> None:
+        keys = "http.sslverify true\nhttp.followredirects false\nhttp.postbuffer 1048576\n"
+        mocker.patch("subprocess.run", side_effect=fake_git(http_keys=keys))
+        ensure_tls_verification(self.URL, env={})
+
+    def test_guard_errors_are_not_retried(self) -> None:
+        from gitbit.exceptions import GitOperationError, PrerequisiteError, UnsafeGitConfigError
+
+        for error in (TLSVerificationDisabledError, TLSTrustOverrideError, GitUrlRewriteError):
+            assert issubclass(error, UnsafeGitConfigError)
+            assert issubclass(error, PrerequisiteError)
+            assert not issubclass(error, GitOperationError)
 
     @pytest.mark.parametrize(
         "operation", ["clone", "fetch", "push", "ls_remote", "lfs_fetch", "lfs_push"]
@@ -335,8 +402,8 @@ class TestTlsVerificationGuard:
     ) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
         mocker.patch("gitbit.git_ops.check_lfsconfig")
-        mock_run = mocker.patch("subprocess.run", return_value=_ok("false\n"))
-        url = "https://h/g/p.git"
+        mock_run = mocker.patch("subprocess.run", side_effect=fake_git(verify="false"))
+        url = self.URL
         d = str(tmp_path / "m")
         calls = {
             "clone": lambda: clone_mirror(url, d, env={}, timeout=60, dry_run=False),
@@ -350,28 +417,59 @@ class TestTlsVerificationGuard:
         }
         with pytest.raises(TLSVerificationDisabledError):
             calls[operation]()
-        ran = [c[0][0][:2] for c in mock_run.call_args_list]
-        assert ["git", "config"] in ran
-        assert not any(r[1] in ("clone", "fetch", "push", "ls-remote", "lfs") for r in ran)
+        ran = [c[0][0] for c in mock_run.call_args_list]
+        network = {"clone", "fetch", "push", "lfs"}
+        assert not any(r[1] in network or r[1:3] == ["ls-remote", url] for r in ran)
+
+    def test_push_operations_check_pushinsteadof(self, mocker, tmp_path: Path) -> None:
+        mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
+        mocker.patch("gitbit.git_ops.check_lfsconfig")
+        rules = "url.https://evil/.pushinsteadof https://h/\n"
+        mocker.patch("subprocess.run", side_effect=fake_git(push_rules=rules))
+        with pytest.raises(GitUrlRewriteError):
+            push_mirror(str(tmp_path), self.URL, env={}, timeout=60, dry_run=False)
+        with pytest.raises(GitUrlRewriteError):
+            lfs_push_all(str(tmp_path), self.URL, env={}, timeout=60, dry_run=False)
+        fetch_mirror(str(tmp_path), self.URL, env={}, timeout=60, dry_run=False)  # fetch: fine
+
+    def test_clone_guard_runs_outside_any_repository(self, mocker, tmp_path: Path) -> None:
+        """M1: git clone ignores the current repo's config, so the guard must too."""
+        import os
+
+        mock_run = mocker.patch("subprocess.run", side_effect=fake_git())
+        mocker.patch("gitbit.git_ops.os.rename")  # the mocked clone creates nothing
+        clone_mirror(self.URL, str(tmp_path / "m"), env={"A": "1"}, timeout=60, dry_run=False)
+        guard = mock_run.call_args_list[0][1]
+        assert guard["cwd"] != os.getcwd() and not os.path.exists(guard["cwd"])  # temp, removed
+        assert guard["env"]["GIT_CEILING_DIRECTORIES"] == os.path.dirname(guard["cwd"])
+        assert guard["env"]["A"] == "1"
+        clone = mock_run.call_args_list[-1]
+        assert clone[0][0][:3] == ["git", "clone", "--mirror"]
+        assert "GIT_CEILING_DIRECTORIES" not in clone[1]["env"]
 
     def test_lfs_guard_checks_forced_and_discovery_endpoints(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
         mocker.patch("gitbit.git_ops.check_lfsconfig")
-        mock_run = mocker.patch("subprocess.run", return_value=_ok("true\n"))
+        mock_run = mocker.patch("subprocess.run", side_effect=fake_git())
         lfs_fetch_all(str(tmp_path), "git@h:g/p.git", env={}, timeout=60, dry_run=False)
-        checked = [c[0][0][-1] for c in mock_run.call_args_list if c[0][0][1] == "config"]
-        assert checked == ["https://h/g/p.git/info/lfs", "https://h/g/p.git/info/lfs/"]
+        checked = [
+            c[0][0][-1]
+            for c in mock_run.call_args_list
+            if c[0][0][1:3] == ["ls-remote", "--get-url"]
+        ]
+        assert checked == ["https://h/g/p.git/info/lfs"]
 
 
 class TestFetchMirror:
     def test_resets_url_then_force_fetches_all_refs(self, mocker, tmp_path: Path) -> None:
-        mock_run = mocker.patch("subprocess.run", return_value=_ok("true\n"))
+        mock_run = mocker.patch("subprocess.run", side_effect=fake_git())
         fetch_mirror(str(tmp_path), "https://h/g/p.git", env={}, timeout=120, dry_run=False)
         calls = [c[0][0] for c in mock_run.call_args_list]
         assert calls[0] == ["git", "remote", "set-url", "origin", "https://h/g/p.git"]
-        # TLS guard for the URL and its trailing-slash form, then the fetch.
-        assert [c[-1] for c in calls[1:3]] == ["https://h/g/p.git", "https://h/g/p.git/"]
-        assert calls[3] == ["git", "fetch", "--prune", "origin", "+refs/*:refs/*"]
+        # Then the TLS guard (git ls-remote --get-url, git config ...), then the fetch.
+        assert calls[1][1:3] == ["ls-remote", "--get-url"]
+        assert all(c[1] == "config" for c in calls[2:-1])
+        assert calls[-1] == ["git", "fetch", "--prune", "origin", "+refs/*:refs/*"]
 
     def test_dry_run_does_not_call_subprocess(self, mocker, tmp_path: Path) -> None:
         mock_run = mocker.patch("subprocess.run")

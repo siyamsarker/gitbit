@@ -113,6 +113,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
@@ -132,8 +133,10 @@ from .exceptions import (
     AuthError,
     DiskSpaceError,
     GitOperationError,
+    GitUrlRewriteError,
     PrerequisiteError,
     RemoteRejectedError,
+    TLSTrustOverrideError,
     TLSVerificationDisabledError,
     UnsafeLfsConfigError,
 )
@@ -469,7 +472,16 @@ def clone_mirror(
     if dry_run:
         _run_command(cmd, env=env, timeout=timeout, dry_run=True)
         return
-    ensure_tls_verification(src_url, env=env)
+    # git clone ignores the configuration of the repository gitbit happens to
+    # run in, so its guard runs in a fresh directory that is not inside any
+    # repository (GIT_CEILING_DIRECTORIES stops discovery right above it).
+    with tempfile.TemporaryDirectory() as neutral:
+        neutral = os.path.realpath(neutral)
+        ensure_tls_verification(
+            src_url,
+            env=dict(env, GIT_CEILING_DIRECTORIES=os.path.dirname(neutral)),
+            cwd=neutral,
+        )
 
     def _attempt() -> None:
         shutil.rmtree(partial, ignore_errors=True)
@@ -554,7 +566,7 @@ def push_mirror(
         GitOperationError:   If git push fails after all retry attempts.
     """
     if not dry_run:
-        ensure_tls_verification(dest_url, env=env, cwd=local_dir)
+        ensure_tls_verification(dest_url, env=env, cwd=local_dir, push=True)
     _retryable_run(
         ["git", "push", "--prune", dest_url, MIRROR_REFSPEC]
         + [f"^{pattern}" for pattern in exclude_refs],
@@ -692,38 +704,94 @@ def _tls_scopes(remote_url: str) -> list[str]:
     return scopes
 
 
-def ensure_tls_verification(url: str, *, env: dict[str, str], cwd: str | None = None) -> None:
-    """Fail closed unless git's configuration keeps TLS verification on for `url`.
+# TLS trust and client-identity settings gitbit never takes from git config
+# files: a planted CA would make "verified" TLS meaningless. gitbit's own
+# ca_bundle reaches git as GIT_SSL_CAINFO (environment), which is not config.
+_TLS_TRUST_KEYS = frozenset(
+    {
+        "http.sslcainfo",
+        "http.sslcapath",
+        "http.sslcert",
+        "http.sslkey",
+        "http.sslbackend",
+        "http.sslcertpasswordprotected",
+        "http.proxysslcainfo",
+    }
+)
 
-    Runs `git config --get-urlmatch --bool http.sslVerify` for the URL and
-    its trailing-slash form (git matches http.* keys against the remote URL
-    with '/' appended) in exactly the environment and directory the network
-    operation will use, so every config file it would read is considered.
-    gitbit forces sslVerify=true for the known key shapes (auth.build_auth_env,
-    lfs_env); this check catches anything else instead of chasing variants.
-    Non-http(s) URLs (ssh, local paths, file://) are not checked.
+
+def ensure_tls_verification(
+    url: str, *, env: dict[str, str], cwd: str | None = None, push: bool = False
+) -> None:
+    """Fail closed unless git would talk to exactly `url` over verified TLS.
+
+    Runs in exactly the environment and directory the network operation will
+    use, so every config file it would read is considered:
+
+      1. URL rewriting: `git ls-remote --get-url <url>` applies
+         url.<base>.insteadOf; any difference fails. For a push, any
+         url.<base>.pushInsteadOf prefix of the URL fails too (git applies
+         those only when pushing). git-lfs applies these rules to its
+         endpoints as well (proven in the tests).
+      2. `git config --get-urlmatch --bool http.sslVerify` must be "true".
+      3. `git config --get-urlmatch http` must not list any of
+         _TLS_TRUST_KEYS (CA, client certificate/key, TLS backend).
+
+    Checks 2 and 3 run for the URL and its trailing-slash form (git matches
+    http.* keys against the remote URL with '/' appended). gitbit forces safe
+    values for the known key shapes (auth.build_auth_env, lfs_env); this
+    catches anything else instead of chasing variants. Non-http(s) URLs (ssh,
+    local paths, file://) are not checked.
 
     Raises:
-        TLSVerificationDisabledError: If the effective value is not "true".
+        GitUrlRewriteError:           If git would use a different URL.
+        TLSVerificationDisabledError: If http.sslVerify is not "true".
+        TLSTrustOverrideError:        If a trust/client TLS key is configured.
     """
     if urlsplit(url).scheme.lower() not in ("http", "https"):
         return
-    for candidate in dict.fromkeys((url, url.rstrip("/") + "/")):
-        result = _run_command(
-            ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", candidate],
-            cwd=cwd,
-            env=env,
-            timeout=60,
-            check=False,
+
+    def git_config(*args: str) -> str:
+        return _run_command(
+            ["git", *args], cwd=cwd, env=env, timeout=60, check=False
+        ).stdout.strip()
+
+    effective = git_config("ls-remote", "--get-url", url)
+    if effective != url:
+        raise GitUrlRewriteError(
+            f"a git url.<base>.insteadOf rule rewrites {redact(url)} to {redact(effective)}; "
+            "gitbit refuses to talk to a different URL than configured — remove the rule "
+            "from ~/.gitconfig, the system git config or the mirror's config, or configure "
+            "the rewritten URL directly"
         )
-        if result.stdout.strip() != "true":
+    if push:
+        for line in git_config("config", "--get-regexp", r"^url\..*\.pushinsteadof$").splitlines():
+            _, _, prefix = line.partition(" ")
+            if prefix and url.startswith(prefix):
+                raise GitUrlRewriteError(
+                    f"a git url.<base>.pushInsteadOf rule ({redact(prefix)}) rewrites pushes "
+                    f"to {redact(url)}; gitbit refuses to push to a different URL than "
+                    "configured — remove the rule or configure the rewritten URL directly"
+                )
+    for candidate in dict.fromkeys((url, url.rstrip("/") + "/")):
+        verify = git_config("config", "--get-urlmatch", "--bool", "http.sslVerify", candidate)
+        if verify != "true":
             raise TLSVerificationDisabledError(
                 f"git configuration disables TLS verification for {redact(candidate)} "
-                f"(http.sslVerify resolves to {result.stdout.strip() or 'nothing'!r}); "
+                f"(http.sslVerify resolves to {verify or 'nothing'!r}); "
                 "remove the http.<url>.sslVerify=false setting from ~/.gitconfig, the system "
                 "git config or the mirror's config — gitbit never talks to a server over "
                 "unverified TLS"
             )
+        for line in git_config("config", "--get-urlmatch", "http", candidate).splitlines():
+            key = line.partition(" ")[0].lower()
+            if key in _TLS_TRUST_KEYS:
+                raise TLSTrustOverrideError(
+                    f"git configuration sets {key} for {redact(candidate)}; gitbit only trusts "
+                    "the system CA store or the configured ca_bundle — remove the setting from "
+                    "~/.gitconfig, the system git config or the mirror's config (use ca_bundle "
+                    "in gitbit's config for an internal CA)"
+                )
 
 
 def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
@@ -745,11 +813,13 @@ def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
     return forced
 
 
-def _ensure_lfs_tls(remote_url: str, env: dict[str, str], local_dir: str) -> None:
+def _ensure_lfs_tls(
+    remote_url: str, env: dict[str, str], local_dir: str, push: bool = False
+) -> None:
     """ensure_tls_verification() for the forced and the server-discovery LFS endpoints."""
     for endpoint in dict.fromkeys((lfs_endpoint(remote_url), _discovery_endpoint(remote_url))):
         if endpoint is not None:
-            ensure_tls_verification(endpoint, env=env, cwd=local_dir)
+            ensure_tls_verification(endpoint, env=env, cwd=local_dir, push=push)
 
 
 def lfs_fetch_all(
@@ -820,7 +890,7 @@ def lfs_push_all(
     forced = lfs_env(env, dest_url)
     if not dry_run:
         check_lfsconfig(local_dir, dest_url)
-        _ensure_lfs_tls(dest_url, forced, local_dir)
+        _ensure_lfs_tls(dest_url, forced, local_dir, push=True)
     _retryable_run(
         ["git", "lfs", "push", "--all", dest_url],
         cwd=local_dir,

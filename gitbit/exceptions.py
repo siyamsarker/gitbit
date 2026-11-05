@@ -30,7 +30,10 @@ Exception hierarchy:
     ├── AuthError
     ├── DiskSpaceError
     ├── PrerequisiteError
-    │   └── TLSVerificationDisabledError
+    │   └── UnsafeGitConfigError
+    │       ├── TLSVerificationDisabledError
+    │       ├── TLSTrustOverrideError
+    │       └── GitUrlRewriteError
     ├── RemoteRejectedError
     ├── UnsafeLfsConfigError
     ├── LockError
@@ -121,20 +124,42 @@ class PrerequisiteError(GitMirrorError):
     """
 
 
-class TLSVerificationDisabledError(PrerequisiteError):
-    """Raised when git's configuration would disable TLS verification for a URL.
+class UnsafeGitConfigError(PrerequisiteError):
+    """Base class: git's configuration would make a network operation unsafe.
 
     Before every git / git-lfs network operation over http(s), gitbit asks
-    git (`git config --get-urlmatch http.sslVerify <url>`, in the operation's
-    environment and directory) whether TLS verification is on. Some config
-    file (~/.gitconfig, /etc/gitconfig or the mirror's own config) turns it
-    off for that URL in a way gitbit's forced settings did not override, so
-    the operation is refused before any request is sent.
+    git — in the operation's environment and directory — which settings
+    apply to the URL (git_ops.ensure_tls_verification). A config file
+    (~/.gitconfig, /etc/gitconfig or the mirror's own config) that disables
+    or re-anchors TLS verification, or rewrites the URL, refuses the
+    operation before any request is sent.
 
     A PrerequisiteError: like a missing tool, it is a condition of this
     machine's configuration — not a credential problem and not transient —
     so it is never retried and callers that handle PrerequisiteError keep
     working.
+    """
+
+
+class TLSVerificationDisabledError(UnsafeGitConfigError):
+    """Raised when git's configuration would disable TLS verification for a URL."""
+
+
+class TLSTrustOverrideError(UnsafeGitConfigError):
+    """Raised when git's configuration changes TLS trust or client identity for a URL.
+
+    http.sslCAInfo / sslCAPath / proxySSLCAInfo would let a planted CA make
+    "verified" TLS meaningless; sslCert / sslKey / sslCertPasswordProtected /
+    sslBackend change the TLS client. gitbit trusts only the system store or
+    the configured ca_bundle (passed as GIT_SSL_CAINFO, not as git config).
+    """
+
+
+class GitUrlRewriteError(UnsafeGitConfigError):
+    """Raised when a url.<base>.insteadOf / pushInsteadOf rule rewrites a remote URL.
+
+    git (and git-lfs, for its endpoints) would then talk to a different URL
+    than the one gitbit checked and holds credentials for.
     """
 
 

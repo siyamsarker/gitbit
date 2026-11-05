@@ -22,7 +22,13 @@ import pytest
 
 from gitbit import git_ops
 from gitbit.auth import build_auth_env, child_env
-from gitbit.exceptions import GitMirrorError, TLSVerificationDisabledError
+from gitbit.config import AuthConfig
+from gitbit.exceptions import (
+    GitMirrorError,
+    GitUrlRewriteError,
+    TLSTrustOverrideError,
+    TLSVerificationDisabledError,
+)
 
 pytestmark = pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
 
@@ -265,3 +271,156 @@ def test_guard_fails_closed_before_any_request(
         with pytest.raises(TLSVerificationDisabledError, match="disables TLS"):
             run()
         assert hits == [], name
+
+
+def _plant(where: str, mirror: Path, lines: list[tuple[str, str]]) -> None:
+    """Write git config keys into the test HOME's .gitconfig or the mirror's config."""
+    for key, value in lines:
+        cmd = ["git", "config", "--add", key, value]
+        if where == "home":
+            cmd.insert(2, "--global")
+            subprocess.run(cmd, check=True, env=dict(child_env()))
+        else:
+            subprocess.run(cmd, cwd=mirror, check=True)
+
+
+def _gitbit_env(u: str, lfs: bool) -> dict[str, str]:
+    return build_auth_env(None, child_env(), url=u)
+
+
+def _run_all(ops: dict, expected: type, guarded: set[str]) -> None:
+    """Each op must fail; those in `guarded` with the guard's own error type."""
+    for name, run in ops.items():
+        with pytest.raises(GitMirrorError) as exc:
+            run()
+        if name in guarded:
+            assert isinstance(exc.value, expected), (name, exc.value)
+
+
+_ALL = {"clone", "ls_remote", "fetch", "push", "lfs_fetch", "lfs_push"}
+_IN_MIRROR = {"fetch", "push", "lfs_fetch", "lfs_push"}  # read the mirror's own config
+
+
+@pytest.mark.parametrize("where", ["home", "repo"])
+@pytest.mark.parametrize("rule", ["insteadOf", "pushInsteadOf"])
+def test_url_rewrite_rules_never_reach_a_server(
+    tmp_path: Path, https_server: tuple[int, list], single_attempt: None, rule: str, where: str
+) -> None:
+    """N2: url.<base>.(push)insteadOf would send gitbit to another URL (here: unverified TLS)."""
+    port, hits = https_server
+    url = f"https://localhost:{port}/g/p.git"
+    mirror = _lfs_mirror(tmp_path, url)
+    _plant(
+        where,
+        mirror,
+        [
+            (f"url.https://127.0.0.1:{port}/g/.{rule}", f"https://localhost:{port}/g/"),
+            (f"http.https://127.0.0.1:{port}.sslVerify", "false"),
+        ],
+    )
+    if rule == "insteadOf" and where == "home":
+        # The threat: plain git follows the rule and talks over unverified TLS.
+        subprocess.run(["git", "ls-remote", url], env=_gitbit_env(url, False), capture_output=True)
+        assert hits
+        hits.clear()
+    scope = _ALL if where == "home" else _IN_MIRROR
+    guarded = scope if rule == "insteadOf" else scope & {"push", "lfs_push"}
+    _run_all(_operations(url, mirror, tmp_path, _gitbit_env), GitUrlRewriteError, guarded)
+    assert hits == []
+
+
+@pytest.mark.parametrize("where", ["home", "repo"])
+def test_planted_trust_anchor_refused(
+    tmp_path: Path, https_server: tuple[int, list], single_attempt: None, where: str
+) -> None:
+    """T1: a planted http.sslCAInfo (an attacker CA) makes "verified" TLS meaningless."""
+    port, hits = https_server
+    url = f"https://localhost:{port}/g/p.git"
+    mirror = _lfs_mirror(tmp_path, url)
+    _plant(
+        where, mirror, [(f"http.https://localhost:{port}.sslCAInfo", str(tmp_path / "cert.pem"))]
+    )
+    # The threat: git trusts the planted CA and really talks to the server.
+    subprocess.run(
+        ["git", "ls-remote", url], cwd=mirror, env=_gitbit_env(url, False), capture_output=True
+    )
+    assert hits
+    hits.clear()
+    guarded = _ALL if where == "home" else _IN_MIRROR
+    _run_all(_operations(url, mirror, tmp_path, _gitbit_env), TLSTrustOverrideError, guarded)
+    assert hits == []
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("sslCAInfo", "/tmp/evil-ca.pem"),
+        ("sslCAPath", "/tmp/evil-ca-dir"),
+        ("sslCert", "/tmp/client.pem"),
+        ("sslKey", "/tmp/client.key"),
+        ("sslBackend", "openssl"),
+        ("sslCertPasswordProtected", "true"),
+        ("proxySSLCAInfo", "/tmp/evil-proxy-ca.pem"),
+    ],
+)
+@pytest.mark.parametrize(
+    "scope", ["", "https://gitlab.example.com.", "https://gitlab.example.com/g/p.git//."]
+)
+def test_every_trust_key_is_refused(tmp_path: Path, key: str, value: str, scope: str) -> None:
+    url = "https://gitlab.example.com/g/p.git"
+    _plant("home", tmp_path, [(f"http.{scope}{key}", value)])
+    with pytest.raises(TLSTrustOverrideError, match=key.lower()):
+        git_ops.ensure_tls_verification(url, env=_gitbit_env(url, False))
+    if "/g/p.git" not in scope:  # LFS endpoints fall under generic and host-level keys
+        with pytest.raises(TLSTrustOverrideError):
+            git_ops._ensure_lfs_tls(
+                url, git_ops.lfs_env(_gitbit_env(url, True), url), str(tmp_path)
+            )
+
+
+def test_configured_ca_bundle_is_allowed(
+    tmp_path: Path, https_server: tuple[int, list], single_attempt: None, monkeypatch
+) -> None:
+    """gitbit's own ca_bundle reaches git as GIT_SSL_CAINFO (environment), not config."""
+    port, hits = https_server
+    url = f"https://localhost:{port}/g/p.git"
+    monkeypatch.setenv("T", "glpat-ca-bundle")
+    auth = AuthConfig(type="https", token_env="T", ca_bundle=str(tmp_path / "cert.pem"))
+    env = build_auth_env(auth, child_env(exclude=["T"]), url=url)
+    git_ops.ensure_tls_verification(url, env=env)
+    with pytest.raises(GitMirrorError) as exc:
+        git_ops.ls_remote(url, env=env, timeout=30)
+    assert not isinstance(exc.value, TLSTrustOverrideError)
+    assert hits  # TLS verified against the configured CA; the server was reached
+
+
+def test_clone_guard_ignores_the_repository_gitbit_runs_in(
+    tmp_path: Path, https_server: tuple[int, list], single_attempt: None, monkeypatch
+) -> None:
+    """M1: `git clone` ignores the current directory's repo config; so does its guard."""
+    port, hits = https_server
+    url = f"https://localhost:{port}/g/p.git"
+    here = tmp_path / "workdir"
+    subprocess.run(["git", "init", "-q", str(here)], check=True)
+    subprocess.run(
+        ["git", "config", f"http.https://localhost:{port}.sslCAInfo", "/tmp/evil-ca.pem"],
+        cwd=here,
+        check=True,
+    )
+    monkeypatch.chdir(here)
+    with pytest.raises(GitMirrorError) as exc:
+        git_ops.clone_mirror(
+            url, str(tmp_path / "c1"), env=_gitbit_env(url, False), timeout=30, dry_run=False
+        )
+    assert not isinstance(exc.value, TLSTrustOverrideError)  # the clone itself ran
+    assert "certificate" in str(exc.value).lower()
+    # ls-remote does read the current repository's config, so its guard refuses.
+    with pytest.raises(TLSTrustOverrideError):
+        git_ops.ls_remote(url, env=_gitbit_env(url, False), timeout=30)
+    # HOME config still applies to clone.
+    _plant("home", tmp_path, [(f"http.https://localhost:{port}.sslCAInfo", "/tmp/evil-ca.pem")])
+    with pytest.raises(TLSTrustOverrideError):
+        git_ops.clone_mirror(
+            url, str(tmp_path / "c2"), env=_gitbit_env(url, False), timeout=30, dry_run=False
+        )
+    assert hits == []
