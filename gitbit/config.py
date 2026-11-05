@@ -101,8 +101,10 @@ class AuthConfig(BaseModel):
 
     HTTPS token authentication (type='https'):
         gitbit reads a bearer token from the named environment variable at
-        runtime and injects it into the URL as oauth2:<token>@host. The token
-        itself is never stored in this config; only the variable name is.
+        runtime and hands it to git through a credential helper scoped to the
+        remote's https:// origin (see auth.py); it is never put in a URL and
+        never sent over http://. The token itself is never stored in this
+        config; only the variable name is.
 
     Attributes:
         type:        Authentication method. Must be 'ssh' or 'https'.
