@@ -907,6 +907,19 @@ class TestRunCommandHardening:
         assert_clean(str(exc.value))
         assert "remote: linkred\nfatal: x" in str(exc.value)
 
+    @pytest.mark.parametrize("index", range(6))
+    def test_split_token_in_stderr_is_masked(self, mocker, index: int) -> None:
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", f"remote: {SPLITS[index]}"),
+        )
+        with pytest.raises(GitOperationError) as exc:
+            _run_command(["git", "fetch", "origin"])
+        assert_no_token(str(exc.value))
+
     def test_terminal_sequences_from_real_git_are_stripped(self, tmp_path: Path) -> None:
         """A server hook's output, relayed verbatim by real git as 'remote: ...'."""
         from gitbit.auth import build_auth_env, child_env

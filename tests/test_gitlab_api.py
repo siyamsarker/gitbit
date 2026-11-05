@@ -190,6 +190,18 @@ class TestTransport:
         assert_clean(str(exc.value))
         assert "forbidden linkred by policy" in str(exc.value)
 
+    @responses.activate
+    @pytest.mark.parametrize("index", range(6))
+    def test_split_token_in_error_body_is_masked(self, client: GitLabClient, index: int) -> None:
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        responses.get(f"{API}/user", status=403, body=f"echo {SPLITS[index]}")
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert_no_token(str(exc.value))
+
     def test_missing_response_is_an_error_not_an_assert(self, client: GitLabClient) -> None:
         """S10(c): the check holds under `python -O`, which strips assert statements."""
         from unittest.mock import patch

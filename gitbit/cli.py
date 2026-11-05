@@ -45,8 +45,8 @@ Architecture notes
   which gitbit never does.
 
   main() also installs sys.excepthook and threading.excepthook handlers
-  that print an uncaught exception's traceback through redact.redact() and
-  redact.sanitize(), so a bug can never print a registered token, URL
+  that print an uncaught exception's traceback through redact.clean()
+  (sanitize, then redact), so a bug can never print a registered token, URL
   credentials or a server's terminal control sequences (log records are
   cleaned by RedactingFilter on both handlers).
 
@@ -94,7 +94,7 @@ from .fsutil import resolve_trusted, restrict_file, secure_mkdir
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
-from .redact import RedactingFilter, redact, sanitize
+from .redact import RedactingFilter, clean
 from .state import STATE_FILE, get_failed_repos, load_state, record_results, save_state
 from .sync import (
     RepoResult,
@@ -347,7 +347,7 @@ def _redacting_excepthook(
 ) -> None:
     """sys.excepthook: print the traceback as Python would, redacted and sanitised."""
     text = "".join(traceback.format_exception(exc_type, exc, tb))
-    sys.stderr.write(sanitize(redact(text)))
+    sys.stderr.write(clean(text))
 
 
 def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
@@ -356,7 +356,7 @@ def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
         return
     name = args.thread.name if args.thread is not None else threading.get_ident()
     text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
-    sys.stderr.write(sanitize(redact(f"Exception in thread {name}:\n{text}")))
+    sys.stderr.write(clean(f"Exception in thread {name}:\n{text}"))
 
 
 def _install_excepthooks() -> None:

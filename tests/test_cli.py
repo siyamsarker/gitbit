@@ -110,6 +110,25 @@ class TestMainGroup:
         )
         assert capsys.readouterr().err == ""
 
+    def test_excepthooks_mask_split_tokens(self, capsys):
+        import threading
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        try:
+            raise RuntimeError(" ".join(SPLITS))
+        except RuntimeError as e:
+            cli._redacting_excepthook(type(e), e, e.__traceback__)
+            cli._redacting_thread_excepthook(
+                threading.ExceptHookArgs((type(e), e, e.__traceback__, None))
+            )
+        err = capsys.readouterr().err
+        assert "Exception in thread" in err
+        assert_no_token(err)
+
     def test_real_interpreter_uses_the_redacting_hook(self, tmp_path):
         """An uncaught exception in a real process goes through sys.excepthook."""
         import os

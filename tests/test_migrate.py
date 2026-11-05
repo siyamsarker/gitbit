@@ -324,6 +324,30 @@ class TestImportFailures:
         assert not result.success and "linkred" in result.message
         assert_clean(result.message)
 
+    def test_split_token_in_import_error_is_masked(self, world: World) -> None:
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        error = " | ".join(SPLITS)
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": error}]
+        result = world.run()
+        assert not result.success
+        assert_no_token(result.message)
+
+    def test_split_token_in_failed_relations_is_masked(self, world: World) -> None:
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        relations = [
+            {"relation_name": s, "exception_class": s, "exception_message": s} for s in SPLITS
+        ]
+        world.dst.import_statuses = [{"import_status": "finished", "failed_relations": relations}]
+        result = world.run()
+        assert not result.success
+        assert_no_token(result.message)
+
     def test_failed_relations_are_sanitised(self, world: World) -> None:
         from tests.test_redact import PAYLOAD, assert_clean
 

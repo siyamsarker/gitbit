@@ -41,10 +41,10 @@ Credentials in old entries
 --------------------------
 gitbit 0.3.x stored raw error output in last_error, which could include
 credentials embedded in a remote URL. load_state() passes every stored
-last_error through redact() (URL credentials and registered secrets), and
-the cleaned value is persisted by the next save_state(). Both load_state()
-and record_results() also apply redact.sanitize(): error text may come from
-a server, and must not carry terminal control sequences.
+last_error through redact.clean() (terminal control sequences removed, then
+URL credentials and registered secrets masked), and the cleaned value is
+persisted by the next save_state(). record_results() applies clean() to new
+errors too: error text may come from a server.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ from typing import TYPE_CHECKING, Any
 
 from .exceptions import GitMirrorError
 from .fsutil import atomic_write, resolve_trusted, secure_mkdir
-from .redact import redact, sanitize
+from .redact import clean
 
 if TYPE_CHECKING:
     from .sync import RepoResult
@@ -76,7 +76,7 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
     contents cannot be parsed as valid JSON. This makes the function safe
     to call on a fresh system where no state has been recorded yet.
 
-    Every stored ``last_error`` string is passed through ``redact()``:
+    Every stored ``last_error`` string is passed through ``redact.clean()``:
     entries written by older versions may contain credentials.
 
     Args:
@@ -99,7 +99,7 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
             return empty
         for info in data["repos"].values():
             if isinstance(info, dict) and isinstance(info.get("last_error"), str):
-                info["last_error"] = sanitize(redact(info["last_error"]))
+                info["last_error"] = clean(info["last_error"])
         return data
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("Could not read state file %s (%s); starting fresh.", path, exc)
@@ -153,7 +153,7 @@ def record_results(state: dict[str, Any], results: list["RepoResult"], command: 
         repos[result.name] = {
             "last_sync_at": now,
             "last_sync_status": "success" if result.success else "failed",
-            "last_error": None if result.success else sanitize(redact(result.message)),
+            "last_error": None if result.success else clean(result.message),
             "last_command": command,
         }
 

@@ -73,7 +73,7 @@ from pydantic import (
 
 from .exceptions import ConfigError
 from .fsutil import resolve_trusted
-from .redact import redact
+from .redact import clean
 
 # GitLab-internal ref namespaces that GitLab (Gitaly) manages itself and rejects
 # on push with "deny updating a hidden ref". They are fetched from the source
@@ -169,13 +169,13 @@ def format_validation_error(error: ValidationError) -> str:
     str(ValidationError) includes `input_value=...` for every error — for a
     model validator that is the whole input dict, so a token in any field
     would be printed. Only each error's location and message are used, and
-    the result is passed through redact() as a backstop.
+    the result is passed through redact.clean() as a backstop.
     """
     lines = [f"{error.error_count()} validation error(s) for {error.title}"]
     for item in error.errors():
         location = ".".join(str(part) for part in item["loc"]) or "(root)"
         lines.append(f"{location}\n  {item['msg']}")
-    return redact("\n".join(lines))
+    return clean("\n".join(lines))
 
 
 # Repo names become directory names under mirrors_dir. Disallowing path

@@ -71,6 +71,23 @@ class TestSanitisedDetails:
         report = VerifyReport("p", "g/a", "g/a", [check])
         assert_clean(report.summary())
 
+    def test_secrets_never_reach_a_report(self, tmp_path: Path) -> None:
+        """A registered token, split with control sequences or not, is masked in reports."""
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        checks = [Check(f"c{s}", False, f"detail {s} {SPLIT_TOKEN}") for s in SPLITS]
+        report = VerifyReport("p", "g/a", "g/a", checks)
+        for check in checks:
+            assert_no_token(check.name)
+            assert_no_token(check.detail)
+        assert_no_token(report.summary())
+        reports = tmp_path / "reports"
+        reports.mkdir(mode=0o700)
+        write_report([report], str(reports / "r.json"))
+        assert SPLIT_TOKEN not in (reports / "r.json").read_text()
+
     def test_api_check_with_hostile_titles(self) -> None:
         from tests.test_redact import PAYLOAD, assert_clean
 

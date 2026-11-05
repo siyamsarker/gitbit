@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from gitbit.redact import RedactingFilter, redact, register_secret, sanitize
+from gitbit.redact import RedactingFilter, clean, redact, register_secret, sanitize
 
 
 class TestRedact:
@@ -134,7 +134,12 @@ class TestSanitize:
             ("a\x9d0;title\x9cb", "ab"),  # 8-bit OSC ... 8-bit ST
             ("a\x1bcb", "ab"),  # ESC c (reset terminal)
             ("a\x1b(Bb", "ab"),  # charset designation
-            ("a\x1b]0;unterminated\nnext", "a\nnext"),  # stops at the line end
+            # Unterminated string sequences: only the introducer goes, text stays.
+            ("a\x1b]0;unterminated\nnext", "a0;unterminated\nnext"),
+            ("before\x1b]unterminated error text", "beforeunterminated error text"),
+            ("before\x1bPno end", "beforeno end"),
+            ("before\x9dno end", "beforeno end"),
+            ("before\x1b]0;title\x07after", "beforeafter"),
             ("a\x1b", "a"),  # lone ESC at the end
             ("tab\tand\nnewline", "tab\tand\nnewline"),  # kept
             ("ünïcödé ✓ 漢字", "ünïcödé ✓ 漢字"),  # printable non-ASCII kept
@@ -155,3 +160,47 @@ class TestSanitize:
         assert record.exc_text is not None
         assert_clean(record.exc_text)
         assert "RuntimeError" in record.exc_text
+
+
+# A registered token a server splits with control sequences, hoping that
+# redact() misses it and stripping the sequences then reassembles it.
+SPLIT_TOKEN = "glpat-SPLITsecret-77"
+SPLITS = [
+    "glp\x1b[0mat-SPLITsecret-77",  # CSI
+    "glpat-SPL\x1b]0;x\x07ITsecret-77",  # OSC
+    "glpat-SPLITsec\x9b1mret-77",  # 8-bit CSI
+    "glpat\x85-SPLITsecret-77",  # C1 (NEL)
+    "glpat-SPLITsecret\x7f-77",  # DEL
+    "https://oauth2:glpat-SPLIT\x1b[0msecret-77@h/x",  # inside URL credentials
+]
+
+
+def assert_no_token(text: str) -> None:
+    """Neither the registered SPLIT_TOKEN nor any control character survives."""
+    assert SPLIT_TOKEN not in text and "SPLITsecret" not in text, repr(text)
+    assert_clean(text)
+
+
+class TestClean:
+    """clean() = redact(sanitize(text)): sequences go first, so a split token is still masked."""
+
+    @pytest.mark.parametrize("split", SPLITS)
+    def test_split_token_is_masked(self, split: str) -> None:
+        register_secret(SPLIT_TOKEN)
+        if "://" not in split:  # the inverted order would leak a registered token
+            assert SPLIT_TOKEN in sanitize(redact(split))
+        assert_no_token(clean(f"error: {split} end"))
+        assert "***" in clean(split)
+
+    @pytest.mark.parametrize("split", SPLITS)
+    def test_filter_masks_split_token(self, split: str) -> None:
+        register_secret(SPLIT_TOKEN)
+        record = logging.LogRecord("t", logging.ERROR, __file__, 1, "git: %s", (split,), None)
+        try:
+            raise RuntimeError(split)
+        except RuntimeError:
+            record.exc_info = sys.exc_info()
+        RedactingFilter().filter(record)
+        assert_no_token(record.getMessage())
+        assert record.exc_text is not None
+        assert_no_token(record.exc_text)
