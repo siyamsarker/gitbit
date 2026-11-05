@@ -855,3 +855,20 @@ class TestGcMirror:
         mock_run.return_value = subprocess.CompletedProcess([], 1, "", "error")
         # Should NOT raise; gc failure is non-fatal
         gc_mirror(str(tmp_path))
+
+
+class TestNameRegexesUseFullmatch:
+    @pytest.mark.parametrize(
+        "key, endpoint",
+        [
+            ("lfs.url", True),
+            ("remote.origin.lfspushurl", True),
+            ("lfs.url\n", False),  # '$' with match() would accept this
+            ("lfs.urlx", False),
+            ("xlfs.url", False),
+        ],
+    )
+    def test_lfs_endpoint_key(self, key: str, endpoint: bool) -> None:
+        from gitbit.git_ops import _LFS_ENDPOINT_KEY_RE
+
+        assert bool(_LFS_ENDPOINT_KEY_RE.fullmatch(key)) is endpoint

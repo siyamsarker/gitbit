@@ -26,6 +26,18 @@ class TestLoadConfig:
         assert cfg.global_config.parallel == 2
         assert cfg.global_config.timeout == 60
 
+    @pytest.mark.parametrize("second", ["RepoA", "repoa", "REPOA"])
+    def test_duplicate_names_rejected_case_insensitively(
+        self, tmp_path: Path, sample_config_dict: dict, second: str
+    ) -> None:
+        # Names are directory names: on a case-insensitive file system
+        # (default macOS APFS) 'RepoA' and 'repoa' are the same mirror.
+        sample_config_dict["repos"][1]["name"] = second
+        path = tmp_path / "dup.json"
+        path.write_text(json.dumps(sample_config_dict))
+        with pytest.raises(ConfigError, match=f"Duplicate repository name.*RepoA, {second}"):
+            load_config(str(path))
+
     def test_missing_file_raises_config_error(self, tmp_path: Path) -> None:
         missing = str(tmp_path / "nonexistent.json")
         with pytest.raises(ConfigError, match="Config file not found"):
@@ -147,6 +159,16 @@ class TestValidateConfig:
         )
         issues = validate_config(cfg)
         assert any(i.severity == "warning" and i.field == "mirrors_dir" for i in issues)
+
+    def test_repo_names_differing_only_in_case_are_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import RepoConfig
+
+        a = RepoConfig(name="Proj", source="git@x.com:a.git", dest="git@y.com:a.git")
+        b = RepoConfig(name="proj", source="git@x.com:b.git", dest="git@y.com:b.git")
+        issues = validate_config(self._cfg(tmp_path, repos=[a, b]))
+        assert any(
+            i.severity == "error" and "'proj'" in i.message and "case" in i.message for i in issues
+        )
 
     def test_duplicate_repo_name_is_error(self, tmp_path: "Path") -> None:
         from gitbit.config import RepoConfig
@@ -483,7 +505,9 @@ class TestInsecureHttp:
 
 
 class TestRepoAndGlobalValidation:
-    @pytest.mark.parametrize("name", ["../escape", "a/b", ".hidden", "", "x\\y"])
+    @pytest.mark.parametrize(
+        "name", ["../escape", "a/b", ".hidden", "", "x\\y", "name\n", "name\nx", ".partial"]
+    )
     def test_unsafe_repo_names_rejected(self, name: str) -> None:
         from pydantic import ValidationError
 
@@ -665,7 +689,7 @@ class TestMigrationConfig:
         with pytest.raises(ConfigError, match="validation failed"):
             load_migration_config(self._write(tmp_path, data))
 
-    @pytest.mark.parametrize("path", ["app", "g/../x", "g/a b", "-g/a"])
+    @pytest.mark.parametrize("path", ["app", "g/../x", "g/a b", "-g/a", "g/a\n", "g/.wikis"])
     def test_bad_project_path(self, tmp_path: Path, path: str) -> None:
         from gitbit.config import load_migration_config
 
@@ -673,6 +697,20 @@ class TestMigrationConfig:
             load_migration_config(
                 self._write(tmp_path, self._data(projects=[{"source_path": path}]))
             )
+
+    def test_names_differing_only_in_case_rejected(self, tmp_path: Path) -> None:
+        # Both would use the same mirror directory on a case-insensitive
+        # file system (default macOS APFS).
+        from gitbit.config import load_migration_config
+
+        data = self._data(
+            projects=[
+                {"source_path": "g/App", "dest_path": "h/one"},
+                {"source_path": "g/app", "dest_path": "h/two"},
+            ]
+        )
+        with pytest.raises(ConfigError, match="Duplicate project name.*g__App, g__app"):
+            load_migration_config(self._write(tmp_path, data))
 
     def test_duplicates_rejected(self, tmp_path: Path) -> None:
         from gitbit.config import load_migration_config
@@ -683,7 +721,7 @@ class TestMigrationConfig:
                 {"source_path": "g/a", "dest_path": "h/a"},
             ]
         )
-        with pytest.raises(ConfigError, match="Duplicate project name: g__a"):
+        with pytest.raises(ConfigError, match="Duplicate project name.*: g__a, g__a"):
             load_migration_config(self._write(tmp_path, dup_src))
         dup_dst = self._data(
             projects=[

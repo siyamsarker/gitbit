@@ -211,7 +211,9 @@ _REJECTION_PATTERNS = (
 
 # .lfsconfig keys that choose where git-lfs sends LFS traffic (git-lfs-config(5)).
 # `git config --list` prints section and variable names lowercased.
-_LFS_ENDPOINT_KEY_RE = re.compile(r"^(lfs\.(url|pushurl)|remote\..+\.(lfsurl|lfspushurl))$")
+_LFS_ENDPOINT_KEY_RE = re.compile(
+    r"lfs\.(url|pushurl)|remote\..+\.(lfsurl|lfspushurl)"
+)  # fullmatch
 
 # .lfsconfig keys accepted with any value (see "Git LFS safety" above).
 _LFSCONFIG_ALLOWED_KEYS = frozenset(
@@ -731,7 +733,7 @@ def check_lfsconfig(local_dir: str, remote_url: str) -> None:
         key, _, value = entry.partition("\n")
         if key in _LFSCONFIG_ALLOWED_KEYS:
             continue
-        if _LFS_ENDPOINT_KEY_RE.match(key):
+        if _LFS_ENDPOINT_KEY_RE.fullmatch(key):
             if value.strip() in endpoints:
                 continue
             # Only the key is shown: the value may embed credentials.
