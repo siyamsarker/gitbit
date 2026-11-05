@@ -45,14 +45,45 @@ Git LFS safety
 --------------
   git-lfs reads part of its configuration from the .lfsconfig file committed
   at HEAD — also in a bare mirror (proven in tests/test_git_integration.py).
-  Anyone able to push to the source could therefore point lfs.url,
-  lfs.pushurl or remote.<name>.lfsurl at their own server, and LFS objects
-  plus the credentials sent with them would go there. Before every LFS
-  command, check_lfsconfig() fails with UnsafeLfsConfigError if one of those
-  keys names a host other than the remote's. Every LFS command also runs with
-  lfs.allowincompletepush=false and lfs.skipdownloaderrors=false forced via
-  GIT_CONFIG_* (command scope beats .lfsconfig), so a committed file cannot
-  make a push or fetch silently skip missing objects.
+  Anyone able to push to the source could therefore point LFS at their own
+  server (lfs.url, ...), make transfers incomplete, or change how
+  credentials are sent. Two independent controls:
+
+  1. Forced settings (lfs_env). Every LFS command runs with these
+     GIT_CONFIG_* entries. git-lfs reads everything `git config -l` lists
+     (environment entries included) and "Settings from Git configuration
+     files override the .lfsconfig file" — see
+     https://github.com/git-lfs/git-lfs/blob/main/docs/man/git-lfs-config.adoc
+     (also proven with real git-lfs in the tests):
+       lfs.url, lfs.pushurl, remote.origin.lfsurl, remote.origin.lfspushurl
+           = lfs_endpoint(remote URL), the endpoint git-lfs server discovery
+           derives (https://github.com/git-lfs/git-lfs/blob/main/docs/api/
+           server-discovery.md): '<url without trailing / and .git>.git/info/lfs'
+           for http(s); the remote URL itself for ssh:// and scp-like remotes
+           (git-lfs then keeps using ssh git-lfs-authenticate discovery — an
+           https lfs.url would silently drop it); file://<absolute path> for
+           local paths and the file:// URL itself for file:// remotes.
+       lfs.fetchinclude = lfs.fetchexclude = ""   (fetch everything)
+       lfs.allowincompletepush = lfs.skipdownloaderrors = false
+
+  2. Fail-closed .lfsconfig allowlist (check_lfsconfig). Before every LFS
+     command the keys of HEAD:.lfsconfig are read; any key outside this list
+     raises UnsafeLfsConfigError. The list is the subset of the keys git-lfs
+     honours from .lfsconfig (git-lfs-config(5), "LFSCONFIG" section) that is
+     harmless for a mirror:
+       lfs.fetchinclude, lfs.fetchexclude, lfs.allowincompletepush,
+       lfs.skipdownloaderrors   — allowed because they are forced (1),
+       lfs.locksverify          — only controls the lock check of git-lfs's
+                                  pre-push hook, which mirrors never install,
+       lfs.url, lfs.pushurl, remote.<name>.lfsurl, remote.<name>.lfspushurl
+                                — only when the value equals the forced
+                                  endpoint or the server-discovery https
+                                  endpoint of the remote (exact string).
+     Rejected: lfs.<url>.access (changes how credentials are sent),
+     lfs.gitprotocol (not documented, so not verified harmless), and every
+     other key — e.g. lfs.standalonetransferagent, lfs.customtransfer.*,
+     lfs.extension.* (run programs; git-lfs ignores them in .lfsconfig, but
+     their presence is suspicious) and url.*.insteadof.
 
 Public API (called by sync.py / verify.py)
 -------------------------------------------
@@ -61,8 +92,9 @@ Public API (called by sync.py / verify.py)
   fetch_mirror()       — git fetch --prune origin '+refs/*:refs/*'
   push_mirror()        — git push --prune '+refs/*:refs/*' minus excluded refs
   ensure_lfs()         — require git-lfs
-  check_lfsconfig()    — refuse a committed .lfsconfig pointing at another host
-  lfs_env()            — environment with LFS safety settings forced
+  check_lfsconfig()    — refuse a committed .lfsconfig with disallowed keys
+  lfs_endpoint()       — the LFS endpoint gitbit forces for a remote
+  lfs_env()            — environment with LFS endpoint and safety settings forced
   lfs_fetch_all()      — git lfs fetch --all origin
   lfs_push_all()       — git lfs push --all <dest>
   uses_lfs()           — detect LFS filters at branch/tag tips
@@ -153,8 +185,21 @@ _REJECTION_PATTERNS = (
 # `git config --list` prints section and variable names lowercased.
 _LFS_ENDPOINT_KEY_RE = re.compile(r"^(lfs\.(url|pushurl)|remote\..+\.(lfsurl|lfspushurl))$")
 
-# Forced for every LFS command (see "Git LFS safety" above).
+# .lfsconfig keys accepted with any value (see "Git LFS safety" above).
+_LFSCONFIG_ALLOWED_KEYS = frozenset(
+    {
+        "lfs.fetchinclude",
+        "lfs.fetchexclude",
+        "lfs.allowincompletepush",
+        "lfs.skipdownloaderrors",
+        "lfs.locksverify",
+    }
+)
+
+# Forced for every LFS command, after the endpoint keys (see "Git LFS safety").
 _LFS_SAFETY_CONFIG = (
+    ("lfs.fetchinclude", ""),
+    ("lfs.fetchexclude", ""),
     ("lfs.allowincompletepush", "false"),
     ("lfs.skipdownloaderrors", "false"),
 )
@@ -514,36 +559,66 @@ def push_mirror(
     )
 
 
-def _remote_host(url: str) -> Optional[str]:
-    """Return the lowercased hostname of a git remote URL, or None for a local path.
+def lfs_endpoint(remote_url: str) -> str:
+    """Return the LFS endpoint gitbit forces as lfs.url for a remote (see module docstring).
 
-    Handles scheme URLs (https://, ssh://, file://) and scp-like
-    '[user@]host:path' remotes, using git's rule that a colon before the first
-    slash means scp-like.
+    http(s): server discovery's '<url>.git/info/lfs' ('.git' and a trailing
+    '/' are not doubled). ssh:// and scp-like: the remote URL itself, so
+    git-lfs keeps its ssh git-lfs-authenticate discovery. file://: the URL
+    itself. A local path: file://<absolute path> (proven to work with git-lfs;
+    '<path>/info/lfs' does not).
     """
-    if "://" in url:
-        return urlsplit(url).hostname or None
-    m = _SCP_LIKE_RE.match(url)
-    return m.group(1).lower() if m else None
+    if "://" in remote_url:
+        scheme = urlsplit(remote_url).scheme.lower()
+        if scheme in ("http", "https"):
+            base = remote_url.rstrip("/")
+            base = base[: -len(".git")] if base.endswith(".git") else base
+            return f"{base}.git/info/lfs"
+        return remote_url  # ssh://, git+ssh://, file://
+    if _SCP_LIKE_RE.match(remote_url):
+        return remote_url
+    return Path(os.path.abspath(remote_url)).as_uri()
+
+
+def _discovery_endpoint(remote_url: str) -> Optional[str]:
+    """The https endpoint server discovery derives for an http(s)/ssh remote, else None.
+
+    ssh://[user@]host[:port]/path and [user@]host:path map to
+    https://host/path.git/info/lfs (port and user dropped, as git-lfs does).
+    """
+    if "://" in remote_url:
+        parts = urlsplit(remote_url)
+        scheme = parts.scheme.lower()
+        if scheme in ("http", "https"):
+            return lfs_endpoint(remote_url)
+        if scheme != "ssh" or not parts.hostname:
+            return None
+        host, path = parts.hostname, parts.path
+    else:
+        m = _SCP_LIKE_RE.match(remote_url)
+        if not m:
+            return None
+        host, path = m.group(1), remote_url[m.end() :]
+    path = path.strip("/")
+    path = path[: -len(".git")] if path.endswith(".git") else path
+    return f"https://{host}/{path}.git/info/lfs"
 
 
 def check_lfsconfig(local_dir: str, remote_url: str) -> None:
-    """Refuse a committed .lfsconfig that sends LFS traffic to another host.
+    """Refuse a committed .lfsconfig with any key outside the allowlist.
 
-    Reads HEAD:.lfsconfig (git config --blob, works in a bare mirror) and
-    compares the host of lfs.url, lfs.pushurl and remote.*.lfsurl /
-    remote.*.lfspushurl with the remote's host. Only the hostname is compared
-    (case-insensitively): an SSH remote legitimately uses an https:// LFS
-    endpoint on the same host, possibly on another port.
+    Reads HEAD:.lfsconfig (git config --blob, works in a bare mirror). Keys
+    in _LFSCONFIG_ALLOWED_KEYS pass; endpoint keys pass only when their value
+    equals lfs_endpoint(remote_url) or the server-discovery https endpoint;
+    everything else fails. See "Git LFS safety" in the module docstring.
 
     Args:
         local_dir:  The local bare mirror.
         remote_url: URL of the remote the LFS command talks to.
 
     Raises:
-        UnsafeLfsConfigError: If an endpoint names another host (or none,
-                              e.g. a local path, for a remote that has one),
-                              or the file cannot be parsed.
+        UnsafeLfsConfigError: For a disallowed key or endpoint value, or a
+                              file that cannot be parsed.
     """
     found = _run_command(
         ["git", "rev-parse", "--verify", "--quiet", "HEAD:.lfsconfig"],
@@ -563,29 +638,36 @@ def check_lfsconfig(local_dir: str, remote_url: str) -> None:
         raise UnsafeLfsConfigError(
             f"cannot read the repository's .lfsconfig: {redact(listed.stderr.strip())}"
         )
-    expected = _remote_host(remote_url)
-    for entry in listed.stdout.split("\0"):
+    endpoints = {lfs_endpoint(remote_url), _discovery_endpoint(remote_url)}
+    for entry in filter(None, listed.stdout.split("\0")):
         key, _, value = entry.partition("\n")
-        if not _LFS_ENDPOINT_KEY_RE.match(key):
+        if key in _LFSCONFIG_ALLOWED_KEYS:
             continue
-        host = _remote_host(value.strip())
-        if host != expected:
-            # Only the key and host are shown: the value may embed credentials.
-            raise UnsafeLfsConfigError(
-                f"the repository's .lfsconfig (at HEAD) sets {key} to host "
-                f"'{host or 'none (local path)'}', but the remote's host is "
-                f"'{expected or 'none (local path)'}'; Git LFS objects and credentials would "
-                "go to another server. Fix or remove .lfsconfig in the source repository"
-            )
+        if _LFS_ENDPOINT_KEY_RE.match(key):
+            if value.strip() in endpoints:
+                continue
+            # Only the key is shown: the value may embed credentials.
+            reason = f"sets {key} to an endpoint other than the remote's own LFS endpoint"
+        else:
+            reason = f"sets {key}, which gitbit does not allow in .lfsconfig"
+        raise UnsafeLfsConfigError(
+            f"the repository's .lfsconfig (at HEAD) {reason}; it could redirect or weaken "
+            "Git LFS transfers. Fix or remove .lfsconfig in the source repository"
+        )
 
 
-def lfs_env(env: dict[str, str]) -> dict[str, str]:
-    """Return a copy of env with the LFS safety settings forced via GIT_CONFIG_*.
+def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
+    """Return a copy of env with gitbit's LFS settings forced via GIT_CONFIG_*.
 
-    lfs.allowincompletepush=false and lfs.skipdownloaderrors=false take
-    precedence over a committed .lfsconfig (and every git config file).
+    The LFS endpoint keys are pinned to lfs_endpoint(remote_url), include and
+    exclude filters are cleared, and incomplete pushes / skipped downloads are
+    disabled. These take precedence over a committed .lfsconfig and over the
+    mirror's own git config files.
     """
     forced = dict(env)
+    endpoint = lfs_endpoint(remote_url)
+    for key in ("lfs.url", "lfs.pushurl", "remote.origin.lfsurl", "remote.origin.lfspushurl"):
+        add_git_config(forced, key, endpoint)
     for key, value in _LFS_SAFETY_CONFIG:
         add_git_config(forced, key, value)
     return forced
@@ -606,15 +688,15 @@ def lfs_fetch_all(
 
     Args:
         local_dir: The local bare mirror.
-        src_url:   The source URL (remote 'origin'); .lfsconfig endpoints must
-                   be on its host.
-        env:       Environment for git (LFS safety settings are added).
+        src_url:   The source URL (remote 'origin'); the LFS endpoint is forced
+                   to lfs_endpoint(src_url).
+        env:       Environment for git (lfs_env() settings are added).
         timeout:   Seconds allowed for the command.
         dry_run:   Log instead of running (the .lfsconfig check is skipped).
 
     Raises:
         PrerequisiteError:    If git-lfs is not installed.
-        UnsafeLfsConfigError: If .lfsconfig points LFS at another host.
+        UnsafeLfsConfigError: If .lfsconfig has a disallowed key or endpoint.
         AuthError:            If git reports an authentication failure.
         GitOperationError:    If the LFS fetch fails after all retry attempts.
     """
@@ -624,7 +706,7 @@ def lfs_fetch_all(
     _retryable_run(
         ["git", "lfs", "fetch", "--all", "origin"],
         cwd=local_dir,
-        env=lfs_env(env),
+        env=lfs_env(env, src_url),
         timeout=timeout,
         dry_run=dry_run,
     )
@@ -648,7 +730,7 @@ def lfs_push_all(
 
     Raises:
         PrerequisiteError:    If git-lfs is not installed.
-        UnsafeLfsConfigError: If .lfsconfig points LFS at another host.
+        UnsafeLfsConfigError: If .lfsconfig has a disallowed key or endpoint.
         AuthError:            If git reports an authentication failure.
         GitOperationError:    If the LFS push fails after all retry attempts
                               (including objects missing locally).
@@ -659,7 +741,7 @@ def lfs_push_all(
     _retryable_run(
         ["git", "lfs", "push", "--all", dest_url],
         cwd=local_dir,
-        env=lfs_env(env),
+        env=lfs_env(env, dest_url),
         timeout=timeout,
         dry_run=dry_run,
     )

@@ -18,7 +18,7 @@ from gitbit.exceptions import (
 )
 from gitbit.git_ops import (
     PARTIAL_SUFFIX,
-    _remote_host,
+    _discovery_endpoint,
     _run_command,
     check_disk_space,
     clone_mirror,
@@ -27,6 +27,8 @@ from gitbit.git_ops import (
     gc_mirror,
     git_version,
     lfs_available,
+    lfs_endpoint,
+    lfs_env,
     lfs_fetch_all,
     lfs_push_all,
     push_mirror,
@@ -371,10 +373,7 @@ class TestLfs:
         assert mock_run.call_args[0][0] == ["git", "lfs", "fetch", "--all", "origin"]
         env = mock_run.call_args.kwargs["env"]
         assert env["A"] == "1"
-        assert _git_config(env) == [
-            ("lfs.allowincompletepush", "false"),
-            ("lfs.skipdownloaderrors", "false"),
-        ]
+        assert ("lfs.url", "https://gitlab.example.com/g/p.git/info/lfs") in _git_config(env)
 
     def test_dry_run_skips_lfsconfig_check(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
@@ -384,20 +383,49 @@ class TestLfs:
         check.assert_not_called()
 
     @pytest.mark.parametrize(
-        "url, host",
+        "url, endpoint",
         [
-            ("https://User@GitLab.Example.com:8443/g/p.git", "gitlab.example.com"),
-            ("ssh://git@gitlab.example.com:2222/g/p.git", "gitlab.example.com"),
-            ("git@GitLab.example.com:g/p.git", "gitlab.example.com"),
-            ("gitlab.example.com:g/p.git", "gitlab.example.com"),
-            ("/srv/git/p.git", None),
-            ("./relative/p.git", None),
-            ("file:///srv/git/p.git", None),
-            ("C:/repos/p.git", "c"),  # scp-like by git's rules too; never matches a real host
+            ("https://h.example.com/g/p.git", "https://h.example.com/g/p.git/info/lfs"),
+            ("https://h.example.com/g/p", "https://h.example.com/g/p.git/info/lfs"),
+            ("https://h.example.com/g/p/", "https://h.example.com/g/p.git/info/lfs"),
+            ("http://h.example.com:8080/g/p.git", "http://h.example.com:8080/g/p.git/info/lfs"),
+            ("git@h.example.com:g/p.git", "git@h.example.com:g/p.git"),
+            ("ssh://git@h.example.com:2222/g/p.git", "ssh://git@h.example.com:2222/g/p.git"),
+            ("file:///srv/git/p.git", "file:///srv/git/p.git"),
+            ("/srv/git/p.git", "file:///srv/git/p.git"),
         ],
     )
-    def test_remote_host(self, url: str, host) -> None:
-        assert _remote_host(url) == host
+    def test_lfs_endpoint(self, url: str, endpoint: str) -> None:
+        assert lfs_endpoint(url) == endpoint
+
+    @pytest.mark.parametrize(
+        "url, endpoint",
+        [
+            ("https://h.example.com/g/p", "https://h.example.com/g/p.git/info/lfs"),
+            ("git@h.example.com:g/p.git", "https://h.example.com/g/p.git/info/lfs"),
+            ("ssh://git@h.example.com:2222/g/p", "https://h.example.com/g/p.git/info/lfs"),
+            ("git+ssh://h.example.com/g/p.git", None),
+            ("file:///srv/git/p.git", None),
+            ("/srv/git/p.git", None),
+        ],
+    )
+    def test_discovery_endpoint(self, url: str, endpoint) -> None:
+        assert _discovery_endpoint(url) == endpoint
+
+    def test_lfs_env_forces_endpoint_and_safety_keys(self) -> None:
+        env = lfs_env({"A": "1"}, "https://h.example.com/g/p.git")
+        ep = "https://h.example.com/g/p.git/info/lfs"
+        assert env["A"] == "1"
+        assert _git_config(env) == [
+            ("lfs.url", ep),
+            ("lfs.pushurl", ep),
+            ("remote.origin.lfsurl", ep),
+            ("remote.origin.lfspushurl", ep),
+            ("lfs.fetchinclude", ""),
+            ("lfs.fetchexclude", ""),
+            ("lfs.allowincompletepush", "false"),
+            ("lfs.skipdownloaderrors", "false"),
+        ]
 
     def test_push_all_to_dest(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)

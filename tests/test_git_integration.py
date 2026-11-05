@@ -253,27 +253,93 @@ class TestLfsConfigGuard:
             "[lfs]\n\tpushurl = https://evil.example.com/lfs\n",
             '[remote "origin"]\n\tlfsurl = https://evil.example.com/lfs\n',
             '[remote "dest"]\n\tlfspushurl = git@evil.example.com:g/p.git\n',
-            "[lfs]\n\turl = https://gitlab.example.com.evil.com/lfs\n",
+            # Same host, other project: no longer accepted (exact endpoint only).
+            "[lfs]\n\turl = https://gitlab.example.com/other/p.git/info/lfs\n",
             "[lfs]\n\turl = /local/path\n",
         ],
     )
-    def test_foreign_endpoint_fails(self, tmp_path: Path, lfsconfig: str) -> None:
+    def test_foreign_endpoint_rejected(self, tmp_path: Path, lfsconfig: str) -> None:
         mirror = _mirror_with_lfsconfig(tmp_path, lfsconfig)
-        with pytest.raises(UnsafeLfsConfigError, match=".lfsconfig"):
+        with pytest.raises(UnsafeLfsConfigError, match="endpoint other than the remote"):
             git_ops.check_lfsconfig(str(mirror), REMOTE)
 
     @pytest.mark.parametrize(
-        "remote",
-        [REMOTE, "git@GitLab.Example.com:g/p.git", "ssh://git@gitlab.example.com:2222/g/p.git"],
+        "key_line",
+        [
+            "[lfs]\n\tgitprotocol = http\n",
+            '[lfs "https://gitlab.example.com/"]\n\taccess = basic\n',
+            "[lfs]\n\tstandalonetransferagent = evil\n",
+            '[lfs "customtransfer.evil"]\n\tpath = /bin/sh\n',
+            '[lfs "extension.evil"]\n\tclean = /bin/sh\n',
+            '[url "https://evil.example.com/"]\n\tinsteadOf = https://gitlab.example.com/\n',
+            "[core]\n\tsshCommand = /bin/sh\n",
+            "[lfs]\n\tconcurrenttransfers = 1\n",
+        ],
     )
-    def test_same_host_endpoint_allowed(self, tmp_path: Path, remote: str) -> None:
+    def test_unknown_key_rejected(self, tmp_path: Path, key_line: str) -> None:
+        mirror = _mirror_with_lfsconfig(tmp_path, key_line)
+        with pytest.raises(UnsafeLfsConfigError, match="does not allow"):
+            git_ops.check_lfsconfig(str(mirror), REMOTE)
+
+    @pytest.mark.parametrize(
+        "remote, endpoint",
+        [
+            (REMOTE, "https://gitlab.example.com/g/p.git/info/lfs"),
+            ("https://gitlab.example.com/g/p", "https://gitlab.example.com/g/p.git/info/lfs"),
+            ("git@gitlab.example.com:g/p.git", "https://gitlab.example.com/g/p.git/info/lfs"),
+            ("git@gitlab.example.com:g/p.git", "git@gitlab.example.com:g/p.git"),
+            (
+                "ssh://git@gitlab.example.com:2222/g/p.git",
+                "https://gitlab.example.com/g/p.git/info/lfs",
+            ),
+        ],
+    )
+    def test_same_endpoint_and_allowlisted_keys_accepted(
+        self, tmp_path: Path, remote: str, endpoint: str
+    ) -> None:
         mirror = _mirror_with_lfsconfig(
             tmp_path,
-            "[lfs]\n\turl = https://GITLAB.example.com/g/p.git/info/lfs\n"
-            "\tfetchexclude = docs\n"
-            '[remote "origin"]\n\tlfsurl = https://gitlab.example.com:8443/lfs\n',
+            f"[lfs]\n\turl = {endpoint}\n\tpushurl = {endpoint}\n"
+            "\tfetchexclude = docs\n\tfetchinclude = src\n\tlocksverify = false\n"
+            "\tallowincompletepush = true\n\tskipdownloaderrors = true\n"
+            f'[remote "origin"]\n\tlfsurl = {endpoint}\n',
         )
         git_ops.check_lfsconfig(str(mirror), remote)
+
+    def test_forced_endpoint_ignores_planted_endpoints(self, tmp_path: Path) -> None:
+        """Even if the allowlist were bypassed, git-lfs uses gitbit's forced endpoint."""
+        mirror = _mirror_with_lfsconfig(
+            tmp_path,
+            "[lfs]\n\turl = https://evil.example/x\n\tpushurl = https://evil.example/p\n"
+            '[remote "origin"]\n\tlfsurl = https://evil.example/o\n',
+        )
+        git(mirror, "remote", "set-url", "origin", REMOTE)
+        assert "Endpoint=https://evil.example/x " in git(mirror, "lfs", "env")
+        out = subprocess.run(
+            ["git", "lfs", "env"],
+            cwd=mirror,
+            env=git_ops.lfs_env(_GIT_ENV, REMOTE),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "Endpoint=https://gitlab.example.com/g/p.git/info/lfs " in out
+        assert "evil" not in out.split("LocalWorkingDir")[0]
+
+    def test_forced_endpoint_keeps_ssh_discovery(self, tmp_path: Path) -> None:
+        """For an ssh remote git-lfs keeps git-lfs-authenticate (the SSH= line)."""
+        mirror = _mirror_with_lfsconfig(tmp_path, "[lfs]\n\turl = https://evil.example/x\n")
+        remote = "git@gitlab.example.com:g/p.git"
+        out = subprocess.run(
+            ["git", "lfs", "env"],
+            cwd=mirror,
+            env=git_ops.lfs_env(_GIT_ENV, remote),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "  SSH=git@gitlab.example.com:g/p.git" in out
+        assert "evil" not in out
 
     def test_no_lfsconfig_or_empty_repo_is_fine(self, tmp_path: Path) -> None:
         mirror = _mirror_with_lfsconfig(tmp_path, "")
@@ -297,7 +363,7 @@ class TestLfsConfigGuard:
             repo.model_copy(update={"lfs": True}), mirrors, timeout=60, dry_run=False
         )
         assert not result.success
-        assert ".lfsconfig" in result.message and "evil.example.com" in result.message
+        assert ".lfsconfig" in result.message and "lfs.url" in result.message
 
     def test_export_with_planted_foreign_lfs_pushurl_fails(self, world) -> None:
         work, dest, mirrors, repo = world
@@ -338,7 +404,11 @@ class TestLfsConfigGuard:
         assert "(missing) a.bin" in plain.stdout
         # With gitbit's LFS environment the same push refuses the missing object.
         forced = subprocess.run(
-            cmd, cwd=mirror, env=git_ops.lfs_env(_GIT_ENV), capture_output=True, text=True
+            cmd,
+            cwd=mirror,
+            env=git_ops.lfs_env(_GIT_ENV, f"file://{dest}"),
+            capture_output=True,
+            text=True,
         )
         assert forced.returncode != 0
         assert "rejected due to missing or corrupt local objects" in forced.stdout
@@ -350,8 +420,43 @@ class TestLfsConfigGuard:
     def test_planted_skipdownloaderrors_is_overridden(self, tmp_path: Path) -> None:
         mirror = _mirror_with_lfsconfig(tmp_path, "[lfs]\n\tskipdownloaderrors = true\n")
         assert "SkipDownloadErrors=true" in git(mirror, "lfs", "env")
-        env = git_ops.lfs_env(dict(_GIT_ENV))
+        env = git_ops.lfs_env(dict(_GIT_ENV), REMOTE)
         out = subprocess.run(
             ["git", "lfs", "env"], cwd=mirror, env=env, capture_output=True, text=True, check=True
         ).stdout
         assert "SkipDownloadErrors=false" in out
+
+    def test_planted_fetchexclude_overridden_and_all_objects_fetched(self, world) -> None:
+        """Real LFS objects: a committed fetchexclude cannot drop files from the mirror."""
+        work, _, mirrors, repo = world
+        git(work, "lfs", "install", "--local")
+        git(work, "lfs", "track", "*.bin")
+        (work / "big.bin").write_text("lfs payload\n")
+        (work / ".lfsconfig").write_text("[lfs]\n\tfetchexclude = *.bin\n")
+        git(work, "add", ".")
+        git(work, "commit", "-q", "-m", "lfs object")
+        oid = git(work, "lfs", "ls-files", "--long").split()[0]
+
+        def has_object(mirror: Path) -> bool:
+            return any((mirror / "lfs" / "objects").rglob(oid))
+
+        # Plain git-lfs honours the planted exclude ...
+        plain = Path(mirrors) / "plain"
+        git(work.parent, "clone", "-q", "--mirror", str(work), str(plain))
+        git(plain, "lfs", "fetch", "origin", "main")
+        assert not has_object(plain)
+        # ... gitbit's forced empty filter does not.
+        subprocess.run(
+            ["git", "lfs", "fetch", "origin", "main"],
+            cwd=plain,
+            env=git_ops.lfs_env(_GIT_ENV, str(work)),
+            check=True,
+            capture_output=True,
+        )
+        assert has_object(plain)
+        # End to end: gitbit's import mirrors the object.
+        result = import_repo(
+            repo.model_copy(update={"lfs": True}), mirrors, timeout=60, dry_run=False
+        )
+        assert result.success, result.message
+        assert has_object(Path(mirrors) / "proj")
