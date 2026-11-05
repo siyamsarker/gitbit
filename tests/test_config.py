@@ -233,6 +233,44 @@ class TestValidateConfig:
         )
         assert validate_config(self._cfg(tmp_path, repos=[repo])) == []
 
+    def test_untrusted_known_hosts_file_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        known.chmod(0o666)
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", known_hosts_file=str(known)),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert {(i.severity, i.field) for i in issues} == {
+            ("error", "source_auth.known_hosts_file"),
+            ("error", "dest_auth.known_hosts_file"),
+        }
+        assert "group- or world-writable" in issues[0].message
+
+    def test_explicit_accept_new_with_known_hosts_file_warns(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            dest_auth=AuthConfig(
+                type="ssh", known_hosts_file=str(known), ssh_host_key_policy="accept-new"
+            ),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert [(i.severity, i.field) for i in issues] == [
+            ("warning", "dest_auth.ssh_host_key_policy")
+        ]
+        assert "weakens" in issues[0].message
+
     def test_existing_ssh_key_file_passes(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig
 

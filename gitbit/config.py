@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
@@ -111,12 +112,17 @@ class AuthConfig(BaseModel):
                      certificate (internal CA / self-signed). TLS verification
                      is never disabled. ~ and $ENVVAR are expanded.
         ssh_host_key_policy: ssh StrictHostKeyChecking value. 'accept-new'
-                     (default) trusts a host key the first time it is seen
-                     and rejects changed keys; 'yes' accepts only keys that
-                     are already known (pre-seed known_hosts_file).
+                     trusts a host key the first time it is seen and rejects
+                     changed keys; 'yes' accepts only keys that are already
+                     known (pre-seed known_hosts_file). When not set, it is
+                     'yes' if known_hosts_file is set, else 'accept-new'
+                     (see effective_host_key_policy).
         known_hosts_file: Path of the known_hosts file ssh uses instead of
-                     ~/.ssh/known_hosts. ~ and $ENVVAR are expanded;
-                     validate_config() reports a missing file as an error.
+                     ~/.ssh/known_hosts. ~ and $ENVVAR are expanded. It must
+                     be a regular file owned by the current user or root and
+                     not group/world-writable (known_hosts_problem());
+                     validate_config() reports violations as errors and
+                     auth.build_auth_env() refuses to run with them.
     """
 
     type: Literal["ssh", "https"]
@@ -139,6 +145,17 @@ class AuthConfig(BaseModel):
         if v:
             return os.path.expandvars(os.path.expanduser(v))
         return v
+
+    @property
+    def effective_host_key_policy(self) -> Literal["accept-new", "yes"]:
+        """The StrictHostKeyChecking value to use.
+
+        A pinned known_hosts_file means "trust only these keys", so unless
+        ssh_host_key_policy was set explicitly it defaults to 'yes' then.
+        """
+        if self.known_hosts_file and "ssh_host_key_policy" not in self.model_fields_set:
+            return "yes"
+        return self.ssh_host_key_policy
 
 
 class RepoConfig(BaseModel):
@@ -355,7 +372,9 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
       4. SSH key file exists (error): If a repo specifies a private_key path,
          that file must exist on disk. A missing key file causes an immediate
          AuthError at sync time. Likewise a configured known_hosts_file
-         must exist (otherwise ssh would treat every host as unknown).
+         must pass known_hosts_problem() (exists, regular file, owned by
+         the user or root, not group/world-writable); an explicit
+         'accept-new' policy next to it is a warning (weakened pinning).
       Checks 3 and 4 run for both the source and the destination auth.
       5. Credentials embedded in a source/dest URL (error): they would be
          stored in the mirror's .git/config and appear in logs.
@@ -473,19 +492,70 @@ def _check_auth(
                 repo=repo_name,
             )
         ]
-    if auth.known_hosts_file and not Path(auth.known_hosts_file).is_file():
-        # ssh treats a missing UserKnownHostsFile as "no keys known": with
-        # policy 'yes' every connection fails, with 'accept-new' it would
-        # silently start trusting first-seen keys again.
-        return [
-            ValidationIssue(
-                field=f"{field_name}.known_hosts_file",
-                message=f"SSH known_hosts file not found: {auth.known_hosts_file}",
-                severity="error",
-                repo=repo_name,
-            )
-        ]
+    if auth.known_hosts_file:
+        # A missing file would make ssh treat every host as unknown; a file
+        # others can write could be filled with an attacker's host key.
+        problem = known_hosts_problem(auth.known_hosts_file)
+        if problem:
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.known_hosts_file",
+                    message=problem,
+                    severity="error",
+                    repo=repo_name,
+                )
+            ]
+        if auth.effective_host_key_policy == "accept-new":
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.ssh_host_key_policy",
+                    message=(
+                        "ssh_host_key_policy 'accept-new' with a known_hosts_file weakens "
+                        "pinning: hosts missing from the file are trusted on first use and "
+                        "added to it. Remove the setting (pinned files default to 'yes')"
+                    ),
+                    severity="warning",
+                    repo=repo_name,
+                )
+            ]
     return []
+
+
+def known_hosts_problem(path: str) -> Optional[str]:
+    """Return why `path` cannot be trusted as an SSH known_hosts file, or None if it can.
+
+    Symlinks are resolved first. The file must be an existing regular file
+    owned by the current user or root and not writable by group or others;
+    its directory must not be writable by group or others unless it has the
+    sticky bit (like /tmp, where others cannot replace the file).
+
+    Args:
+        path: The configured (already ~/$VAR-expanded) known_hosts_file.
+
+    Returns:
+        A human-readable reason, or None when the file is acceptable.
+    """
+    try:
+        real = Path(path).resolve(strict=True)
+        st = real.stat()
+        parent = real.parent.stat()
+    except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
+        return f"SSH known_hosts file not found: {path}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"SSH known_hosts file is not a regular file: {path}"
+    if st.st_uid not in (os.getuid(), 0):
+        return (
+            f"SSH known_hosts file {path} is owned by uid {st.st_uid}, "
+            "not by the current user or root"
+        )
+    if st.st_mode & 0o022:
+        return f"SSH known_hosts file {path} is group- or world-writable; run chmod go-w on it"
+    if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:
+        return (
+            f"directory {real.parent} of SSH known_hosts file {path} is group- or "
+            "world-writable (others could replace the file)"
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------

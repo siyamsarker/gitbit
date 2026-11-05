@@ -34,7 +34,7 @@ class TestBuildAuthEnv:
         auth = AuthConfig(type="ssh", private_key="/home/user/.ssh/id_ed25519")
         result = build_auth_env(auth, {"PATH": "/usr/bin"})
         cmd = result["GIT_SSH_COMMAND"]
-        assert cmd.startswith("ssh -i /home/user/.ssh/id_ed25519 ")
+        assert " -i /home/user/.ssh/id_ed25519 " in cmd
         assert "IdentitiesOnly=yes" in cmd
         assert "StrictHostKeyChecking=accept-new" in cmd
         assert "BatchMode=yes" in cmd
@@ -46,9 +46,9 @@ class TestBuildAuthEnv:
 
     def test_ssh_without_private_key_keeps_user_command_in_batch_mode(self) -> None:
         auth = AuthConfig(type="ssh", private_key=None)
-        result = build_auth_env(auth, {"GIT_SSH_COMMAND": "ssh -p 2222"})
-        assert result["GIT_SSH_COMMAND"].startswith("ssh -p 2222 ")
-        assert "BatchMode=yes" in result["GIT_SSH_COMMAND"]
+        cmd = build_auth_env(auth, {"GIT_SSH_COMMAND": "ssh -p 2222"})["GIT_SSH_COMMAND"]
+        assert cmd.startswith("ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes ")
+        assert cmd.endswith(" -p 2222")
 
     def test_default_host_key_policy_is_accept_new(self) -> None:
         for auth in (None, AuthConfig(type="ssh"), AuthConfig(type="ssh", private_key="/k")):
@@ -56,44 +56,124 @@ class TestBuildAuthEnv:
             assert "-o StrictHostKeyChecking=accept-new" in cmd
             assert "UserKnownHostsFile" not in cmd
 
-    def test_strict_host_key_policy_and_known_hosts_file(self) -> None:
+    def test_strict_host_key_policy_and_known_hosts_file(self, tmp_path) -> None:
+        known = tmp_path / "known hosts"
+        known.write_text("")
         auth = AuthConfig(
             type="ssh",
             private_key="/k",
             ssh_host_key_policy="yes",
-            known_hosts_file="/etc/gitbit/known hosts",
+            known_hosts_file=str(known),
         )
-        cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
-        assert "-o StrictHostKeyChecking=yes" in cmd
-        assert "accept-new" not in cmd
-        assert "-o UserKnownHostsFile='/etc/gitbit/known hosts'" in cmd
-        assert shlex.split(cmd)[-1] == "BatchMode=yes"
+        argv = shlex.split(build_auth_env(auth, {})["GIT_SSH_COMMAND"])
+        assert argv == [
+            "ssh",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            f"UserKnownHostsFile={known}",
+            "-o",
+            "BatchMode=yes",
+            "-i",
+            "/k",
+            "-o",
+            "IdentitiesOnly=yes",
+        ]
 
-    def test_real_ssh_parses_generated_command(self) -> None:
-        """`ssh -G` prints the effective options without connecting anywhere."""
-        auth = AuthConfig(
-            type="ssh",
-            private_key="/keys/id key",
-            ssh_host_key_policy="yes",
-            known_hosts_file="/etc/known hosts",
+    def test_known_hosts_file_implies_strict_policy(self, tmp_path) -> None:
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        pinned = AuthConfig(type="ssh", known_hosts_file=str(known))
+        assert pinned.effective_host_key_policy == "yes"
+        assert "-o StrictHostKeyChecking=yes" in build_auth_env(pinned, {})["GIT_SSH_COMMAND"]
+        explicit = AuthConfig(
+            type="ssh", known_hosts_file=str(known), ssh_host_key_policy="accept-new"
         )
-        cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
+        assert explicit.effective_host_key_policy == "accept-new"
+        assert "accept-new" in build_auth_env(explicit, {})["GIT_SSH_COMMAND"]
+        assert AuthConfig(type="ssh").effective_host_key_policy == "accept-new"
+
+    def test_gitbit_options_come_before_inherited_ones(self, tmp_path, caplog) -> None:
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        auth = AuthConfig(type="ssh", known_hosts_file=str(known))
+        inherited = (
+            "ssh -o StrictHostKeyChecking=no -oUserKnownHostsFile=/dev/null "
+            "-o 'BatchMode no' -p 2222"
+        )
+        with caplog.at_level("WARNING", logger="gitbit.auth"):
+            cmd = build_auth_env(auth, {"GIT_SSH_COMMAND": inherited})["GIT_SSH_COMMAND"]
+        argv = shlex.split(cmd)
+        assert argv[:7] == [
+            "ssh",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            f"UserKnownHostsFile={known}",
+            "-o",
+            "BatchMode=yes",
+        ]
+        assert argv[7:] == shlex.split(inherited)[1:]
+        warned = caplog.text
+        for option in ("StrictHostKeyChecking", "UserKnownHostsFile", "BatchMode"):
+            assert option in warned
+        assert "takes precedence" in warned
+
+    def test_real_ssh_uses_gitbit_values_over_inherited_ones(self, tmp_path) -> None:
+        """`ssh -G` prints the effective options without connecting anywhere.
+
+        ssh keeps the FIRST value it sees for an option, so this proves the
+        inherited StrictHostKeyChecking=no / UserKnownHostsFile=/dev/null lose.
+        """
+        known = tmp_path / "known hosts"
+        known.write_text("")
+        auth = AuthConfig(type="ssh", known_hosts_file=str(known))
+        inherited = "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222"
+        cmd = build_auth_env(auth, {"GIT_SSH_COMMAND": inherited})["GIT_SSH_COMMAND"]
         out = subprocess.run(
-            ["sh", "-c", f"{cmd} -G example.invalid"],
+            ["sh", "-c", f"{cmd} -F /dev/null -G example.invalid"],
             capture_output=True,
             text=True,
             check=True,
         ).stdout.splitlines()
         assert "stricthostkeychecking true" in out  # 'yes'
         assert "batchmode yes" in out
-        assert "identitiesonly yes" in out
-        assert any(line.startswith("userknownhostsfile ") and "known hosts" in line for line in out)
+        assert "port 2222" in out  # the user's other options still apply
+        assert f"userknownhostsfile {known}" in out
 
-    def test_known_hosts_file_without_key_keeps_user_command(self) -> None:
-        auth = AuthConfig(type="ssh", ssh_host_key_policy="yes", known_hosts_file="/kh")
-        cmd = build_auth_env(auth, {"GIT_SSH_COMMAND": "ssh -p 2222"})["GIT_SSH_COMMAND"]
-        assert cmd.startswith("ssh -p 2222 ")
-        assert "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/kh" in cmd
+    def test_real_ssh_parses_key_command(self, tmp_path) -> None:
+        known = tmp_path / "known hosts"
+        known.write_text("")
+        auth = AuthConfig(
+            type="ssh",
+            private_key="/keys/id key",
+            ssh_host_key_policy="yes",
+            known_hosts_file=str(known),
+        )
+        cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
+        out = subprocess.run(
+            ["sh", "-c", f"{cmd} -F /dev/null -G example.invalid"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert "stricthostkeychecking true" in out
+        assert "batchmode yes" in out
+        assert "identitiesonly yes" in out
+        assert f"userknownhostsfile {known}" in out
+
+    def test_unrelated_user_options_do_not_warn(self, caplog) -> None:
+        with caplog.at_level("WARNING", logger="gitbit.auth"):
+            build_auth_env(None, {"GIT_SSH_COMMAND": "ssh -p 2222 -o ConnectTimeout=5"})
+        assert caplog.text == ""
+
+    def test_empty_inherited_command_uses_ssh(self) -> None:
+        cmd = build_auth_env(None, {"GIT_SSH_COMMAND": "  "})["GIT_SSH_COMMAND"]
+        assert cmd == "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+
+    def test_unparseable_inherited_command_fails_closed(self) -> None:
+        with pytest.raises(AuthError, match="GIT_SSH_COMMAND"):
+            build_auth_env(None, {"GIT_SSH_COMMAND": "ssh -o 'unterminated"})
 
     def test_https_sets_credential_helper_not_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
@@ -166,6 +246,76 @@ class TestBuildAuthEnv:
         ).stdout
         assert "username=oauth2" in out
         assert "password=glpat-e2e-token" in out
+
+
+class TestKnownHostsFileTrust:
+    """build_auth_env refuses a known_hosts file that is missing or could be tampered with."""
+
+    def _auth(self, path) -> AuthConfig:
+        return AuthConfig(type="ssh", known_hosts_file=str(path))
+
+    def _known(self, tmp_path):
+        d = tmp_path / "ssh"
+        d.mkdir(mode=0o700)
+        f = d / "known_hosts"
+        f.write_text("")
+        f.chmod(0o600)
+        return f
+
+    def test_regular_owned_file_accepted(self, tmp_path) -> None:
+        known = self._known(tmp_path)
+        assert "UserKnownHostsFile" in build_auth_env(self._auth(known), {})["GIT_SSH_COMMAND"]
+
+    def test_symlink_to_regular_file_accepted(self, tmp_path) -> None:
+        link = tmp_path / "link"
+        link.symlink_to(self._known(tmp_path))
+        build_auth_env(self._auth(link), {})
+
+    @pytest.mark.parametrize("kind", ["missing", "dangling", "directory"])
+    def test_missing_or_not_a_file_fails_closed(self, tmp_path, kind: str) -> None:
+        target = tmp_path / "known_hosts"
+        if kind == "dangling":
+            target.symlink_to(tmp_path / "nowhere")
+        elif kind == "directory":
+            target.mkdir()
+        with pytest.raises(AuthError, match="known_hosts"):
+            build_auth_env(self._auth(target), {})
+
+    @pytest.mark.parametrize("mode", [0o620, 0o602, 0o666])
+    def test_group_or_world_writable_file_rejected(self, tmp_path, mode: int) -> None:
+        known = self._known(tmp_path)
+        known.chmod(mode)
+        with pytest.raises(AuthError, match="group- or world-writable"):
+            build_auth_env(self._auth(known), {})
+
+    def test_writable_parent_without_sticky_bit_rejected(self, tmp_path) -> None:
+        known = self._known(tmp_path)
+        known.parent.chmod(0o777)
+        try:
+            with pytest.raises(AuthError, match="directory .*writable"):
+                build_auth_env(self._auth(known), {})
+            known.parent.chmod(0o1777)  # sticky, like /tmp: others cannot replace the file
+            build_auth_env(self._auth(known), {})
+        finally:
+            known.parent.chmod(0o700)
+
+    def test_file_owned_by_another_user_rejected(self, tmp_path, monkeypatch) -> None:
+        known = self._known(tmp_path)
+        monkeypatch.setattr("gitbit.config.os.getuid", lambda: known.stat().st_uid + 4242)
+        with pytest.raises(AuthError, match="owned by"):
+            build_auth_env(self._auth(known), {})
+
+    def test_root_owned_file_accepted(self, monkeypatch) -> None:
+        import os
+        from pathlib import Path
+
+        hosts = Path("/etc/hosts").resolve()
+        st = hosts.stat()
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            pytest.skip("needs a root-owned, non-writable /etc/hosts")
+        uid = os.getuid()
+        monkeypatch.setattr("gitbit.config.os.getuid", lambda: uid + 4242)
+        build_auth_env(self._auth(hosts), {})
 
 
 class TestChildEnv:

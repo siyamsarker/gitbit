@@ -35,22 +35,34 @@ SSH authentication
 ------------------
 gitbit sets the GIT_SSH_COMMAND environment variable. The options used are:
 
-  -i <key> -o IdentitiesOnly=yes   (only when private_key is configured)
-      Use exactly this key. Without IdentitiesOnly, keys loaded in an
-      ssh-agent are offered first and could authenticate as a different user.
-
-  -o StrictHostKeyChecking=<auth.ssh_host_key_policy>
+  -o StrictHostKeyChecking=<auth.effective_host_key_policy>
       'accept-new' (default, also used without an auth block) accepts a host
       key the first time it is seen but rejects changed keys, so automated
       pipelines never hit a "yes/no" prompt. 'yes' accepts only keys already
-      in known_hosts — the strict choice for a pre-seeded known_hosts_file.
+      in known_hosts; it is the default when known_hosts_file is set.
 
   -o UserKnownHostsFile=<auth.known_hosts_file>   (only when configured)
       Use this known_hosts file instead of ~/.ssh/known_hosts (shell-quoted).
+      It must pass config.known_hosts_problem() (exists, regular file, owned
+      by the user or root, not group/world-writable) or AuthError is raised:
+      a missing file would silently fall back to trust-on-first-use.
 
   -o BatchMode=yes
       Disables all interactive prompts. If the key fails, git exits immediately
       instead of asking for a passphrase. Always set, even without a key file.
+
+  -i <key> -o IdentitiesOnly=yes   (only when private_key is configured)
+      Use exactly this key. Without IdentitiesOnly, keys loaded in an
+      ssh-agent are offered first and could authenticate as a different user.
+
+ssh keeps the FIRST value it sees for each option, so gitbit's options are
+placed directly after the program name. With a private_key the command is
+`ssh <options> -i <key> ...`; without one, an inherited GIT_SSH_COMMAND is
+split with shlex, gitbit's options are inserted after its first word (the ssh
+program), and the user's remaining arguments follow. An inherited command
+that sets one of these options itself is overridden (with a warning). The
+inherited command must start with the ssh program and is re-quoted, so
+shell syntax in it (variables, pipes) is not interpreted.
 
 HTTPS authentication
 --------------------
@@ -78,14 +90,18 @@ Credential safety
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import shlex
 from typing import Iterable, Optional
 from urllib.parse import urlparse, urlunparse
 
-from .config import AuthConfig
+from .config import AuthConfig, known_hosts_problem
 from .exceptions import AuthError
 from .redact import register_secret
+
+logger = logging.getLogger(__name__)
 
 # Environment variable that carries the HTTPS token to the credential helper.
 TOKEN_ENV_VAR = "GITBIT_GIT_TOKEN"
@@ -147,13 +163,70 @@ _CREDENTIAL_HELPER = (
 )
 
 
-def _ssh_options(auth: AuthConfig | None) -> str:
-    """Return the host-key and batch-mode options appended to every ssh command."""
-    policy = auth.ssh_host_key_policy if auth is not None else "accept-new"
-    opts = f"-o StrictHostKeyChecking={policy}"
+# ssh options gitbit controls; an inherited GIT_SSH_COMMAND setting them is overridden.
+_SSH_ENFORCED_OPTIONS = ("StrictHostKeyChecking", "UserKnownHostsFile", "BatchMode")
+
+
+def _ssh_options(auth: AuthConfig | None) -> list[str]:
+    """Return gitbit's host-key and batch-mode ssh arguments (placed first; see docstring).
+
+    Raises:
+        AuthError: If a configured known_hosts_file is missing or untrusted.
+    """
+    policy = auth.effective_host_key_policy if auth is not None else "accept-new"
+    args = ["-o", f"StrictHostKeyChecking={policy}"]
     if auth is not None and auth.known_hosts_file:
-        opts += f" -o UserKnownHostsFile={shlex.quote(auth.known_hosts_file)}"
-    return f"{opts} -o BatchMode=yes"
+        problem = known_hosts_problem(auth.known_hosts_file)
+        if problem:
+            raise AuthError(problem)
+        args += ["-o", f"UserKnownHostsFile={auth.known_hosts_file}"]
+    return args + ["-o", "BatchMode=yes"]
+
+
+def _ssh_command(auth: AuthConfig | None, inherited: str | None) -> str:
+    """Build GIT_SSH_COMMAND with gitbit's options right after the program name.
+
+    Args:
+        auth:      Auth for the remote, or None.
+        inherited: The GIT_SSH_COMMAND from the base environment, if any.
+                   Ignored when auth has a private_key.
+
+    Returns:
+        A shell-quoted command string (git runs GIT_SSH_COMMAND via the shell).
+
+    Raises:
+        AuthError: If the inherited command cannot be parsed, or a configured
+                   known_hosts_file is missing or untrusted.
+    """
+    options = _ssh_options(auth)
+    if auth is not None and auth.type == "ssh" and auth.private_key:
+        return shlex.join(["ssh", *options, "-i", auth.private_key, "-o", "IdentitiesOnly=yes"])
+    try:
+        words = shlex.split(inherited or "")
+    except ValueError as e:
+        raise AuthError(f"Cannot parse GIT_SSH_COMMAND from the environment: {e}") from e
+    program, user_args = (words[0], words[1:]) if words else ("ssh", [])
+    overridden = sorted(_ssh_option_names(user_args) & {o.lower() for o in _SSH_ENFORCED_OPTIONS})
+    if overridden:
+        names = ", ".join(o for o in _SSH_ENFORCED_OPTIONS if o.lower() in overridden)
+        logger.warning(
+            "GIT_SSH_COMMAND sets %s; gitbit's value takes precedence (it is passed first)", names
+        )
+    return shlex.join([program, *options, *user_args])
+
+
+def _ssh_option_names(args: list[str]) -> set[str]:
+    """Return the lowercased names of every `-o Name=value` / `-oName value` in ssh args."""
+    names = set()
+    for i, arg in enumerate(args):
+        if arg == "-o" and i + 1 < len(args):
+            value = args[i + 1]
+        elif arg.startswith("-o") and len(arg) > 2:
+            value = arg[2:]
+        else:
+            continue
+        names.add(re.split(r"[=\s]", value.strip(), maxsplit=1)[0].lower())
+    return names
 
 
 def read_token(auth: AuthConfig) -> str:
@@ -207,7 +280,9 @@ def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[st
         credential helper and token (HTTPS) when configured.
 
     Raises:
-        AuthError: For HTTPS auth whose token variable is missing or empty.
+        AuthError: For HTTPS auth whose token variable is missing or empty, a
+                   configured known_hosts_file that is missing or untrusted,
+                   or an inherited GIT_SSH_COMMAND that cannot be parsed.
     """
     env = {key: value for key, value in base_env.items() if key not in _CHILD_ENV_DENIED}
     if auth is not None and auth.token_env:
@@ -219,16 +294,11 @@ def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[st
     # user's) http.sslVerify=false can never turn TLS verification off.
     _add_git_config(env, "http.sslVerify", "true")
 
-    if auth is not None and auth.type == "ssh" and auth.private_key:
-        # shlex.quote() is required here because GIT_SSH_COMMAND is
-        # interpreted as a shell string by git. A key path containing spaces
-        # or special characters would otherwise break the command.
-        env["GIT_SSH_COMMAND"] = (
-            f"ssh -i {shlex.quote(auth.private_key)} -o IdentitiesOnly=yes {_ssh_options(auth)}"
-        )
-    else:
-        # Keep any user-provided ssh command but never allow it to prompt.
-        env["GIT_SSH_COMMAND"] = f"{env.get('GIT_SSH_COMMAND', 'ssh')} {_ssh_options(auth)}"
+    # Quoting (shlex.join) is required because git interprets GIT_SSH_COMMAND
+    # as a shell string: a key path with spaces or metacharacters would
+    # otherwise break the command. A user-provided command is kept, but it
+    # can never prompt or override the host-key options.
+    env["GIT_SSH_COMMAND"] = _ssh_command(auth, env.get("GIT_SSH_COMMAND"))
 
     if auth is not None and auth.ca_bundle:
         # Honoured by both git and git-lfs.
