@@ -28,10 +28,13 @@ For 'gitbit sync-all':
 
 Thread safety
 -------------
-Each import_repo() / export_repo() call copies os.environ before modifying it
-(via build_auth_env), so threads do not share environment dictionaries.
+Each import_repo() / export_repo() call builds its own git environment from
+the allowlisted part of os.environ (auth.child_env) and then adds credentials
+(auth.build_auth_env), so threads do not share environment dictionaries.
 The source remote uses repo.get_source_auth(), the destination remote uses
-repo.get_dest_auth(); tokens never appear in URLs (see auth.py).
+repo.get_dest_auth(); tokens never appear in URLs, and the variables named by
+both token_env settings are excluded from every git environment, so each git
+process only receives the token of the remote it talks to (see auth.py).
 
 Error handling strategy
 -----------------------
@@ -51,11 +54,25 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, Sequence
 
 from . import git_ops
-from .auth import build_auth_env, safe_url
-from .config import DEFAULT_EXCLUDED_REFS, RepoConfig
+from .auth import build_auth_env, child_env, safe_url
+from .config import DEFAULT_EXCLUDED_REFS, AuthConfig, RepoConfig
 from .exceptions import GitMirrorError, PrerequisiteError
 
 logger = logging.getLogger(__name__)
+
+
+def _git_env(repo: RepoConfig, auth: Optional[AuthConfig]) -> dict[str, str]:
+    """Build the environment for a git command talking to one of repo's remotes.
+
+    Starts from the allowlisted environment (auth.child_env) with the token
+    variables of BOTH sides excluded, then adds the credentials of `auth`.
+    Each call returns a new dict, so threads never share one.
+
+    Raises:
+        AuthError: If auth is HTTPS and its token variable is unset or empty.
+    """
+    token_vars = [a.token_env for a in (repo.get_source_auth(), repo.get_dest_auth()) if a]
+    return build_auth_env(auth, child_env(exclude=token_vars))
 
 
 class _Named(Protocol):
@@ -230,8 +247,8 @@ def import_repo(
     but a branch or tag tip tracks files with LFS, the import FAILS: pushing
     such a mirror without its LFS objects would lose file contents.
 
-    Auth is set up per-call: build_auth_env() returns a new dict so each thread
-    in a parallel batch has its own copy of the environment.
+    Auth is set up per-call: _git_env() returns a new allowlisted dict so each
+    thread in a parallel batch has its own copy of the environment.
 
     Args:
         repo:        Repository configuration (source URL, auth, lfs flag).
@@ -251,7 +268,7 @@ def import_repo(
     try:
         # Each thread gets its own copy of the environment to avoid race
         # conditions when build_auth_env() adds credentials.
-        env = build_auth_env(repo.get_source_auth(), os.environ.copy())
+        env = _git_env(repo, repo.get_source_auth())
 
         if Path(local_dir).exists():
             logger.info("[%s] Fetching updates into existing mirror", repo.name)
@@ -331,7 +348,7 @@ def export_repo(
     dest_url = repo.dest
 
     try:
-        dest_env = build_auth_env(repo.get_dest_auth(), os.environ.copy())
+        dest_env = _git_env(repo, repo.get_dest_auth())
 
         if repo.lfs:
             logger.info("[%s] Pushing LFS objects", repo.name)

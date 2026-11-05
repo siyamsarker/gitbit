@@ -7,10 +7,18 @@ import subprocess
 
 import pytest
 
-from gitbit.auth import TOKEN_ENV_VAR, build_auth_env, read_token, safe_url
+from gitbit.auth import TOKEN_ENV_VAR, build_auth_env, child_env, read_token, safe_url
 from gitbit.config import AuthConfig
 from gitbit.exceptions import AuthError
 from gitbit.redact import redact
+
+
+def git_config(env: dict[str, str]) -> list[tuple[str, str]]:
+    """Return the GIT_CONFIG_KEY_n/VALUE_n pairs of an environment, in order."""
+    return [
+        (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+        for i in range(int(env.get("GIT_CONFIG_COUNT", "0")))
+    ]
 
 
 class TestBuildAuthEnv:
@@ -93,12 +101,12 @@ class TestBuildAuthEnv:
         result = build_auth_env(auth, {"PATH": "/usr/bin"})
         assert result[TOKEN_ENV_VAR] == "glpat-abcdef"
         assert result["GITBIT_GIT_USERNAME"] == "oauth2"
-        assert result["GIT_CONFIG_COUNT"] == "2"
-        assert result["GIT_CONFIG_KEY_0"] == "credential.helper"
-        assert result["GIT_CONFIG_VALUE_0"] == ""  # resets configured helpers
-        assert result["GIT_CONFIG_KEY_1"] == "credential.helper"
+        pairs = git_config(result)
+        helpers = [(k, v) for k, v in pairs if k.startswith("credential.")]
+        assert helpers[0] == ("credential.helper", "")  # resets configured helpers
+        assert len(helpers) == 2
         # The token itself is never baked into the helper or any config value.
-        assert "glpat-abcdef" not in result["GIT_CONFIG_VALUE_1"]
+        assert all("glpat-abcdef" not in v for _, v in pairs)
 
     def test_https_custom_username(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
@@ -111,9 +119,9 @@ class TestBuildAuthEnv:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         base = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
         result = build_auth_env(AuthConfig(type="https", token_env="MY_TOKEN"), base)
-        assert result["GIT_CONFIG_COUNT"] == "3"
-        assert result["GIT_CONFIG_KEY_0"] == "a.b"
-        assert result["GIT_CONFIG_KEY_2"] == "credential.helper"
+        pairs = git_config(result)
+        assert pairs[0] == ("a.b", "c")
+        assert ("credential.helper", "") in pairs[1:]
 
     def test_https_invalid_existing_count_starts_at_zero(
         self, monkeypatch: pytest.MonkeyPatch
@@ -122,7 +130,7 @@ class TestBuildAuthEnv:
         result = build_auth_env(
             AuthConfig(type="https", token_env="MY_TOKEN"), {"GIT_CONFIG_COUNT": "x"}
         )
-        assert result["GIT_CONFIG_COUNT"] == "2"
+        assert result["GIT_CONFIG_KEY_0"] == "http.sslVerify"
 
     def test_ca_bundle_sets_git_ssl_cainfo(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
@@ -158,6 +166,91 @@ class TestBuildAuthEnv:
         ).stdout
         assert "username=oauth2" in out
         assert "password=glpat-e2e-token" in out
+
+
+class TestChildEnv:
+    """S7: git children get an allowlisted environment, never the whole of os.environ."""
+
+    def test_keeps_only_allowlisted_variables(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        keep = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/u",
+            "USER": "u",
+            "LOGNAME": "u",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "LC_CTYPE": "C.UTF-8",
+            "TZ": "UTC",
+            "TMPDIR": "/tmp/u",
+            "TERM": "xterm",
+            "SSH_AUTH_SOCK": "/tmp/agent.sock",
+            "XDG_CONFIG_HOME": "/home/u/.config",
+            "http_proxy": "http://proxy:3128",
+            "HTTPS_PROXY": "http://proxy:3128",
+            "no_proxy": "localhost",
+            "ALL_PROXY": "socks5://proxy:1080",
+            "GIT_SSH_COMMAND": "ssh -p 2222",
+        }
+        drop = {
+            "GIT_SSL_NO_VERIFY": "1",
+            "GIT_ASKPASS": "/bin/echo",
+            "SSH_ASKPASS": "/bin/echo",
+            "OTHER_GITLAB_TOKEN": "glpat-other",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_SSL_CAINFO": "/env/ca.pem",
+            "PYTHONPATH": "/x",
+        }
+        for key, value in {**keep, **drop}.items():
+            monkeypatch.setenv(key, value)
+        env = child_env()
+        assert {k: env[k] for k in keep} == keep
+        assert not set(drop) & set(env)
+
+    def test_exclude_drops_allowlisted_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A token variable whose name happens to be allowlisted is still never passed.
+        monkeypatch.setenv("LC_DEPLOY_TOKEN", "glpat-lc")
+        monkeypatch.setenv("LC_ALL", "C")
+        env = child_env(exclude=["LC_DEPLOY_TOKEN", None])
+        assert "LC_DEPLOY_TOKEN" not in env
+        assert env["LC_ALL"] == "C"
+
+    def test_build_auth_env_drops_denied_variables_and_own_token_var(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_MY_TOKEN", "glpat-abcdef")
+        base = {
+            "PATH": "/usr/bin",
+            "GIT_SSL_NO_VERIFY": "1",
+            "GIT_ASKPASS": "/bin/echo",
+            "SSH_ASKPASS": "/bin/echo",
+            "LC_MY_TOKEN": "glpat-abcdef",
+        }
+        env = build_auth_env(AuthConfig(type="https", token_env="LC_MY_TOKEN"), base)
+        assert env[TOKEN_ENV_VAR] == "glpat-abcdef"  # only via the helper's variable
+        for name in ("GIT_SSL_NO_VERIFY", "GIT_ASKPASS", "SSH_ASKPASS", "LC_MY_TOKEN"):
+            assert name not in env
+
+    def test_ssl_verify_forced_for_every_auth(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
+        for auth in (None, AuthConfig(type="ssh"), AuthConfig(type="https", token_env="MY_TOKEN")):
+            assert ("http.sslVerify", "true") in git_config(build_auth_env(auth, {}))
+
+    def test_ssl_verify_overrides_repository_config(self, tmp_path) -> None:
+        """Real git: the forced value wins over http.sslVerify=false in the repo config."""
+        repo = tmp_path / "r.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+        subprocess.run(
+            ["git", "config", "http.sslVerify", "false"], cwd=repo, check=True, env=child_env()
+        )
+        out = subprocess.run(
+            ["git", "config", "--get", "--bool", "http.sslVerify"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=build_auth_env(None, child_env()),
+        ).stdout.strip()
+        assert out == "true"
 
 
 class TestReadToken:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,45 @@ class TestImportRepo:
         args, kwargs = mock_clone.call_args
         assert args[0] == "https://old.example.com/g/p.git"  # no token in URL
         assert kwargs["env"]["GITBIT_GIT_TOKEN"] == "glpat-source-only"
+
+    def test_git_env_is_allowlisted(self, mocker, tmp_path: Path, monkeypatch) -> None:
+        """S7: the clone/fetch env holds only allowlisted variables and this side's token."""
+        monkeypatch.setenv("SRC_TOKEN", "glpat-source-only")
+        monkeypatch.setenv("LC_DST_TOKEN", "glpat-dest-only")  # allowlisted prefix, still dropped
+        monkeypatch.setenv("UNRELATED_TOKEN", "glpat-unrelated")
+        monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
+        monkeypatch.setenv("GIT_ASKPASS", "/bin/echo")
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        mock_clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        mock_push = mocker.patch("gitbit.sync.git_ops.push_mirror")
+        repo = RepoConfig(
+            name="R",
+            source="https://old.example.com/g/p.git",
+            dest="https://new.example.com/g/p.git",
+            source_auth=AuthConfig(type="https", token_env="SRC_TOKEN"),
+            dest_auth=AuthConfig(type="https", token_env="LC_DST_TOKEN"),
+        )
+        assert sync_repo(repo, str(tmp_path), timeout=60, dry_run=True).success
+        src_env = mock_clone.call_args.kwargs["env"]
+        dst_env = mock_push.call_args.kwargs["env"]
+        for env, token, other in (
+            (src_env, "glpat-source-only", "glpat-dest-only"),
+            (dst_env, "glpat-dest-only", "glpat-source-only"),
+        ):
+            assert env["GITBIT_GIT_TOKEN"] == token
+            assert other not in env.values()
+            assert "glpat-unrelated" not in env.values()
+            for name in ("GIT_SSL_NO_VERIFY", "GIT_ASKPASS", "SRC_TOKEN", "LC_DST_TOKEN"):
+                assert name not in env
+            assert env["PATH"] == "/usr/bin:/bin"
+            assert env["HOME"] == os.environ["HOME"]
+            assert env["SSH_AUTH_SOCK"] == "/tmp/agent.sock"
+            pairs = [
+                (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                for i in range(int(env["GIT_CONFIG_COUNT"]))
+            ]
+            assert ("http.sslVerify", "true") in pairs
 
     def test_missing_token_returns_failure_result(
         self, mocker, tmp_path: Path, monkeypatch

@@ -76,9 +76,11 @@ class World:
         self.src_wiki: dict[str, str] = {}
         self.wiki_error = False
         self.ls_calls = 0
+        self.ls_excludes: list[set[str]] = []
 
-        def fake_ls(url: str, auth: Any, timeout: int) -> dict[str, str]:
+        def fake_ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict[str, str]:
             self.ls_calls += 1
+            self.ls_excludes.append(set(kw.get("exclude", ())))
             if url.endswith(".wiki.git"):
                 if self.wiki_error:
                     raise GitOperationError("repository not found")
@@ -439,6 +441,27 @@ class TestLsAndVerifyBranches:
         assert refs == {"refs/heads/a": "1"}
         assert ls.call_args[1]["env"]["GITBIT_GIT_TOKEN"] == "glpat-ls-token"
 
+    def test_ls_env_excludes_other_server_token(
+        self, mocker: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TOK", "glpat-ls-token")
+        monkeypatch.setenv("LC_OTHER_TOKEN", "glpat-other-server")
+        monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
+        ls = mocker.patch("gitbit.migrate.git_ops.ls_remote", return_value={})
+        from gitbit.config import AuthConfig
+
+        auth = AuthConfig(type="https", token_env="TOK")
+        migrate._ls("https://h/g/a.git", auth, 30, exclude=["TOK", "LC_OTHER_TOKEN"])
+        env = ls.call_args[1]["env"]
+        assert "LC_OTHER_TOKEN" not in env
+        assert "GIT_SSL_NO_VERIFY" not in env
+        assert env["GITBIT_GIT_TOKEN"] == "glpat-ls-token"
+
+    def test_every_ls_excludes_both_server_tokens(self, world: World) -> None:
+        assert world.run().success
+        assert world.ls_excludes
+        assert all(names == {"OLD_T", "NEW_T"} for names in world.ls_excludes)
+
     def test_verify_source_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
         assert world.run().success
         mocker.patch("gitbit.migrate._ls", side_effect=GitOperationError("timeout"))
@@ -448,7 +471,7 @@ class TestLsAndVerifyBranches:
     def test_verify_destination_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
         assert world.run().success
 
-        def ls(url: str, auth: Any, timeout: int) -> dict:
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
             if url.startswith(DST_URL):
                 raise GitOperationError("connection refused")
             return dict(REFS)
@@ -460,7 +483,7 @@ class TestLsAndVerifyBranches:
     def test_verify_missing_wikis_on_both_sides_is_empty(self, world: World, mocker: Any) -> None:
         assert world.run().success
 
-        def ls(url: str, auth: Any, timeout: int) -> dict:
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
             if url.endswith(".wiki.git"):
                 raise GitOperationError("not found")
             return dict(REFS)

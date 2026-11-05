@@ -31,11 +31,11 @@ import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from . import git_ops
 from .archive import check_archive
-from .auth import build_auth_env
+from .auth import build_auth_env, child_env
 from .config import MigrationConfig, MigrationProject, RepoConfig
 from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
 from .gitlab_api import GitLabClient, Version
@@ -110,9 +110,19 @@ def _heads_and_tags(refs: dict[str, str]) -> dict[str, str]:
     return {r: s for r, s in refs.items() if r.startswith(("refs/heads/", "refs/tags/"))}
 
 
-def _ls(url: str, auth: Any, timeout: int) -> dict[str, str]:
-    env = build_auth_env(auth, os.environ.copy())
+def _ls(url: str, auth: Any, timeout: int, *, exclude: Iterable[str] = ()) -> dict[str, str]:
+    """git ls-remote with an allowlisted environment (see auth.child_env).
+
+    `exclude` names token variables never passed to git: both servers'
+    token_env, so this process only receives `auth`'s token as GITBIT_GIT_TOKEN.
+    """
+    env = build_auth_env(auth, child_env(exclude=exclude))
     return git_ops.ls_remote(url, env=env, timeout=timeout)
+
+
+def _token_vars(ctx: MigrationContext) -> tuple[str, str]:
+    """Names of both servers' token variables (excluded from every git environment)."""
+    return ctx.cfg.gitlab.source.token_env, ctx.cfg.gitlab.dest.token_env
 
 
 def dest_is_empty(dst: GitLabClient, project: dict[str, Any]) -> bool:
@@ -156,11 +166,14 @@ def snapshot(ctx: MigrationContext, project: MigrationProject) -> Snapshot:
     """
     gl = ctx.cfg.gitlab.source
     timeout = ctx.cfg.global_config.timeout
-    repo_refs = _ls(gl.git_url(project.source_path), gl.auth(), timeout)
+    secrets = _token_vars(ctx)
+    repo_refs = _ls(gl.git_url(project.source_path), gl.auth(), timeout, exclude=secrets)
     wiki_refs: dict[str, str] = {}
     if project.wiki:
         try:
-            wiki_refs = _ls(gl.git_url(project.source_path, wiki=True), gl.auth(), timeout)
+            wiki_refs = _ls(
+                gl.git_url(project.source_path, wiki=True), gl.auth(), timeout, exclude=secrets
+            )
         except GitOperationError:
             # GitLab has no wiki repository until the first page is created.
             # Only accept that if the API agrees the wiki has no pages.
@@ -386,15 +399,26 @@ def verify_project(
     targets = [("repo_refs", False)]
     if project.wiki:
         targets.append(("wiki_refs", True))
+    secrets = _token_vars(ctx)
     for label, wiki in targets:
         try:
-            src_refs = _ls(gl_src.git_url(project.source_path, wiki=wiki), gl_src.auth(), g.timeout)
+            src_refs = _ls(
+                gl_src.git_url(project.source_path, wiki=wiki),
+                gl_src.auth(),
+                g.timeout,
+                exclude=secrets,
+            )
         except GitOperationError:
             if not wiki:
                 raise
             src_refs = {}
         try:
-            dst_refs = _ls(gl_dst.git_url(project.target_path, wiki=wiki), gl_dst.auth(), g.timeout)
+            dst_refs = _ls(
+                gl_dst.git_url(project.target_path, wiki=wiki),
+                gl_dst.auth(),
+                g.timeout,
+                exclude=secrets,
+            )
         except GitOperationError:
             if not wiki:
                 raise

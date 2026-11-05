@@ -8,6 +8,29 @@ build_auth_env() and pass the returned environment to git.
 Every environment returned by build_auth_env() sets GIT_TERMINAL_PROMPT=0 so
 git never blocks waiting for a username or password on a terminal.
 
+Child process environment
+-------------------------
+git and git-lfs never see gitbit's whole environment. Callers build the base
+with child_env(), which copies only these variables from os.environ:
+
+  PATH HOME USER LOGNAME LANG LC_* TZ TMPDIR TERM SSH_AUTH_SOCK XDG_CONFIG_HOME
+  http_proxy https_proxy no_proxy all_proxy (and their UPPER-CASE forms)
+  GIT_SSH_COMMAND (extended with the options below, as before)
+
+Everything else is dropped — notably other tokens (another server's token_env,
+unrelated CI secrets), GIT_SSL_NO_VERIFY, GIT_SSL_CAINFO and askpass helpers.
+On top of that:
+
+  - child_env(exclude=...) drops named variables even when allowlisted;
+    callers pass every configured token_env, so a token is only ever handed
+    to git as GITBIT_GIT_TOKEN for the one remote it belongs to,
+  - build_auth_env() removes GIT_SSL_NO_VERIFY, GIT_ASKPASS, SSH_ASKPASS and
+    the remote's own token_env from whatever base it is given,
+  - build_auth_env() forces http.sslVerify=true through GIT_CONFIG_* entries,
+    which take precedence over every git config file (including a mirror's
+    own .git/config), so TLS verification cannot be switched off for git or
+    git-lfs.
+
 SSH authentication
 ------------------
 gitbit sets the GIT_SSH_COMMAND environment variable. The options used are:
@@ -57,6 +80,7 @@ from __future__ import annotations
 
 import os
 import shlex
+from typing import Iterable, Optional
 from urllib.parse import urlparse, urlunparse
 
 from .config import AuthConfig
@@ -65,6 +89,54 @@ from .redact import register_secret
 
 # Environment variable that carries the HTTPS token to the credential helper.
 TOKEN_ENV_VAR = "GITBIT_GIT_TOKEN"
+
+# Variables copied from gitbit's environment into git child processes.
+_CHILD_ENV_ALLOWED = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "TERM",
+        "SSH_AUTH_SOCK",
+        "XDG_CONFIG_HOME",
+        "GIT_SSH_COMMAND",
+        *(f"{name}_proxy" for name in ("http", "https", "no", "all")),
+        *(f"{name}_PROXY" for name in ("HTTP", "HTTPS", "NO", "ALL")),
+    }
+)
+_CHILD_ENV_ALLOWED_PREFIXES = ("LC_",)
+
+# Never passed to git, whatever base environment a caller supplies:
+# GIT_SSL_NO_VERIFY disables TLS verification (and beats http.sslVerify);
+# askpass programs could answer credential prompts behind gitbit's back.
+_CHILD_ENV_DENIED = frozenset({"GIT_SSL_NO_VERIFY", "GIT_ASKPASS", "SSH_ASKPASS"})
+
+
+def child_env(exclude: Iterable[Optional[str]] = ()) -> dict[str, str]:
+    """Return the allowlisted part of os.environ for a git child process.
+
+    See "Child process environment" in the module docstring for the list.
+    The result is a fresh dict, so each thread can extend its own copy.
+
+    Args:
+        exclude: Variable names to drop even if allowlisted — every configured
+                 token_env (None entries are ignored, for convenience).
+
+    Returns:
+        A new dict with only the allowlisted variables that are set.
+    """
+    excluded = {name for name in exclude if name} | _CHILD_ENV_DENIED
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if (key in _CHILD_ENV_ALLOWED or key.startswith(_CHILD_ENV_ALLOWED_PREFIXES))
+        and key not in excluded
+    }
+
 
 # Inline git credential helper. git runs it via the shell with the action
 # ("get", "store" or "erase") as $1; only "get" should answer.
@@ -125,19 +197,27 @@ def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[st
                   talks to, or None to use ambient credentials (SSH agent,
                   default keys).
         base_env: The base environment to copy and augment. Should be
-                  os.environ.copy() from the calling thread so each thread
-                  gets its own copy and they do not share state.
+                  child_env() called by the calling thread, so each thread
+                  gets its own allowlisted copy.
 
     Returns:
-        A new dict based on base_env with GIT_TERMINAL_PROMPT=0 and SSH batch
-        options always set, plus the key file (SSH) or the credential helper
-        and token (HTTPS) when configured.
+        A new dict based on base_env with GIT_TERMINAL_PROMPT=0, SSH batch
+        options and http.sslVerify=true always set, the denied variables and
+        the remote's own token_env removed, plus the key file (SSH) or the
+        credential helper and token (HTTPS) when configured.
 
     Raises:
         AuthError: For HTTPS auth whose token variable is missing or empty.
     """
-    env = base_env.copy()
+    env = {key: value for key, value in base_env.items() if key not in _CHILD_ENV_DENIED}
+    if auth is not None and auth.token_env:
+        # The token reaches git only as GITBIT_GIT_TOKEN (below), never under
+        # its own name — even if that name happens to be allowlisted.
+        env.pop(auth.token_env, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Command-scope config beats every config file, so a mirror's (or the
+    # user's) http.sslVerify=false can never turn TLS verification off.
+    _add_git_config(env, "http.sslVerify", "true")
 
     if auth is not None and auth.type == "ssh" and auth.private_key:
         # shlex.quote() is required here because GIT_SSH_COMMAND is
