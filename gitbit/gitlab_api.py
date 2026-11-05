@@ -44,6 +44,12 @@ _MAX_REDIRECTS redirects (301, 302, 303, 307, 308) are followed here:
     (incl. 169.254.169.254 cloud metadata) or unspecified address is refused
     even when allowlisted. Private (RFC 1918) addresses are allowed: a
     self-hosted GitLab commonly redirects to an internal MinIO,
+  - origins are decided with urllib3's parse of the URL as requests prepares
+    it, and exactly that prepared URL is sent, so the checked host is the
+    host connected to; a Location containing a backslash, whitespace,
+    control or non-ASCII characters is refused before parsing (parsers
+    disagree on them, e.g. 'https://evil\\@gitlab/' is gitlab for
+    urllib.parse but evil for urllib3),
   - https -> http, or to a non-http(s) URL: refused (GitLabAPIError),
   - non-GET requests: only 307/308 to the same origin are followed (method
     and a freshly built body are re-sent); 301/302/303 would turn the request
