@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +146,29 @@ class TestHappyPath:
         assert report["ok"] is True
         archives = list((tmp_path / "work" / "exports").iterdir())
         assert len(archives) == 1 and archives[0].name.startswith("g__app-")
+
+    def test_work_directories_are_owner_only(self, world: World, tmp_path: Path) -> None:
+        old = os.umask(0o022)
+        try:
+            assert world.run().success
+        finally:
+            os.umask(old)
+        for d in ("work", "work/exports", "work/reports"):
+            assert stat.S_IMODE((tmp_path / d).stat().st_mode) == 0o700, d
+        report = tmp_path / "work" / "reports" / "g__app.json"
+        assert stat.S_IMODE(report.stat().st_mode) == 0o600
+
+    @pytest.mark.parametrize("sub", ["exports", "reports"])
+    def test_symlinked_work_subdirectory_fails_the_project(
+        self, world: World, tmp_path: Path, sub: str
+    ) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (tmp_path / "work").mkdir(mode=0o700)
+        (tmp_path / "work" / sub).symlink_to(outside, target_is_directory=True)
+        result = world.run()
+        assert not result.success and "symbolic link" in result.message
+        assert list(outside.iterdir()) == []
 
     def test_parity_sync_uses_each_servers_auth_and_clean_urls(self, world: World) -> None:
         assert world.run().success

@@ -40,6 +40,7 @@ from .archive import check_archive
 from .auth import build_auth_env, child_env
 from .config import MigrationConfig, MigrationProject, RepoConfig
 from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
+from .fsutil import secure_mkdir
 from .gitlab_api import GitLabClient, Version
 from .sync import RepoResult, sync_repo
 from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
@@ -81,9 +82,14 @@ class MigrationContext:
         return self.cfg.global_config.work_dir
 
     def path(self, *parts: str) -> str:
-        """Return a path inside work_dir, creating its parent directory."""
+        """Return a path inside work_dir, creating its parent directory.
+
+        The directory (work_dir/exports, work_dir/reports, ...) is created with
+        fsutil.secure_mkdir: 0700, refused if it is a symlink, shared with
+        other users, or owned by someone else (UnsafePathError).
+        """
         full = os.path.join(self.work_dir, *parts)
-        os.makedirs(os.path.dirname(full), exist_ok=True)
+        secure_mkdir(os.path.dirname(full))
         return full
 
 

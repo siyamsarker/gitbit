@@ -22,7 +22,9 @@ Only the endpoints the migration needs are implemented. Every request:
 
 Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
-so multi-gigabyte projects never have to fit in memory.
+so multi-gigabyte projects never have to fit in memory. A downloaded archive
+is created owner-only (0600) and never through a symbolic link (see
+download_export).
 
 Redirects
 ---------
@@ -62,6 +64,7 @@ the hostname allowlist is the primary control.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import logging
 import math
@@ -79,7 +82,8 @@ import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from urllib3.util import parse_url
 
-from .exceptions import GitLabAPIError
+from .exceptions import GitLabAPIError, UnsafePathError
+from .fsutil import open_nofollow, remove_stale_file
 from .redact import redact, register_secret
 
 logger = logging.getLogger(__name__)
@@ -644,31 +648,64 @@ class GitLabClient:
         """Stream the finished export archive to `dest`; return its size in bytes.
 
         The download is written to '<dest>.part' and renamed only when the
-        byte count matches Content-Length (when the server sends it).
+        byte count matches Content-Length (when the server sends it). The
+        archive holds a whole project, so before any request is sent:
+
+          - `dest` must not be a symbolic link,
+          - a stale '.part' from an interrupted run is removed only if it is
+            a regular file owned by the user (anything else is refused),
+          - '.part' is created with O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600, so
+            nothing that appears there in between is ever opened.
+
+        rename(2) never follows a link at `dest`, so a link planted during the
+        download is replaced, not written through. A failed download removes
+        its '.part' file.
 
         Raises:
-            GitLabAPIError: On HTTP errors or a truncated download.
+            GitLabAPIError:  On HTTP errors or a truncated download.
+            UnsafePathError: If `dest` or '<dest>.part' is not safe to write.
         """
-        resp = self._request("GET", f"/projects/{project_id}/export/download", stream=True)
-        assert resp is not None
-        expected = resp.headers.get("Content-Length", "")
         part = dest + ".part"
-        written = 0
+        if os.path.islink(dest):
+            raise UnsafePathError(
+                f"Refusing to write the export archive {dest}: it is a symbolic link"
+            )
+        remove_stale_file(part)
         try:
-            with open(part, "wb") as fh:
-                for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK):
-                    fh.write(chunk)
-                    written += len(chunk)
-        except (OSError, requests.RequestException) as e:
-            if os.path.exists(part):
-                os.remove(part)
-            raise GitLabAPIError(redact(f"Export download failed: {e}")) from e
-        finally:
-            resp.close()
-        if expected.isdigit() and int(expected) != written:
-            os.remove(part)
-            raise GitLabAPIError(f"Export download truncated: got {written} of {expected} bytes")
-        os.replace(part, dest)
+            fd = open_nofollow(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError as e:
+            raise UnsafePathError(
+                f"Refusing to write {part}: it appeared while gitbit was preparing the download"
+            ) from e
+        except OSError as e:
+            raise GitLabAPIError(
+                redact(f"Export download failed: cannot create {part}: {e}")
+            ) from e
+        written = 0
+        fh = os.fdopen(fd, "wb")
+        try:
+            resp = self._request("GET", f"/projects/{project_id}/export/download", stream=True)
+            assert resp is not None
+            expected = resp.headers.get("Content-Length", "")
+            try:
+                with fh:
+                    for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK):
+                        fh.write(chunk)
+                        written += len(chunk)
+            except (OSError, requests.RequestException) as e:
+                raise GitLabAPIError(redact(f"Export download failed: {e}")) from e
+            finally:
+                resp.close()
+            if expected.isdigit() and int(expected) != written:
+                raise GitLabAPIError(
+                    f"Export download truncated: got {written} of {expected} bytes"
+                )
+            os.replace(part, dest)
+        except BaseException:
+            fh.close()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(part)  # ours: created with O_EXCL above
+            raise
         return written
 
     # ------------------------------------------------------------------
