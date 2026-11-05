@@ -65,8 +65,9 @@ On the first run Gitbit clones the source as a bare mirror. Every run after that
 | **Automatic retries** | Exponential backoff with jitter on transient network failures (up to 5 attempts) |
 | **Auth fail-fast** | Wrong key or expired token fails in one attempt — never wastes all five retries |
 | **Disk space guard** | Pre-flight check before cloning to prevent partial writes on full disks |
-| **Atomic clones** | Clones land in a temporary directory and are renamed into place only when complete |
+| **Atomic clones** | Clones land in `<mirrors_dir>/.partial/` and are renamed into place only when complete |
 | **Run lock** | Two runs can never work on the same mirrors directory at the same time |
+| **Private data** | Mirrors, export archives, reports, logs and state are owner-only (`0700` directories, `0600` files) and never written through a symlink |
 | **Dry-run mode** | Prints every git command without executing — safe for testing configuration |
 | **Config validation** | Checks env vars, SSH key paths, and config structure without touching the network |
 | **Mirror status** | Shows each repo's local mirror size and last-modified time at a glance |
@@ -276,7 +277,7 @@ $EDITOR repos.json
 | `parallel` | integer | `4` | Max repositories processed concurrently (1–32) |
 | `timeout` | integer | `300` | Max seconds per git operation |
 | `verbose` | boolean | `false` | Enable DEBUG-level logging |
-| `mirrors_dir` | string | `~/.gitbit/mirrors` | Directory where bare mirror clones are stored |
+| `mirrors_dir` | string | `~/.gitbit/mirrors` | Directory where bare mirror clones are stored. Created `0700` if missing; must not be a symlink, owned by another user, or group/world-writable (see [Security](#security)) |
 | `exclude_refs` | list | GitLab hidden refs | Ref patterns never pushed and never pruned (`refs/merge-requests/*`, `refs/pipelines/*`, `refs/environments/*`, `refs/keep-around/*`, `refs/tmp/*`) |
 | `git_follow_redirects` | boolean | `false` | Let git follow HTTP redirects (git's default, `initial`). Off by default so a server or proxy cannot silently redirect a mirror to other content; turn on for legitimate `http`→`https` or proxy redirects. git-lfs uses its own HTTP client and is not affected |
 
@@ -284,7 +285,7 @@ $EDITOR repos.json
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `name` | string | Yes | Unique label used as the local mirror folder name. Letters, digits, space and `_.@+-`; must not start with `.` |
+| `name` | string | Yes | Unique label used as the local mirror folder name. Letters, digits, space and `_.@+-`; must not start with `.`. Names that differ only by case (`Repo`, `repo`) are duplicates: they would share one folder on a case-insensitive file system such as default macOS APFS |
 | `source` | string | Yes | Source repository URL (SSH or HTTPS). Never put a token in the URL — `validate` reports it as an error |
 | `dest` | string | Yes | Destination repository URL (SSH or HTTPS) |
 | `auth` | object | No | Authentication for both source and destination (see [Authentication](#authentication)) |
@@ -346,7 +347,7 @@ gitbit validate -c repos.json
 Verifies your configuration before touching anything on the network. Checks:
 
 - Valid JSON syntax and schema
-- Duplicate repository names
+- Duplicate repository names (ignoring case)
 - HTTPS token environment variables (must be set and non-empty) — for both source and destination auth
 - SSH private key files (must exist on disk)
 - Tokens embedded in `source`/`dest` URLs (error: they would be stored on disk)
@@ -485,7 +486,7 @@ Also per GitLab's documentation: members with the Owner role are imported as Mai
 | `global.stage_timeout` | `21600` | Seconds to wait for one export or import to finish |
 | `global.poll_interval` | `10` | Seconds between status checks |
 | `global.api_timeout` | `600` | Seconds to wait for a GitLab API response (including after a large upload) |
-| `global.work_dir` | `~/.gitbit/migration` | Export archives (kept as a backup), local mirrors, reports |
+| `global.work_dir` | `~/.gitbit/migration` | Export archives (kept as a backup), local mirrors, reports: `exports/`, `reports/`, `mirrors/<project>` and `mirrors/.wikis/<project>` (wiki mirrors). Same rules as `mirrors_dir` |
 | `global.exclude_refs` | GitLab hidden refs | As for `repos.json` |
 | `global.git_follow_redirects` | `false` | As for `repos.json` |
 | `gitlab.*.url` | — | Server base URL (no `/api/v4`) |
@@ -566,6 +567,8 @@ Gitbit writes the outcome of every `sync-all`, `import-all`, and `export-all` ru
 
 For each repository it records the timestamp, success/failure status, error message (if any), and which command was responsible. This drives `--retry-failed` and populates the **LAST SYNC** / **STATUS** columns in `gitbit status`.
 
+The file is replaced atomically (a new `0600` file is written, flushed and renamed over the old one), so a crash never leaves it half-written. Error messages are passed through the redaction filter when written and again when an older file is read.
+
 ### State file format
 
 ```json
@@ -604,7 +607,7 @@ If no failures are recorded in the state file, the command prints a message and 
 
 ## Log File
 
-Every command appends structured entries to `~/.gitbit/logs/gitbit.log`. The file rotates automatically at 5 MB with up to 5 backups kept (≤ 30 MB total on disk).
+Every command appends structured entries to `~/.gitbit/logs/gitbit.log`. The file rotates automatically at 5 MB with up to 5 backups kept (≤ 30 MB total on disk). Log files are `0600`; `~/.gitbit` and `~/.gitbit/logs` are `0700`.
 
 ### `logs` — view and filter activity
 
@@ -727,11 +730,13 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **Committed `.lfsconfig` cannot redirect or weaken LFS** — every LFS command runs with the LFS endpoint forced to the remote's own (`<repo>.git/info/lfs` for HTTPS, SSH discovery for SSH remotes), include/exclude filters cleared, and `lfs.allowincompletepush` / `lfs.skipdownloaderrors` off. In addition, a `.lfsconfig` containing any key outside a small allowlist (`lfs.fetchinclude`, `lfs.fetchexclude`, `lfs.allowincompletepush`, `lfs.skipdownloaderrors`, `lfs.locksverify`, and endpoint keys equal to the remote's own endpoint) fails the repository.
 - **Redaction backstop** — every token Gitbit reads is registered as a secret and masked (`***`) in log lines, error messages, tracebacks and the state file, even if git or a server echoes it back.
 - **No interactive prompts** — stdin is closed and `GIT_TERMINAL_PROMPT=0` / SSH `BatchMode` are always set, so a bad credential fails immediately instead of hanging.
-- **Owner-only files** — the state file, log files, lock files and verification reports are created with mode `0600`.
+- **Owner-only data** — every command sets the process umask to `077`, so everything Gitbit, git and git-lfs create — mirror objects and refs, export archives, verification reports, the state, log and lock files, temporary files — is `0600` (files) / `0700` (directories), whatever your shell's umask. Directories Gitbit creates (`~/.gitbit`, its `logs/`, `mirrors_dir`, `work_dir` and its `exports/`, `reports/`, `mirrors/`, and `.partial/` / `.wikis/` inside a mirrors directory) are made `0700` component by component. `~/.gitbit` and `~/.gitbit/logs` are tightened to `0700` if an older version left them open; a `mirrors_dir` or `work_dir` you created yourself is never chmod-ed.
+- **No shared or foreign data directories** — a `mirrors_dir`, `work_dir` or report directory that is group- or world-writable, or owned by another user, is refused (other users could change mirror contents that Gitbit then pushes). Fix it with `chmod go-w <dir>` or use a private directory. Existing parent directories you did not ask Gitbit to create (e.g. `/srv`, or a sticky `/tmp`) only need to be real directories owned by you or root.
+- **Never writes through a symlink** — a symlink at the final component of any path Gitbit writes (the lock file, `state.json`, a report, an export archive or its `.part` file, `~/.gitbit`, `~/.gitbit/logs`, `mirrors_dir`, `work_dir` and its subdirectories) is refused. Directories are created and opened relative to their parent's file descriptor with `O_NOFOLLOW`, so a link planted during the call is refused too. The state file and reports are written to a new `0600` temporary file in an opened, checked directory and renamed over the target; an export download creates `<archive>.part` with `O_EXCL|O_NOFOLLOW` and removes a stale one only if it is a regular file you own. Configure the real path instead of a symlink — on macOS that includes `/tmp` (use `/private/tmp/...`) when the directory does not exist yet.
 - **TLS always verified** — for both git and the GitLab API; use `ca_bundle` for internal CAs. `http.sslVerify=true` is forced for git and git-lfs, also for the exact remote URL and LFS server (a repository's or user's `http.sslVerify=false`, even one scoped to that server's URL, has no effect). As a final check before every git / git-lfs network operation over HTTPS, Gitbit asks git, in the operation's environment, for the effective settings of the exact URL (and of the LFS endpoints) and stops the repository before any request is sent if `http.sslVerify` is not `true`, if any config file sets an `http.*` setting outside a small allowlist (proxy, timeouts/retries/buffers/keep-alive, `http.version`, `http.userAgent`, `http.followRedirects=false|initial`) — e.g. `http.sslCAInfo`, `sslCert`, `sslVersion`, `curloptResolve`, `extraHeader` or cookies; use `ca_bundle` for an internal CA — or if a `url.<base>.insteadOf` / `pushInsteadOf` rule would rewrite the URL (git-lfs applies those rules too), and a configured `ca_bundle` is used for every API request even when `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE` are set. `http://` URLs are rejected unless `allow_insecure_http` is set.
 - **SSH host keys** — `StrictHostKeyChecking` defaults to `accept-new`; pin keys with `known_hosts_file` (implies `yes`). Gitbit's host-key options cannot be overridden by an inherited `GIT_SSH_COMMAND`.
 - **Bounded waits** — a GitLab `Retry-After` (seconds or HTTP-date) is honoured up to 300 s; a server asking for longer fails the request instead of stalling the run.
-- **Path safety** — repository names cannot contain path separators or start with `.`, so they can never escape `mirrors_dir`; export archives are never extracted to disk.
+- **Path safety** — repository names and project paths are matched in full (a trailing newline is not accepted), cannot contain path separators or start with `.`, so they can never escape `mirrors_dir` or collide with Gitbit's own `.partial/` (clone staging) and `.wikis/` (wiki mirrors) directories; names that differ only by case are rejected as duplicates. Export archives are never extracted to disk.
 - **Fail-fast on permanent errors** — authentication failures, refused pushes (protected branch, declined hook, hidden ref, missing LFS objects) and missing prerequisites are not retried.
 - **Config hygiene** — `repos.json` and `migrate.json` are in `.gitignore` by default. Do not commit them to version control.
 
@@ -741,6 +746,7 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **git-lfs and redirects:** `git_follow_redirects` controls git only; git-lfs uses its own HTTP client.
 - **LFS object-storage hosts:** for any remote (HTTPS or SSH), the LFS batch response may tell git-lfs to download or upload objects from other hosts (e.g. S3 or MinIO). Per-host git config for those hosts cannot be checked in advance; the generic `http.sslVerify=true` still applies, and the scoped credential helper keeps the Gitbit token away from them.
 - **DNS rebinding:** the API client checks the addresses a redirect host resolves to before requests connects; an answer that changes between the two lookups is not detected. `allowed_redirect_hosts` is the primary control.
+- **Directory checks are point-in-time:** Gitbit checks its data directories when it creates or opens them; it cannot stop the directory's owner (you, or root for an ancestor such as `/srv`) from changing them later. Every directory Gitbit uses must be readable by you (it is opened to be checked).
 
 ---
 
@@ -752,6 +758,13 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **Default `mirrors_dir` fixed.** When `mirrors_dir` was omitted, 0.3.x created mirrors in a literal `./~/.gitbit/mirrors` folder under the current directory. 0.4.0 uses your real home directory; existing repositories are cloned again there on the next run (no data is lost, the old folder can be deleted).
 - **Git 2.31+ is required** (was 2.29).
 - **Separate credentials:** `source_auth` / `dest_auth` are new; `auth` still works and applies to both.
+
+### Upgrading to private, symlink-safe storage
+
+- **Everything is owner-only now.** Mirrors, export archives and reports created by older versions keep their old permissions; tighten them once, e.g. `chmod -R go-rwx ~/.gitbit <your mirrors_dir> <your work_dir>`. Log files from 0.3.x are made `0600`, and `~/.gitbit` / `~/.gitbit/logs` `0700`, automatically; stored `last_error` values are redacted again when `state.json` is read and saved cleaned on the next run.
+- **Symlinked or shared data directories are refused.** If `mirrors_dir`, `work_dir`, `~/.gitbit` or `~/.gitbit/logs` is a symlink, configure the real path; if it is group/world-writable, run `chmod go-w` on it.
+- **New local layout.** Clones are staged in `<mirrors_dir>/.partial/<name>` (was `<name>.partial`) and migration wiki mirrors live in `<work_dir>/mirrors/.wikis/<project>` (was `<project>__wiki`). The first `migrate` that syncs a project's wiki moves its old `<project>__wiki` mirror into place (unless another configured project uses that name). Leftover `<name>.partial` directories are reported with a warning and never deleted — remove them yourself unless a repository really has that name.
+- **Duplicate names ignoring case** (`Repo` / `repo`) are now a config error, also for `sync-all`, `import-all` and `export-all`.
 
 ### Upgrading to the hardened network and auth defaults
 
