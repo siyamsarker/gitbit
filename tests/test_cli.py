@@ -1414,3 +1414,143 @@ class TestBatchGuards:
             h.flush()
         assert "glpat-cli-log-secret" not in cli._LOG_FILE.read_text()
         assert "push failed ***" in cli._LOG_FILE.read_text()
+
+
+def _modes_under(root: Path) -> dict[str, int]:
+    """Permission bits of root and of everything below it (links not followed)."""
+    import os
+    import stat
+
+    found = {str(root): stat.S_IMODE(os.lstat(root).st_mode)}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            p = os.path.join(dirpath, name)
+            found[p] = stat.S_IMODE(os.lstat(p).st_mode)
+    return found
+
+
+class TestPrivateFilesystem:
+    """S4 / S13: everything gitbit and git create is owner-only, whatever the umask."""
+
+    def test_umask_077_set_by_every_command(self, tmp_path):
+        import os
+
+        from gitbit.exceptions import ConfigError
+
+        config = _make_config_file(tmp_path)
+        os.umask(0o022)  # conftest restores the original umask after the test
+        with patch("gitbit.cli.load_config", side_effect=ConfigError("x")):
+            CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert os.umask(0o022) == 0o077
+
+    def test_files_created_by_a_real_sync_are_owner_only(self, tmp_path, monkeypatch):
+        import os
+        import subprocess
+
+        from gitbit import cli
+
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        work, dest = tmp_path / "work", tmp_path / "dest.git"
+        work.mkdir()
+        for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "c"]):
+            subprocess.run(["git", *args], cwd=work, env=env, check=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(dest)], env=env, check=True)
+        mirrors = tmp_path / "data" / "mirrors"
+
+        os.umask(0o022)  # what a typical login shell uses; conftest restores it
+        result = CliRunner().invoke(
+            main,
+            ["sync", "--source", str(work), "--dest", str(dest), "--mirrors-dir", str(mirrors)],
+        )
+        assert result.exit_code == 0, result.output
+        assert (mirrors / "adhoc" / "HEAD").is_file()
+        gitbit_home = cli._LOG_DIR.parent
+        for root in (tmp_path / "data", gitbit_home):
+            modes = _modes_under(root)
+            assert len(modes) > 2
+            shared = {p: oct(m) for p, m in modes.items() if m & 0o077}
+            assert shared == {}, shared
+        assert _modes_under(cli._LOG_DIR)[str(cli._LOG_FILE)] == 0o600
+
+    def test_gitbit_directories_created_0700(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        for d in (cli._LOG_DIR.parent, cli._LOG_DIR):
+            assert stat.S_IMODE(d.stat().st_mode) == 0o700
+
+    def test_existing_gitbit_home_from_older_version_tightened(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        cli._LOG_DIR.mkdir(parents=True)
+        cli._LOG_DIR.parent.chmod(0o755)
+        cli._LOG_DIR.chmod(0o755)
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        for d in (cli._LOG_DIR.parent, cli._LOG_DIR):
+            assert stat.S_IMODE(d.stat().st_mode) == 0o700
+
+    def test_symlinked_logs_dir_refused(self, tmp_path):
+        from gitbit import cli
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        cli._LOG_DIR.parent.mkdir(mode=0o700)
+        cli._LOG_DIR.symlink_to(outside, target_is_directory=True)
+        result = CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        assert result.exit_code == 1
+        assert "symbolic link" in result.output
+        assert list(outside.iterdir()) == []
+
+    def test_symlinked_gitbit_home_refused(self, tmp_path):
+        from gitbit import cli
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        cli._LOG_DIR.parent.symlink_to(outside, target_is_directory=True)
+        result = CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        assert result.exit_code == 1
+        assert "symbolic link" in result.output
+        assert list(outside.iterdir()) == []
+
+    def test_legacy_world_readable_logs_tightened(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        cli._LOG_DIR.mkdir(parents=True, mode=0o700)
+        old = [cli._LOG_FILE] + [cli._LOG_DIR / f"gitbit.log.{i}" for i in (1, 2, 5)]
+        for f in old:
+            f.write_text("2026-01-01T00:00:00 INFO     sync-all     old entry\n")
+            f.chmod(0o644)
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        for f in old:
+            assert stat.S_IMODE(f.stat().st_mode) == 0o600, f
+            assert "old entry" in f.read_text()
+
+    def test_symlinked_rotated_log_never_chmods_target(self, tmp_path):
+        import stat
+
+        from gitbit import cli
+
+        victim = tmp_path / "victim.txt"
+        victim.write_text("not a log")
+        victim.chmod(0o644)
+        cli._LOG_DIR.mkdir(parents=True, mode=0o700)
+        (cli._LOG_DIR / "gitbit.log.3").symlink_to(victim)
+        CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+        assert victim.read_text() == "not a log"

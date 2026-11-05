@@ -26,7 +26,17 @@ Architecture notes
   four batch commands.
 
   _setup_logging() is called at the start of every command so the log level
-  and format are consistent regardless of which subcommand is invoked.
+  and format are consistent regardless of which subcommand is invoked. It
+  creates ~/.gitbit and its logs directory owner-only (fsutil.secure_mkdir)
+  and tightens log files older versions left readable to others.
+
+  main() sets the process umask to 077 before any command runs, so every
+  file and directory gitbit, git and git-lfs create (mirror objects, refs,
+  packs, export archives, reports, temporary files) is owner-only (0600 /
+  0700). Mirrors and archives contain complete repository and project data;
+  the default umask (typically 022) would make them readable by every local
+  user. git honours the umask unless a repository sets core.sharedRepository,
+  which gitbit never does.
 
   All commands catch GitMirrorError from the config/sync layers and convert
   them to a user-readable message on stderr + sys.exit(1). Library code never
@@ -64,6 +74,7 @@ from .config import (
     validate_config,
 )
 from .exceptions import GitMirrorError
+from .fsutil import restrict_file, secure_mkdir
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
@@ -102,6 +113,9 @@ _LOG_DIR = Path.home() / ".gitbit" / "logs"
 _LOG_FILE = _LOG_DIR / "gitbit.log"
 _LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB per file before rotation
 _LOG_BACKUP_COUNT = 5  # keep 5 rotated files → up to 30 MB total
+
+# Process umask set by main(): new files 0600, new directories 0700.
+_PRIVATE_UMASK = 0o077
 
 # Parses a structured line written by the file log handler:
 #   2026-05-08T10:30:00 INFO     sync-all     [Test Project] Cloning mirror...
@@ -150,6 +164,12 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
     The file handler includes the command name in every entry so logs from
     different commands can be filtered by source. Console output is unchanged.
 
+    ~/.gitbit and its logs directory are gitbit's own: they are created, or
+    tightened, to 0700, and refused if they are symlinks. Log files left
+    world-readable by gitbit 0.3.x (only new files used to get 0600) are
+    chmod-ed to 0600 — regular files owned by the user only, never through
+    a symlink (fsutil.restrict_file). Exits 1 if a directory is unsafe.
+
     Args:
         verbose: When True, sets log level to DEBUG.
         command: Active CLI command name injected into every file log entry.
@@ -164,7 +184,16 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
         )
     )
 
-    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        secure_mkdir(_LOG_DIR.parent, private=True)
+        secure_mkdir(_LOG_DIR, private=True)
+    except GitMirrorError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    for log_file in [_LOG_FILE] + [
+        _LOG_DIR / f"{_LOG_FILE.name}.{i}" for i in range(1, _LOG_BACKUP_COUNT + 1)
+    ]:
+        restrict_file(log_file)
     file_handler = _PrivateRotatingFileHandler(
         _LOG_FILE,
         maxBytes=_LOG_MAX_BYTES,
@@ -277,6 +306,9 @@ class _GitbitGroup(click.Group):
 @click.version_option(__version__, prog_name="gitbit")
 def main() -> None:
     """Gitbit — mirror Git repositories with full ref fidelity."""
+    # Owner-only for everything created from here on, by gitbit and by the
+    # git / git-lfs processes it starts (they inherit the umask).
+    os.umask(_PRIVATE_UMASK)
 
 
 # ---------------------------------------------------------------------------
