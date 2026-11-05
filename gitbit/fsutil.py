@@ -90,7 +90,7 @@ import logging
 import os
 import secrets
 import stat
-from typing import Optional, Union
+from typing import Iterator, Optional, Union
 
 from .exceptions import UnsafePathError
 
@@ -106,6 +106,21 @@ _MAX_LINKS = 40
 
 # Flags for opening a directory gitbit is about to use.
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+# Ancestors are only traversed, so they are opened "search-only": a
+# directory the user may search but not read (e.g. a root-owned 0711 /home)
+# must not stop gitbit, just as it does not stop path lookup.
+#   Linux:  O_PATH — "the file itself is not opened ... the file descriptor
+#           can be used as the dirfd argument of openat() and the other
+#           system calls that take a dirfd argument"; fstat() works on it
+#           since Linux 3.6 (open(2), https://man7.org/linux/man-pages/man2/
+#           open.2.html). Untested here (macOS).
+#   macOS:  O_SEARCH (= O_EXEC | O_DIRECTORY), POSIX.1-2008 search-only open;
+#           exposed by Python 3.12+ (verified by tests/test_fsutil.py::
+#           TestSearchOnlyAncestor: 0311 ancestor traversed, links refused).
+#   Else:   O_RDONLY (such an ancestor then fails with a clean UnsafePathError).
+_SEARCH_FLAG = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
+_SEARCH_DIR_FLAGS = _SEARCH_FLAG | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 # The *at() system calls secure_mkdir and atomic_write rely on. os.replace
 # uses the same renameat() as os.rename, but only os.rename is listed in
@@ -243,60 +258,105 @@ def _is_symlink_at(name: str, dir_fd: int) -> bool:
         return False
 
 
-def _open_dir(path: str, shown: str, dir_fd: Optional[int] = None) -> int:
+def _refuse_entry(path: str, shown: str, dir_fd: Optional[int], error: OSError) -> None:
+    """Raise UnsafePathError if `path` is a link or a non-directory, else return."""
+    try:
+        st = _lstat(path, dir_fd)
+    except OSError:
+        raise error from None
+    if stat.S_ISLNK(st.st_mode):
+        raise UnsafePathError(
+            f"Refusing to use {shown}: it is a symbolic link; gitbit never creates or "
+            "writes files through a link — configure the real path instead"
+        ) from error
+    if not stat.S_ISDIR(st.st_mode):
+        raise UnsafePathError(f"Refusing to use {shown}: it is not a directory") from error
+
+
+def _open_dir(path: str, shown: str, dir_fd: Optional[int] = None, flags: int = _DIR_FLAGS) -> int:
     """Open a directory without following a link at its last component.
 
     Args:
         path:   Name relative to dir_fd, or a full path when dir_fd is None.
         shown:  Full path used in error messages.
         dir_fd: Descriptor of the parent directory, or None.
+        flags:  _DIR_FLAGS (readable) or _SEARCH_DIR_FLAGS (traverse only).
 
     Raises:
         UnsafePathError: If the entry is a symlink or not a directory.
         OSError:         For any other failure (permission denied, ...).
     """
     try:
-        return os.open(path, _DIR_FLAGS, dir_fd=dir_fd)
+        fd = os.open(path, flags, dir_fd=dir_fd)
     except OSError as e:
         # Classify by what is there rather than by errno: Linux and macOS do
         # not agree on the errno for O_DIRECTORY|O_NOFOLLOW on a link.
-        try:
-            st = _lstat(path, dir_fd)
-        except OSError:
-            raise e from None
-        if stat.S_ISLNK(st.st_mode):
-            raise UnsafePathError(
-                f"Refusing to use {shown}: it is a symbolic link; gitbit never creates or "
-                "writes files through a link — configure the real path instead"
-            ) from e
-        if not stat.S_ISDIR(st.st_mode):
-            raise UnsafePathError(f"Refusing to use {shown}: it is not a directory") from e
+        _refuse_entry(path, shown, dir_fd, e)
         raise
+    # Defensive: with O_PATH, Linux can return a descriptor for a link itself;
+    # whatever was opened must be a directory.
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        error = OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), shown)
+        _refuse_entry(path, shown, dir_fd, error)
+        raise error  # pragma: no cover - only if the entry changed in between
+    return fd
+
+
+def _reopen_readable(fd: int) -> int:
+    """Re-open a (search-only) directory descriptor for reading; closes `fd`.
+
+    Opens '.' relative to `fd`: the same directory, no name is looked up again.
+    """
+    try:
+        return os.open(".", _DIR_FLAGS, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _path_errors(shown: str, *, keep_exists: bool = False) -> Iterator[None]:
+    """Turn an OSError into UnsafePathError('Cannot use <path>: <reason>').
+
+    With keep_exists, FileExistsError passes through unchanged (open_nofollow:
+    callers rely on it to detect an O_EXCL race).
+    """
+    try:
+        yield
+    except FileExistsError:
+        if keep_exists:
+            raise
+        raise UnsafePathError(f"Cannot use {shown}: {os.strerror(errno.EEXIST)}") from None
+    except OSError as e:
+        raise UnsafePathError(f"Cannot use {shown}: {e.strerror or e}") from e
 
 
 def _walk(path: str) -> tuple[int, str, list[str]]:
     """Open the deepest existing directory of an absolute path, one component at a time.
 
-    Every component, starting at '/', is opened with O_DIRECTORY|O_NOFOLLOW
-    relative to its parent's descriptor, so a symbolic link ANYWHERE in the
-    existing part of `path` is refused (the kernel would otherwise follow
-    links in all but the last component of a path).
+    Every component, starting at '/', is opened search-only (_SEARCH_FLAG)
+    with O_DIRECTORY|O_NOFOLLOW relative to its parent's descriptor, so a
+    symbolic link ANYWHERE in the existing part of `path` is refused (the
+    kernel would otherwise follow links in all but the last component of a
+    path), while directories the user may search but not read still work.
 
     Returns:
-        (descriptor of the deepest existing directory, its path, the names
-        of the missing components below it). The caller closes the fd.
+        (search-only descriptor of the deepest existing directory, its path,
+        the names of the missing components below it). The caller closes the
+        fd; use _reopen_readable() where the directory itself is read or
+        changed.
 
     Raises:
         UnsafePathError: If an existing component is a link or not a directory.
     """
-    fd = os.open("/", _DIR_FLAGS)
+    fd = os.open("/", _SEARCH_DIR_FLAGS)
     base = "/"
     names = [name for name in path.split("/") if name]
     try:
         for index, name in enumerate(names):
             shown = os.path.join(base, name)
             try:
-                child = _open_dir(name, shown, dir_fd=fd)
+                child = _open_dir(name, shown, dir_fd=fd, flags=_SEARCH_DIR_FLAGS)
             except FileNotFoundError:
                 return fd, base, names[index:]
             os.close(fd)
@@ -389,7 +449,15 @@ def secure_mkdir(path: StrPath, *, private: bool = False) -> str:
     _require_dir_fd()
     _reject_dot_dot(os.fspath(path))
     target = os.path.abspath(path)
+    with _path_errors(target):
+        _secure_mkdir(target, private)
+    return os.fspath(path)
+
+
+def _secure_mkdir(target: str, private: bool) -> None:
     fd, base, missing = _walk(target)
+    if not missing:
+        fd = _reopen_readable(fd)  # the final directory: checked and maybe chmod-ed
     try:
         _check_dir(fd, base, ours=not missing, private=private and not missing)
         shown = base
@@ -405,7 +473,6 @@ def secure_mkdir(path: StrPath, *, private: bool = False) -> str:
             _check_dir(fd, shown, ours=True, private=private)
     finally:
         os.close(fd)
-    return os.fspath(path)
 
 
 def open_nofollow(path: StrPath, flags: int, mode: int = 0o600) -> int:
@@ -421,24 +488,27 @@ def open_nofollow(path: StrPath, flags: int, mode: int = 0o600) -> int:
 
     Raises:
         UnsafePathError: If `path` or one of its directories is a symbolic link,
-                         or it contains '..'.
-        OSError:         For every other failure (missing directory, ...).
+                         it contains '..', or it cannot be used ('Cannot use
+                         <path>: <reason>' for any other OSError).
+        FileExistsError: For O_CREAT|O_EXCL on an existing entry (kept as is so
+                         callers can tell a race from other failures).
     """
     _require_dir_fd()
     _reject_dot_dot(os.fspath(path))
     parent, name = os.path.split(os.path.abspath(path))
-    pfd = _walk_existing(parent)
-    try:
+    with _path_errors(os.fspath(path), keep_exists=True):
+        pfd = _walk_existing(parent)  # search-only is enough for openat()
         try:
-            return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=pfd)
-        except OSError as e:
-            if e.errno in _NOFOLLOW_ERRNOS and _is_symlink_at(name, pfd):
-                raise UnsafePathError(
-                    f"Refusing to open {os.fspath(path)}: it is a symbolic link"
-                ) from e
-            raise
-    finally:
-        os.close(pfd)
+            try:
+                return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=pfd)
+            except OSError as e:
+                if e.errno in _NOFOLLOW_ERRNOS and _is_symlink_at(name, pfd):
+                    raise UnsafePathError(
+                        f"Refusing to open {os.fspath(path)}: it is a symbolic link"
+                    ) from e
+                raise
+        finally:
+            os.close(pfd)
 
 
 def _fsync_dir(fd: int, shown: str) -> None:
@@ -468,8 +538,9 @@ def atomic_write(path: StrPath, data: Union[bytes, str]) -> None:
         UnsafePathError: If `path` or its parent is a symbolic link, or the
                          parent is shared or owned by someone else. (A link
                          planted at `path` after the check is replaced by the
-                         rename, never written through.)
-        OSError:         If writing fails; the temporary file is removed.
+                         rename, never written through.) Also for every
+                         OSError ('Cannot use <path>: <reason>'); the
+                         temporary file is removed.
     """
     _require_dir_fd()
     _reject_dot_dot(os.fspath(path))
@@ -478,7 +549,12 @@ def atomic_write(path: StrPath, data: Union[bytes, str]) -> None:
     target = os.path.abspath(path)
     parent, name = os.path.split(target)
     payload = data.encode("utf-8") if isinstance(data, str) else data
-    pfd = _walk_existing(parent)
+    with _path_errors(target):
+        _atomic_write(parent, name, target, payload)
+
+
+def _atomic_write(parent: str, name: str, target: str, payload: bytes) -> None:
+    pfd = _reopen_readable(_walk_existing(parent))  # fsync needs a real descriptor
     try:
         _check_dir(pfd, parent, ours=True)
         if _is_symlink_at(name, pfd):

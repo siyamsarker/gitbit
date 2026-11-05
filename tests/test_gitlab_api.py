@@ -726,8 +726,9 @@ class TestExport:
     @responses.activate
     def test_write_error_raises(self, client: GitLabClient, tmp_path: Path) -> None:
         responses.get(f"{API}/projects/7/export/download", body=b"abc")
-        with pytest.raises(GitLabAPIError, match="download failed"):
+        with pytest.raises(UnsafePathError, match="Cannot use .*missing-dir"):
             client.download_export(7, str(tmp_path / "missing-dir" / "a.tar.gz"))
+        assert len(responses.calls) == 0
 
     @responses.activate
     def test_http_error_removes_part(self, client: GitLabClient, tmp_path: Path) -> None:

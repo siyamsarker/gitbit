@@ -1703,3 +1703,56 @@ class TestPrivateFilesystem:
                 assert len(errors) == 1 and str(locked / "m") in errors[0]
         finally:
             locked.chmod(0o700)
+
+    def test_search_only_ancestor_import_all_dry_run(self, tmp_path):
+        # G1: e.g. a root-owned 0711 /home on a shared host.
+        import os
+
+        import pytest
+
+        from gitbit import fsutil
+
+        if fsutil._SEARCH_FLAG == os.O_RDONLY:
+            pytest.skip("no O_PATH/O_SEARCH in this Python (macOS Python < 3.12)")
+        anc = tmp_path / "anc"
+        (anc / "me").mkdir(parents=True)
+        config = tmp_path / "c.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "global": {"mirrors_dir": str(anc / "me" / "mirrors")},
+                    "repos": [
+                        {"name": "R", "source": "https://h/r.git", "dest": "https://h/d.git"}
+                    ],
+                }
+            )
+        )
+        anc.chmod(0o311)
+        try:
+            result = CliRunner().invoke(main, ["import-all", "-c", str(config), "--dry-run"])
+        finally:
+            anc.chmod(0o700)
+        assert result.exit_code == 0, result.output
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert (anc / "me" / "mirrors").is_dir()
+
+    def test_inaccessible_ancestor_is_one_error_line(self, tmp_path):
+        anc = tmp_path / "anc"
+        (anc / "me" / "mirrors").mkdir(parents=True)
+        config = _make_config_file(tmp_path)
+        data = json.loads(open(config).read())
+        data["global"]["mirrors_dir"] = str(anc / "me" / "mirrors")
+        open(config, "w").write(json.dumps(data))
+        with patch("gitbit.cli.load_config") as load:
+            from gitbit.config import Config
+
+            load.return_value = Config.model_validate(data)
+            anc.chmod(0o000)
+            try:
+                result = CliRunner().invoke(main, ["import-all", "-c", config, "--dry-run"])
+            finally:
+                anc.chmod(0o700)
+        assert result.exit_code == 1
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        errors = [line for line in result.output.splitlines() if line.startswith("Error:")]
+        assert len(errors) == 1 and "Cannot use" in errors[0] and str(anc) in errors[0]

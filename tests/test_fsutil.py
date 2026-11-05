@@ -214,13 +214,28 @@ class TestSecureMkdir:
         with pytest.raises(UnsafePathError, match="not a directory"):
             fsutil.secure_mkdir(tmp_path / "x")
 
-    def test_other_open_errors_propagate(self, tmp_path: Path) -> None:
+    def test_unreadable_final_directory_is_a_clean_error(self, tmp_path: Path) -> None:
         d = tmp_path / "unreadable"
         d.mkdir()
         d.chmod(0o300)  # gitbit must be able to open the directory it uses
         try:
-            with pytest.raises(PermissionError):
+            with pytest.raises(UnsafePathError, match=r"Cannot use .*unreadable.*ermission"):
                 fsutil.secure_mkdir(d)
+        finally:
+            d.chmod(0o700)
+
+    def test_inaccessible_ancestor_is_a_clean_error(self, tmp_path: Path) -> None:
+        d = tmp_path / "locked"
+        (d / "x").mkdir(parents=True)
+        d.chmod(0o000)
+        try:
+            for call in (
+                lambda: fsutil.secure_mkdir(d / "x" / "new"),
+                lambda: fsutil.atomic_write(d / "x" / "f", "x"),
+                lambda: fsutil.open_nofollow(d / "x" / "f", os.O_WRONLY | os.O_CREAT),
+            ):
+                with pytest.raises(UnsafePathError, match=r"Cannot use .*locked"):
+                    call()
         finally:
             d.chmod(0o700)
 
@@ -232,12 +247,13 @@ class TestSecureMkdir:
         link = tmp_path / "link"
         link.symlink_to(tmp_path)
         mocker.patch("gitbit.fsutil._lstat", side_effect=FileNotFoundError("gone"))
-        with pytest.raises(OSError) as info:
+        with pytest.raises(UnsafePathError, match="Cannot use") as info:
             fsutil.secure_mkdir(link)
-        assert not isinstance(info.value, FileNotFoundError)
+        cause = info.value.__cause__
+        assert isinstance(cause, OSError) and not isinstance(cause, FileNotFoundError)
         # macOS reports ENOTDIR for O_DIRECTORY|O_NOFOLLOW on a link (observed
         # here); ELOOP/EMLINK elsewhere. fsutil classifies by lstat, not errno.
-        assert info.value.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR)
+        assert cause.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR)
 
     # Creating files owned by another user needs root; these tests pretend to
     # be another user (os.geteuid) or fake the owner in os.fstat instead.
@@ -255,30 +271,33 @@ class TestSecureMkdir:
             fsutil.secure_mkdir(tmp_path / "new")
         assert not (tmp_path / "new").exists()
 
-    def _fake_owner(self, mocker, call: int, uid: int) -> None:
+    def _fake_owner(self, mocker, path: Path, uid: int) -> None:
+        """os.fstat reports `uid` as the owner of the directory at `path`."""
         real_fstat = os.fstat
-        calls: list[int] = []
 
         def fstat(fd: int) -> os.stat_result:
             st = real_fstat(fd)
-            calls.append(fd)
-            if len(calls) == call:
-                fields = list(st)
-                fields[stat.ST_UID] = uid
-                return os.stat_result(fields)
-            return st
+            try:
+                target = os.lstat(path)
+            except FileNotFoundError:
+                return st
+            if (st.st_dev, st.st_ino) != (target.st_dev, target.st_ino):
+                return st
+            fields = list(st)
+            fields[stat.ST_UID] = uid
+            return os.stat_result(fields)
 
         mocker.patch("gitbit.fsutil.os.fstat", side_effect=fstat)
 
     def test_concurrently_created_directory_of_another_user_refused(
         self, tmp_path: Path, mocker
     ) -> None:
-        self._fake_owner(mocker, call=2, uid=os.geteuid() + 1)  # the new component
+        self._fake_owner(mocker, tmp_path / "new", uid=os.geteuid() + 1)  # once created
         with pytest.raises(UnsafePathError, match="not owned by"):
             fsutil.secure_mkdir(tmp_path / "new")
 
     def test_root_owned_ancestor_accepted(self, tmp_path: Path, mocker) -> None:
-        self._fake_owner(mocker, call=1, uid=0)  # the existing ancestor, like /srv
+        self._fake_owner(mocker, tmp_path, uid=0)  # the existing ancestor, like /srv
         fsutil.secure_mkdir(tmp_path / "new")
         assert _mode(tmp_path / "new") == 0o700
 
@@ -328,9 +347,14 @@ class TestOpenNofollow:
             fsutil.open_nofollow(link, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
         assert (outside / "victim.txt").read_text() == "original"
 
-    def test_other_errors_propagate(self, tmp_path: Path) -> None:
-        with pytest.raises(FileNotFoundError):
+    def test_other_errors(self, tmp_path: Path) -> None:
+        with pytest.raises(UnsafePathError, match="Cannot use .*missing"):
             fsutil.open_nofollow(tmp_path / "missing" / "f", os.O_WRONLY | os.O_CREAT)
+        (tmp_path / "ro").write_text("x")
+        (tmp_path / "ro").chmod(0o400)
+        with pytest.raises(UnsafePathError, match="Cannot use .*ro.*ermission"):
+            fsutil.open_nofollow(tmp_path / "ro", os.O_WRONLY)
+        # EEXIST stays a FileExistsError: callers use O_EXCL to detect races.
         (tmp_path / "f").write_text("x")
         with pytest.raises(FileExistsError):
             fsutil.open_nofollow(tmp_path / "f", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
@@ -385,7 +409,7 @@ class TestAtomicWrite:
 
     def test_directory_fsync_other_error_raised(self, tmp_path: Path, mocker) -> None:
         self._fsync_failing_second(mocker, OSError(errno.EIO, "I/O error"))
-        with pytest.raises(OSError, match="I/O error"):
+        with pytest.raises(UnsafePathError, match="Cannot use .*I/O error"):
             fsutil.atomic_write(tmp_path / "f", "x")
 
     def test_symlink_target_refused_and_unchanged(self, tmp_path: Path, outside: Path) -> None:
@@ -426,8 +450,10 @@ class TestAtomicWrite:
         moved = tmp_path / "reports-original"
         real_open_dir = fsutil._open_dir
 
-        def open_then_swap(path: str, shown: str, dir_fd: int | None = None) -> int:
-            fd = real_open_dir(path, shown, dir_fd=dir_fd)
+        def open_then_swap(
+            path: str, shown: str, dir_fd: int | None = None, flags: int = fsutil._DIR_FLAGS
+        ) -> int:
+            fd = real_open_dir(path, shown, dir_fd=dir_fd, flags=flags)
             if shown == str(parent):  # right after the parent itself was opened
                 parent.rename(moved)
                 parent.symlink_to(outside, target_is_directory=True)
@@ -463,13 +489,13 @@ class TestAtomicWrite:
         assert sorted(p.name for p in tmp_path.iterdir()) == ["adir"]
 
     def test_missing_parent_raises(self, tmp_path: Path) -> None:
-        with pytest.raises(FileNotFoundError):
+        with pytest.raises(UnsafePathError, match="Cannot use .*missing"):
             fsutil.atomic_write(tmp_path / "missing" / "f", "x")
         assert list(tmp_path.iterdir()) == []
 
     def test_failed_replace_removes_temp_file(self, tmp_path: Path, mocker) -> None:
         mocker.patch("gitbit.fsutil.os.replace", side_effect=OSError("disk full"))
-        with pytest.raises(OSError, match="disk full"):
+        with pytest.raises(UnsafePathError, match="disk full"):
             fsutil.atomic_write(tmp_path / "f", "x")
         assert list(tmp_path.iterdir()) == []
 
@@ -478,7 +504,7 @@ class TestAtomicWrite:
     ) -> None:
         (tmp_path / "f").write_text("old")
         mocker.patch("gitbit.fsutil.os.fsync", side_effect=OSError(errno.ENOSPC, "No space"))
-        with pytest.raises(OSError, match="No space"):
+        with pytest.raises(UnsafePathError, match="No space"):
             fsutil.atomic_write(tmp_path / "f", "new")
         assert [p.name for p in tmp_path.iterdir()] == ["f"]
         assert (tmp_path / "f").read_text() == "old"
@@ -489,7 +515,7 @@ class TestAtomicWrite:
         victim.write_text("original")
         mocker.patch("gitbit.fsutil.secrets.token_hex", return_value="fixed")
         (tmp_path / ".f.fixed").symlink_to(victim)
-        with pytest.raises(FileExistsError):
+        with pytest.raises(UnsafePathError, match="File exists"):
             fsutil.atomic_write(tmp_path / "f", "x")
         assert victim.read_text() == "original"
         assert not (tmp_path / "f").exists()
@@ -671,6 +697,85 @@ class TestResolveTrusted:
         (sticky / "x").mkdir(parents=True)
         sticky.chmod(0o1777)
         assert fsutil.resolve_trusted(sticky / "x" / "m") == str(sticky / "x" / "m")
+
+
+_SEARCH_ONLY = pytest.mark.skipif(
+    fsutil._SEARCH_FLAG == os.O_RDONLY,
+    reason="this Python exposes no O_PATH/O_SEARCH/O_EXEC (macOS Python < 3.12)",
+)
+
+
+class TestSearchOnlyAncestor:
+    """G1: ancestors are opened search-only, like path lookup itself needs."""
+
+    @pytest.fixture()
+    def anc(self, tmp_path: Path, outside: Path):
+        # 0311: the owner may traverse and create, but not list (read). A
+        # root-owned 0711 /home is the same for every other user.
+        anc = tmp_path / "anc"
+        (anc / "x").mkdir(parents=True)
+        (anc / "link").symlink_to(outside, target_is_directory=True)
+        anc.chmod(0o311)
+        yield anc
+        anc.chmod(0o700)
+
+    def test_ancestor_cannot_be_read(self, anc: Path) -> None:
+        with pytest.raises(PermissionError):
+            os.listdir(anc)
+
+    @_SEARCH_ONLY
+    def test_files_and_directories_below_it_work(self, anc: Path) -> None:
+        assert fsutil.resolve_trusted(anc / "x" / "m") == str(anc / "x" / "m")
+        fsutil.secure_mkdir(anc / "x" / "m")
+        fsutil.secure_mkdir(anc / "x")  # the final directory itself is readable
+        fsutil.secure_mkdir(anc / "new")  # created inside the search-only ancestor
+        fsutil.atomic_write(anc / "x" / "f", "data")
+        os.close(fsutil.open_nofollow(anc / "x" / "lock", os.O_RDWR | os.O_CREAT))
+        assert (anc / "x" / "f").read_text() == "data"
+        assert _mode(anc / "x" / "m") == _mode(anc / "new") == 0o700
+
+    @_SEARCH_ONLY
+    def test_symlink_at_that_level_still_refused(self, anc: Path, outside: Path) -> None:
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.secure_mkdir(anc / "link" / "new")
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.atomic_write(anc / "link" / "f", "x")
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.open_nofollow(anc / "link" / "f", os.O_WRONLY | os.O_CREAT)
+        assert sorted(os.listdir(outside)) == ["victim.txt"]
+
+    def test_descriptor_for_a_link_is_refused(self, tmp_path: Path, mocker) -> None:
+        # Linux O_PATH|O_NOFOLLOW can return a descriptor for the link itself;
+        # simulated here (macOS refuses at open): the fstat check catches it.
+        (tmp_path / "d").mkdir()
+        real_fstat, real_lstat = os.fstat, fsutil._lstat
+        d = os.lstat(tmp_path / "d")
+
+        def is_d(st: os.stat_result) -> bool:
+            return (st.st_dev, st.st_ino) == (d.st_dev, d.st_ino)
+
+        def as_link(st: os.stat_result) -> os.stat_result:
+            fields = list(st)
+            fields[stat.ST_MODE] = stat.S_IFLNK | 0o777
+            return os.stat_result(fields)
+
+        mocker.patch(
+            "gitbit.fsutil.os.fstat",
+            side_effect=lambda fd: (lambda st: as_link(st) if is_d(st) else st)(real_fstat(fd)),
+        )
+        mocker.patch(
+            "gitbit.fsutil._lstat",
+            side_effect=lambda n, dfd: (lambda st: as_link(st) if is_d(st) else st)(
+                real_lstat(n, dfd)
+            ),
+        )
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil.secure_mkdir(tmp_path / "d" / "new")
+        assert not (tmp_path / "d" / "new").exists()
+
+    def test_search_flag_matches_this_platform(self) -> None:
+        expected = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
+        assert fsutil._SEARCH_FLAG == expected
 
 
 class TestSwappedAfterResolution:

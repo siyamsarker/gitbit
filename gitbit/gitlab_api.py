@@ -677,10 +677,7 @@ class GitLabClient:
             raise UnsafePathError(
                 f"Refusing to write {part}: it appeared while gitbit was preparing the download"
             ) from e
-        except OSError as e:
-            raise GitLabAPIError(
-                redact(f"Export download failed: cannot create {part}: {e}")
-            ) from e
+        # Any other failure is an UnsafePathError ('Cannot use <path>: ...').
         written = 0
         fh = os.fdopen(fd, "wb")
         try:
