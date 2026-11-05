@@ -18,6 +18,17 @@ Security guarantees
       .git/config. As a backstop every message is passed through
       redact.redact(), and redact_args masks given argument positions.
 
+  No option injection
+      Every URL or path that comes from configuration or a server is passed
+      after '--' (clone's init, remote set-url, push, ls-remote, the guard's
+      ls-remote --get-url / config --get-urlmatch, lfs push, symbolic-ref,
+      bundle list-heads), so a value such as '--upload-pack=<cmd>' is a
+      repository name to git, never an option (proven with real git in
+      tests/test_git_injection.py; config.remote_url_problem() refuses such
+      values earlier). `git config --file <path>` needs no '--': --file
+      always consumes the next argument. auth.build_auth_env() allows only
+      the https, http, ssh and file transports (ext:: would run a command).
+
   No interactive prompts
       stdin is /dev/null, and auth.build_auth_env() sets GIT_TERMINAL_PROMPT=0
       and SSH BatchMode, so a missing credential fails fast instead of hanging.
@@ -496,11 +507,11 @@ def clone_mirror(
     repository it creates, which no check outside that repository can see.
     So, inside <partial> = partial_path(local_dir) ('<mirrors>/.partial/<name>'):
 
-        git init -q --bare <partial>
+        git init -q --bare -- <partial>
         git config -- remote.origin.{url,tagopt,fetch,mirror} ...   (as clone writes)
         ensure_tls_verification(src_url, cwd=<partial>)
         git fetch --prune origin '+refs/*:refs/*'
-        git ls-remote --symref origin HEAD  ->  git symbolic-ref HEAD <ref>
+        git ls-remote --symref origin HEAD  ->  git symbolic-ref -- HEAD <ref>
 
     and <partial> is renamed to local_dir once all of it succeeds.
     The result has the same refs, HEAD and origin configuration as a mirror
@@ -525,7 +536,7 @@ def clone_mirror(
         ["git", "config", "--", key, value] for key, value in _mirror_remote_config(src_url)
     ]
     if dry_run:
-        _run_command(["git", "init", "-q", "--bare", partial], env=env, dry_run=True)
+        _run_command(["git", "init", "-q", "--bare", "--", partial], env=env, dry_run=True)
         for cmd in (*configure, fetch_cmd):
             _run_command(cmd, cwd=partial, env=env, timeout=timeout, dry_run=True)
         return
@@ -542,7 +553,7 @@ def clone_mirror(
 
     def _attempt() -> None:
         _remove_partial(partial)
-        _run_command(["git", "init", "-q", "--bare", partial], env=env, timeout=60)
+        _run_command(["git", "init", "-q", "--bare", "--", partial], env=env, timeout=60)
         for cmd in configure:
             _run_command(cmd, cwd=partial, env=env, timeout=60)
         ensure_tls_verification(src_url, env=env, cwd=partial)
@@ -556,7 +567,7 @@ def clone_mirror(
         for line in head.splitlines():
             if line.startswith("ref: ") and line.endswith("\tHEAD"):
                 ref = line[len("ref: ") : -len("\tHEAD")]
-                _run_command(["git", "symbolic-ref", "HEAD", ref], cwd=partial, env=env)
+                _run_command(["git", "symbolic-ref", "--", "HEAD", ref], cwd=partial, env=env)
                 break
 
     try:
@@ -578,7 +589,7 @@ def fetch_mirror(
     """Update an existing bare mirror with every ref from the source.
 
     Runs from within the mirror directory:
-        git remote set-url origin <src_url>
+        git remote set-url -- origin <src_url>
         git fetch --prune origin '+refs/*:refs/*'
 
     set-url keeps the mirror pointed at the URL currently in the config (and
@@ -592,7 +603,7 @@ def fetch_mirror(
         GitOperationError: If the fetch fails after all retry attempts.
     """
     _run_command(
-        ["git", "remote", "set-url", "origin", src_url],
+        ["git", "remote", "set-url", "--", "origin", src_url],
         cwd=local_dir,
         env=env,
         timeout=60,
@@ -621,7 +632,7 @@ def push_mirror(
     """Push every ref from a local mirror to a destination, forcing updates.
 
     Runs from within the mirror directory:
-        git push --prune <dest_url> '+refs/*:refs/*' '^refs/merge-requests/*' ...
+        git push --prune -- <dest_url> '+refs/*:refs/*' '^refs/merge-requests/*' ...
 
     Equivalent to 'git push --mirror' except that refs matching exclude_refs
     are neither pushed nor pruned. By default these are GitLab's internal
@@ -640,7 +651,7 @@ def push_mirror(
     if not dry_run:
         ensure_tls_verification(dest_url, env=env, cwd=local_dir, push=True)
     _retryable_run(
-        ["git", "push", "--prune", dest_url, MIRROR_REFSPEC]
+        ["git", "push", "--prune", "--", dest_url, MIRROR_REFSPEC]
         + [f"^{pattern}" for pattern in exclude_refs],
         cwd=local_dir,
         env=env,
@@ -847,7 +858,7 @@ def ensure_tls_verification(
     Runs in exactly the environment and directory the network operation will
     use, so every config file it would read is considered:
 
-      1. URL rewriting: `git ls-remote --get-url <url>` applies
+      1. URL rewriting: `git ls-remote --get-url -- <url>` applies
          url.<base>.insteadOf; any difference fails. For a push, any
          url.<base>.pushInsteadOf prefix of the URL fails too (git applies
          those only when pushing). git-lfs applies these rules to its
@@ -873,7 +884,7 @@ def ensure_tls_verification(
     def git_config(*args: str) -> str:
         return _run_command(["git", *args], cwd=cwd, env=env, timeout=60, check=False).stdout
 
-    effective = git_config("ls-remote", "--get-url", url).strip()
+    effective = git_config("ls-remote", "--get-url", "--", url).strip()
     if effective != url:
         raise GitUrlRewriteError(
             f"a git url.<base>.insteadOf rule rewrites {redact(url)} to {redact(effective)}; "
@@ -891,7 +902,7 @@ def ensure_tls_verification(
                 )
     for candidate in dict.fromkeys((url, url.rstrip("/") + "/")):
         verify = git_config(
-            "config", "--get-urlmatch", "--bool", "http.sslVerify", candidate
+            "config", "--get-urlmatch", "--bool", "--", "http.sslVerify", candidate
         ).strip()
         if verify != "true":
             raise TLSVerificationDisabledError(
@@ -901,7 +912,7 @@ def ensure_tls_verification(
                 "git config or the mirror's config — gitbit never talks to a server over "
                 "unverified TLS"
             )
-        for line in git_config("config", "--get-urlmatch", "http", candidate).splitlines():
+        for line in git_config("config", "--get-urlmatch", "--", "http", candidate).splitlines():
             key, sep, value = line.partition(" ")
             key = key.lower()
             if key in _HTTP_ALLOWED_KEYS:
@@ -996,7 +1007,7 @@ def lfs_push_all(
     """Upload every Git LFS object in the local mirror to the destination.
 
     Runs from within the mirror directory, after check_lfsconfig():
-        git lfs push --all <dest_url>
+        git lfs push --all -- <dest_url>
 
     Must run BEFORE push_mirror(): GitLab rejects a ref push that references
     LFS objects the server does not have yet ("LFS objects are missing").
@@ -1014,7 +1025,7 @@ def lfs_push_all(
         check_lfsconfig(local_dir, dest_url)
         _ensure_lfs_tls(dest_url, forced, local_dir, push=True)
     _retryable_run(
-        ["git", "lfs", "push", "--all", dest_url],
+        ["git", "lfs", "push", "--all", "--", dest_url],
         cwd=local_dir,
         env=forced,
         timeout=timeout,
@@ -1046,7 +1057,7 @@ def ls_remote(url: str, *, env: dict[str, str], timeout: int) -> dict[str, str]:
         TLSVerificationDisabledError: If git config disables TLS for `url`.
     """
     ensure_tls_verification(url, env=env)
-    out = _retryable_run(["git", "ls-remote", url], env=env, timeout=timeout).stdout
+    out = _retryable_run(["git", "ls-remote", "--", url], env=env, timeout=timeout).stdout
     refs: dict[str, str] = {}
     for line in out.splitlines():
         sha, _, name = line.partition("\t")

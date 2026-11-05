@@ -9,6 +9,7 @@ Each test first shows the threat with plain git where that is meaningful.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -139,3 +140,114 @@ class TestProtocolAllowlist:
             git_ops.ls_remote(url, env=env, timeout=30)
         assert "gitlab.example.com" in log.read_text()
         assert "git-upload-pack" in log.read_text()
+
+
+def _mirror(tmp_path: Path, source: Path) -> Path:
+    """A bare mirror of `source` (origin = source), made with plain git."""
+    mirror = tmp_path / "m.git"
+    subprocess.run(["git", "clone", "-q", "--mirror", str(source), str(mirror)], check=True)
+    return mirror
+
+
+def _local_env(url: str) -> dict[str, str]:
+    return build_auth_env(None, child_env(), url=url)
+
+
+class TestEndOfOptions:
+    """S6(c): user-controlled URLs and paths reach git after '--', never as options."""
+
+    def test_ls_remote(self, tmp_path: Path, source: Path, monkeypatch) -> None:
+        marker = tmp_path / "pwned"
+        value = f"--upload-pack=touch {marker}"
+        # The threat: in a repository with a default remote (as clone_mirror's
+        # staging repo), the value is an option and git runs the command.
+        mirror = _mirror(tmp_path, source)
+        subprocess.run(
+            ["git", "ls-remote", value], cwd=mirror, env=child_env(), capture_output=True
+        )
+        assert marker.exists()
+        marker.unlink()
+        monkeypatch.chdir(mirror)
+        with pytest.raises(GitOperationError) as exc:
+            git_ops.ls_remote(value, env=_local_env(value), timeout=30)
+        assert not marker.exists()
+        assert "strange pathname" in str(exc.value)  # read as a repository
+
+    def test_fetch_mirror_stores_the_value_as_url(self, tmp_path: Path, source: Path) -> None:
+        mirror = _mirror(tmp_path, source)
+        value = "-oProxyCommand=x"
+        plain = subprocess.run(
+            ["git", "remote", "set-url", "origin", value],
+            cwd=mirror,
+            capture_output=True,
+            text=True,
+        )
+        assert plain.returncode != 0 and "unknown switch" in plain.stderr  # parsed as an option
+        with pytest.raises(GitOperationError, match="strange pathname"):
+            git_ops.fetch_mirror(
+                str(mirror), value, env=_local_env(value), timeout=30, dry_run=False
+            )
+        url = subprocess.run(
+            ["git", "config", "remote.origin.url"], cwd=mirror, capture_output=True, text=True
+        )
+        assert url.stdout.strip() == value  # set-url took it as the new URL
+
+    def test_push_mirror(self, tmp_path: Path, source: Path) -> None:
+        mirror = _mirror(tmp_path, source)
+        marker = tmp_path / "pwned"
+        value = f"--receive-pack=touch {marker}"
+        with pytest.raises(GitOperationError) as exc:
+            git_ops.push_mirror(
+                str(mirror), value, env=_local_env(value), timeout=30, dry_run=False
+            )
+        assert not marker.exists()
+        assert "strange pathname" in str(exc.value)
+
+    def test_lfs_push_all(self, tmp_path: Path, source: Path) -> None:
+        mirror = _mirror(tmp_path, source)
+        value = "-oFoo"
+        plain = subprocess.run(
+            ["git", "lfs", "push", "--all", value], cwd=mirror, capture_output=True, text=True
+        )
+        assert plain.returncode != 0 and "flag" in plain.stderr  # parsed as an option
+        with pytest.raises(GitOperationError, match="Invalid remote name"):
+            git_ops.lfs_push_all(
+                str(mirror), value, env=_local_env(value), timeout=30, dry_run=False
+            )
+
+    def test_bundle_list_heads(self, tmp_path: Path, source: Path, monkeypatch) -> None:
+        from gitbit.archive import _bundle_heads
+
+        monkeypatch.chdir(tmp_path)
+        bundle = "-x.bundle"
+        subprocess.run(
+            ["git", "bundle", "create", str(tmp_path / bundle), "--all"],
+            cwd=source,
+            check=True,
+            capture_output=True,
+        )
+        plain = subprocess.run(
+            ["git", "bundle", "list-heads", bundle], capture_output=True, text=True
+        )
+        assert plain.returncode != 0  # parsed as an option
+        assert "refs/heads/main" in _bundle_heads(bundle)
+
+    def test_mirror_origin_url_file_option_takes_any_path(
+        self, tmp_path: Path, source: Path, monkeypatch
+    ) -> None:
+        """--file consumes its value even when it starts with '-' (no '--' needed)."""
+        mirror = _mirror(tmp_path, source)
+        os.rename(mirror, tmp_path / "-m.git")
+        monkeypatch.chdir(tmp_path)
+        assert git_ops.mirror_origin_url("-m.git") == str(source)
+
+    def test_clone_mirror_paths_and_head(self, tmp_path: Path, source: Path, monkeypatch) -> None:
+        """init gets its directory after '--', symbolic-ref its ref; a relative '-' path works."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(git_ops, "check_disk_space", lambda *a, **k: None)
+        url = str(source)
+        git_ops.clone_mirror(url, "-clone", env=_local_env(url), timeout=30, dry_run=False)
+        head = subprocess.run(
+            ["git", "symbolic-ref", "HEAD"], cwd=tmp_path / "-clone", capture_output=True, text=True
+        )
+        assert head.stdout.strip() == "refs/heads/main"

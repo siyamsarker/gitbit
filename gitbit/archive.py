@@ -54,7 +54,7 @@ class ArchiveInfo:
 
 def _bundle_heads(path: str) -> dict[str, str]:
     """Return {refname: sha} listed by `git bundle list-heads` (HEAD excluded)."""
-    out = git_ops._run_command(["git", "bundle", "list-heads", path], timeout=600).stdout
+    out = git_ops._run_command(["git", "bundle", "list-heads", "--", path], timeout=600).stdout
     refs: dict[str, str] = {}
     for line in out.splitlines():
         sha, _, name = line.partition(" ")

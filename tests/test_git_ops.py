@@ -232,7 +232,7 @@ def fake_git(
 
     def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
         if cmd[1:3] == ["ls-remote", "--get-url"]:
-            return _ok((rewrite or {}).get(cmd[3], cmd[3]) + "\n")
+            return _ok((rewrite or {}).get(cmd[-1], cmd[-1]) + "\n")
         if "--get-regexp" in cmd:
             return _ok(push_rules)
         if "--get-urlmatch" in cmd:
@@ -274,7 +274,7 @@ class TestCloneMirror:
         mocker.patch("subprocess.run", side_effect=run)
         clone_mirror("https://h/o/r.git", local_dir, env={}, timeout=120, dry_run=False)
         cmds = [c for c, _ in calls]
-        assert cmds[0] == ["git", "init", "-q", "--bare", partial]
+        assert cmds[0] == ["git", "init", "-q", "--bare", "--", partial]
         assert cmds[1:5] == [
             ["git", "config", "--", "remote.origin.url", "https://h/o/r.git"],
             ["git", "config", "--", "remote.origin.tagopt", "--no-tags"],
@@ -285,7 +285,7 @@ class TestCloneMirror:
         fetch = cmds.index(["git", "fetch", "--prune", "origin", "+refs/*:refs/*"])
         assert guard and guard[0] > 4 and guard[0] < fetch  # guard after config, before fetch
         assert cmds[fetch + 1] == ["git", "ls-remote", "--symref", "origin", "HEAD"]
-        assert cmds[-1] == ["git", "symbolic-ref", "HEAD", "refs/heads/dev"]
+        assert cmds[-1] == ["git", "symbolic-ref", "--", "HEAD", "refs/heads/dev"]
         assert all(cwd == partial for _, cwd in calls[1:])  # everything inside the new repo
         assert Path(local_dir).is_dir()
         assert not Path(partial).exists()
@@ -423,12 +423,12 @@ class TestTlsVerificationGuard:
         ensure_tls_verification(self.URL, env={"A": "1"}, cwd=str(tmp_path), push=True)
         calls = mock_run.call_args_list
         assert [c[0][0][1:] for c in calls] == [
-            ["ls-remote", "--get-url", self.URL],
+            ["ls-remote", "--get-url", "--", self.URL],
             ["config", "-z", "--get-regexp", r"^url\..*\.pushinsteadof$"],
-            ["config", "--get-urlmatch", "--bool", "http.sslVerify", self.URL],
-            ["config", "--get-urlmatch", "http", self.URL],
-            ["config", "--get-urlmatch", "--bool", "http.sslVerify", self.URL + "/"],
-            ["config", "--get-urlmatch", "http", self.URL + "/"],
+            ["config", "--get-urlmatch", "--bool", "--", "http.sslVerify", self.URL],
+            ["config", "--get-urlmatch", "--", "http", self.URL],
+            ["config", "--get-urlmatch", "--bool", "--", "http.sslVerify", self.URL + "/"],
+            ["config", "--get-urlmatch", "--", "http", self.URL + "/"],
         ]
         assert all(c[1]["cwd"] == str(tmp_path) and c[1]["env"] == {"A": "1"} for c in calls)
         mock_run.reset_mock()
@@ -583,7 +583,7 @@ class TestFetchMirror:
         mock_run = mocker.patch("subprocess.run", side_effect=fake_git())
         fetch_mirror(str(tmp_path), "https://h/g/p.git", env={}, timeout=120, dry_run=False)
         calls = [c[0][0] for c in mock_run.call_args_list]
-        assert calls[0] == ["git", "remote", "set-url", "origin", "https://h/g/p.git"]
+        assert calls[0] == ["git", "remote", "set-url", "--", "origin", "https://h/g/p.git"]
         # Then the TLS guard (git ls-remote --get-url, git config ...), then the fetch.
         assert calls[1][1:3] == ["ls-remote", "--get-url"]
         assert all(c[1] == "config" for c in calls[2:-1])
@@ -605,8 +605,8 @@ class TestPushMirror:
         mock_run = mocker.patch("subprocess.run", return_value=_ok())
         push_mirror(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
         args = mock_run.call_args[0][0]
-        assert args[:5] == ["git", "push", "--prune", "git@b:m/r.git", "+refs/*:refs/*"]
-        assert args[5:] == [f"^{p}" for p in DEFAULT_EXCLUDED_REFS]
+        assert args[:6] == ["git", "push", "--prune", "--", "git@b:m/r.git", "+refs/*:refs/*"]
+        assert args[6:] == [f"^{p}" for p in DEFAULT_EXCLUDED_REFS]
 
     def test_custom_exclusions(self, mocker, tmp_path: Path) -> None:
         mock_run = mocker.patch("subprocess.run", return_value=_ok())
@@ -618,7 +618,7 @@ class TestPushMirror:
             dry_run=False,
             exclude_refs=["refs/x/*"],
         )
-        assert mock_run.call_args[0][0][5:] == ["^refs/x/*"]
+        assert mock_run.call_args[0][0][6:] == ["^refs/x/*"]
 
     def test_dry_run_does_not_call_subprocess(self, mocker, tmp_path: Path) -> None:
         mock_run = mocker.patch("subprocess.run")
@@ -782,7 +782,7 @@ class TestLfs:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
         mock_run = mocker.patch("subprocess.run", side_effect=_tls_guard_ok)
         lfs_push_all(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
-        assert mock_run.call_args[0][0] == ["git", "lfs", "push", "--all", "git@b:m/r.git"]
+        assert mock_run.call_args[0][0] == ["git", "lfs", "push", "--all", "--", "git@b:m/r.git"]
         assert ("lfs.allowincompletepush", "false") in _git_config(mock_run.call_args.kwargs["env"])
 
     def test_lfs_available_timeout_is_false(self, mocker) -> None:
