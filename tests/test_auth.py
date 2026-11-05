@@ -903,7 +903,8 @@ class TestChildEnv:
     def test_no_url_scoped_ssl_verify_for_non_http_remotes(self) -> None:
         for url in ("git@gitlab.example.com:g/p.git", "/srv/p.git", None):
             keys = [k for k, _ in git_config(build_auth_env(None, {}, url=url))]
-            assert keys == ["http.sslVerify", "http.followRedirects"]
+            http_keys = [k for k in keys if k.startswith("http.")]
+            assert http_keys == ["http.sslVerify", "http.followRedirects"]
 
 
 class TestGitRedirects:

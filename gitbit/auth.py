@@ -35,6 +35,29 @@ On top of that:
     git_follow_redirects opts in ("initial", git's default). git-lfs uses its
     own HTTP client, so this does not cover LFS transfers.
 
+Transport allowlist
+-------------------
+build_auth_env() lets git use only the transports in ALLOWED_PROTOCOLS:
+https, http, ssh (also git+ssh://, ssh+git:// and scp-like [user@]host:path)
+and file (local paths and file:// URLs: local mirrors and tests). Everything
+else — git://, ext:: (runs a command), fd:: and any other remote helper
+('<name>::...') — fails with "transport '<name>' not allowed" (git-config(1),
+protocol.allow / protocol.<name>.allow). Two layers, both env-scoped:
+
+  - GIT_CONFIG_* entries protocol.allow=never plus protocol.<name>.allow=always
+    for each allowed transport. Alone they are not enough: a per-protocol
+    key in any config file (protocol.ext.allow=always in ~/.gitconfig)
+    beats the generic protocol.allow (proven in tests/test_git_injection.py).
+  - GIT_ALLOW_PROTOCOL=https:http:ssh:file, which git documents as "behave
+    as if protocol.allow is set to never, and each of the listed protocols
+    has protocol.<name>.allow set to always (overriding any existing
+    configuration)". GIT_ALLOW_PROTOCOL is never copied from gitbit's own
+    environment (child_env), so it always has this value.
+
+http is allowed as a transport: config validation decides where http:// may
+be used (never with token auth unless allow_insecure_http), and the
+credential helper never answers it.
+
 SSH authentication
 ------------------
 gitbit sets the GIT_SSH_COMMAND environment variable. The options used are:
@@ -188,6 +211,11 @@ def child_env(exclude: Iterable[Optional[str]] = ()) -> dict[str, str]:
 
 # Environment variable naming the only host[:port] the helper answers for.
 HOST_ENV_VAR = "GITBIT_GIT_HOST"
+
+# The only git transports gitbit lets git use (see "Transport allowlist" in
+# the module docstring). 'file' covers local paths as well as file:// URLs;
+# 'ssh' covers ssh://, git+ssh://, ssh+git:// and scp-like remotes.
+ALLOWED_PROTOCOLS = ("https", "http", "ssh", "file")
 
 # Inline git credential helper. git runs it via the shell with the action
 # ("get", "store" or "erase") as $1 and the request ("key=value" lines ending
@@ -407,6 +435,7 @@ def build_auth_env(
     # By default a server (or proxy) cannot silently send the mirror to other
     # content via an HTTP redirect; the scoped helper already protects the token.
     add_git_config(env, "http.followRedirects", "initial" if follow_redirects else "false")
+    _allow_protocols(env)
 
     # Quoting (shlex.join) is required because git interprets GIT_SSH_COMMAND
     # as a shell string: a key path with spaces or metacharacters would
@@ -437,6 +466,16 @@ def build_auth_env(
         add_git_config(env, "credential.helper", "")
         add_git_config(env, f"credential.https://{host}.helper", _CREDENTIAL_HELPER)
     return env
+
+
+def _allow_protocols(env: dict[str, str]) -> None:
+    """Restrict git to ALLOWED_PROTOCOLS (see "Transport allowlist" in the module docstring)."""
+    add_git_config(env, "protocol.allow", "never")
+    for name in ALLOWED_PROTOCOLS:
+        add_git_config(env, f"protocol.{name}.allow", "always")
+    # A per-protocol key in any config file (protocol.ext.allow=always) beats
+    # the generic protocol.allow above; GIT_ALLOW_PROTOCOL overrides all of it.
+    env["GIT_ALLOW_PROTOCOL"] = ":".join(ALLOWED_PROTOCOLS)
 
 
 def _https_host(url: str) -> Optional[str]:
