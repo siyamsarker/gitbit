@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gitbit.auth import add_git_config
 from gitbit.config import DEFAULT_EXCLUDED_REFS
 from gitbit.exceptions import (
     AuthError,
@@ -227,6 +228,7 @@ def fake_git(
     rewrite: dict[str, str] | None = None,
     push_rules: str = "",
     http_keys: str = "http.sslverify true\n",
+    follow: str = "false",
 ) -> Callable[..., subprocess.CompletedProcess]:
     """subprocess.run stand-in answering the TLS guard's git queries; all else succeeds."""
 
@@ -235,6 +237,8 @@ def fake_git(
             return _ok((rewrite or {}).get(cmd[-1], cmd[-1]) + "\n")
         if "--get-regexp" in cmd:
             return _ok(push_rules)
+        if "http.followRedirects" in cmd:
+            return _ok(follow + "\n")
         if "--get-urlmatch" in cmd:
             return _ok(verify if "--bool" in cmd else http_keys)
         return _ok()
@@ -426,8 +430,10 @@ class TestTlsVerificationGuard:
             ["ls-remote", "--get-url", "--", self.URL],
             ["config", "-z", "--get-regexp", r"^url\..*\.pushinsteadof$"],
             ["config", "--get-urlmatch", "--bool", "--", "http.sslVerify", self.URL],
+            ["config", "--get-urlmatch", "--", "http.followRedirects", self.URL],
             ["config", "--get-urlmatch", "--", "http", self.URL],
             ["config", "--get-urlmatch", "--bool", "--", "http.sslVerify", self.URL + "/"],
+            ["config", "--get-urlmatch", "--", "http.followRedirects", self.URL + "/"],
             ["config", "--get-urlmatch", "--", "http", self.URL + "/"],
         ]
         assert all(c[1]["cwd"] == str(tmp_path) and c[1]["env"] == {"A": "1"} for c in calls)
@@ -437,9 +443,43 @@ class TestTlsVerificationGuard:
             self.URL + "//",
             self.URL + "//",
             self.URL + "//",
+            self.URL + "//",
+            self.URL + "/",
             self.URL + "/",
             self.URL + "/",
         ]
+
+    @pytest.mark.parametrize(
+        "forced, effective, ok",
+        [
+            (None, "false", True),  # env forces nothing: gitbit's default applies
+            ("false", "false", True),
+            ("initial", "initial", True),
+            ("false", "initial", False),  # one of gitbit's values, but not this run's
+            ("initial", "false", False),
+            ("false", "true", False),
+            ("false", "", False),
+        ],
+    )
+    def test_follow_redirects_must_be_this_runs_value(
+        self, mocker, forced: str | None, effective: str, ok: bool
+    ) -> None:
+        env: dict[str, str] = {}
+        if forced is not None:
+            add_git_config(env, "HTTP.FollowRedirects", forced)  # names: case-insensitive
+        keys = f"http.sslverify true\nhttp.followredirects {effective}\n"
+        mocker.patch("subprocess.run", side_effect=fake_git(follow=effective, http_keys=keys))
+        if ok:
+            ensure_tls_verification(self.URL, env=env)
+        else:
+            with pytest.raises(TLSTrustOverrideError, match="followRedirects"):
+                ensure_tls_verification(self.URL, env=env)
+
+    def test_listing_must_agree_with_this_runs_redirect_value(self, mocker) -> None:
+        keys = "http.sslverify true\nhttp.followredirects initial\n"
+        mocker.patch("subprocess.run", side_effect=fake_git(http_keys=keys))
+        with pytest.raises(TLSTrustOverrideError, match="http.followredirects"):
+            ensure_tls_verification(self.URL, env={})
 
     @pytest.mark.parametrize("verify", ["false", "", "garbage"])
     def test_anything_but_true_fails_closed(self, mocker, verify: str) -> None:
@@ -508,7 +548,7 @@ class TestTlsVerificationGuard:
 
     def test_allowlisted_http_keys_are_fine(self, mocker) -> None:
         keys = (
-            "http.sslverify true\nhttp.followredirects false\nhttp.followredirects initial\n"
+            "http.sslverify true\nhttp.followredirects false\n"
             "http.proxy http://proxy:3128\nhttp.proxyauthmethod basic\n"
             "http.lowspeedlimit 1000\nhttp.lowspeedtime 60\nhttp.postbuffer 1048576\n"
             "http.version HTTP/2\nhttp.useragent git/2.54 (gitbit)\nhttp.maxrequests 5\n"
@@ -769,9 +809,13 @@ class TestLfs:
             ("remote.origin.lfsurl", ep),
             ("remote.origin.lfspushurl", ep),
             (f"http.{ep}.sslVerify", "true"),
+            (f"http.{ep}.followRedirects", "false"),
             (f"http.{ep}//.sslVerify", "true"),
+            (f"http.{ep}//.followRedirects", "false"),
             ("http.https://h.example.com.sslVerify", "true"),
+            ("http.https://h.example.com.followRedirects", "false"),
             ("http.https://h.example.com/.sslVerify", "true"),
+            ("http.https://h.example.com/.followRedirects", "false"),
             ("lfs.fetchinclude", ""),
             ("lfs.fetchexclude", ""),
             ("lfs.allowincompletepush", "false"),

@@ -143,7 +143,7 @@ from tenacity import (
     wait_random,
 )
 
-from .auth import add_git_config
+from .auth import add_git_config, forced_git_config, redirect_policy
 from .config import DEFAULT_EXCLUDED_REFS
 from .exceptions import (
     AuthError,
@@ -820,8 +820,8 @@ _HTTP_ALLOWED_KEYS = frozenset(
         "http.keepaliveinterval",
         "http.version",
         "http.useragent",
-        # http.followredirects is allowed only with gitbit's own values
-        # ("false", or "initial" with git_follow_redirects) — see below.
+        # http.followredirects is allowed only with exactly gitbit's value for
+        # this run ("false", or "initial" with git_follow_redirects) — see below.
     }
 )
 
@@ -864,10 +864,15 @@ def ensure_tls_verification(
          those only when pushing). git-lfs applies these rules to its
          endpoints as well (proven in the tests).
       2. `git config --get-urlmatch --bool http.sslVerify` must be "true".
-      3. `git config --get-urlmatch http` must not list any of
-         _TLS_TRUST_KEYS (CA, client certificate/key, TLS backend).
+      3. `git config --get-urlmatch http.followRedirects` must be exactly
+         gitbit's value for this run — the one forced in `env`
+         (auth.redirect_policy: "false", or "initial" with
+         git_follow_redirects; "false" if env forces none). Any other value,
+         also the other one of gitbit's two, means a config file won.
+      4. `git config --get-urlmatch http` must not list any key outside
+         _HTTP_ALLOWED_KEYS (CA, client certificate/key, TLS backend, ...).
 
-    Checks 2 and 3 run for the URL and its trailing-slash form (git matches
+    Checks 2 to 4 run for the URL and its trailing-slash form (git matches
     http.* keys against the remote URL with '/' appended). gitbit forces safe
     values for the known key shapes (auth.build_auth_env, lfs_env); this
     catches anything else instead of chasing variants. Non-http(s) URLs (ssh,
@@ -876,10 +881,13 @@ def ensure_tls_verification(
     Raises:
         GitUrlRewriteError:           If git would use a different URL.
         TLSVerificationDisabledError: If http.sslVerify is not "true".
-        TLSTrustOverrideError:        If a trust/client TLS key is configured.
+        TLSTrustOverrideError:        If an http.* key outside the allowlist is
+                                      configured, or http.followRedirects is
+                                      not gitbit's value for this run.
     """
     if urlsplit(url).scheme.lower() not in ("http", "https"):
         return
+    redirects = forced_git_config(env, "http.followRedirects") or redirect_policy(False)
 
     def git_config(*args: str) -> str:
         return _run_command(["git", *args], cwd=cwd, env=env, timeout=60, check=False).stdout
@@ -912,13 +920,23 @@ def ensure_tls_verification(
                 "git config or the mirror's config — gitbit never talks to a server over "
                 "unverified TLS"
             )
+        follow = git_config(
+            "config", "--get-urlmatch", "--", "http.followRedirects", candidate
+        ).strip()
+        if follow != redirects:
+            raise TLSTrustOverrideError(
+                f"git configuration sets http.followRedirects to {follow or 'nothing'!r} for "
+                f"{redact(candidate)}, but gitbit uses {redirects!r} for this run "
+                "(git_follow_redirects) — remove the http.<url>.followRedirects setting from "
+                "~/.gitconfig, the system git config or the mirror's config"
+            )
         for line in git_config("config", "--get-urlmatch", "--", "http", candidate).splitlines():
             key, sep, value = line.partition(" ")
             key = key.lower()
             if key in _HTTP_ALLOWED_KEYS:
                 continue
-            if key == "http.followredirects" and sep and value.strip() in ("false", "initial"):
-                continue  # gitbit's own values; "true" would follow every redirect
+            if key == "http.followredirects" and sep and value.strip() == redirects:
+                continue  # checked above: exactly gitbit's own value for this run
             raise TLSTrustOverrideError(
                 f"git configuration sets {key} for {redact(candidate)}, which is not on "
                 "gitbit's allowlist of http settings that cannot weaken TLS or identity — "
@@ -933,14 +951,19 @@ def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
     The LFS endpoint keys are pinned to lfs_endpoint(remote_url), include and
     exclude filters are cleared, and incomplete pushes / skipped downloads are
     disabled. These take precedence over a committed .lfsconfig and over the
-    mirror's own git config files.
+    mirror's own git config files. For every _tls_scopes() scope,
+    http.<scope>.sslVerify=true and http.<scope>.followRedirects=<the value
+    env forces generically> are added as well.
     """
     forced = dict(env)
     endpoint = lfs_endpoint(remote_url)
     for key in ("lfs.url", "lfs.pushurl", "remote.origin.lfsurl", "remote.origin.lfspushurl"):
         add_git_config(forced, key, endpoint)
+    redirects = forced_git_config(env, "http.followRedirects") or redirect_policy(False)
     for scope in _tls_scopes(remote_url):
         add_git_config(forced, f"http.{scope}.sslVerify", "true")
+        # Keeps the guard's followRedirects check true for the LFS endpoints.
+        add_git_config(forced, f"http.{scope}.followRedirects", redirects)
     for key, value in _LFS_SAFETY_CONFIG:
         add_git_config(forced, key, value)
     return forced

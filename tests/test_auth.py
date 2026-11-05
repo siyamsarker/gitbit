@@ -955,6 +955,130 @@ class TestGitRedirects:
         assert any(p.startswith("/g/p.git/") for p in hits)
         assert any(p.startswith("/other.git/") for p in hits) is reaches_target
 
+    @pytest.fixture()
+    def redirect_server(self):
+        """An HTTP server redirecting '/g/p.git/...' to '/other.git/...'; yields (url, hits)."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        hits: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                if self.path.startswith("/g/p.git/"):
+                    self.send_response(302)
+                    self.send_header("Location", self.path.replace("/g/p.git/", "/other.git/"))
+                else:
+                    self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/g/p.git", hits
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    @staticmethod
+    def _plant(where: str, repo, key: str, value: str) -> None:
+        cmd = ["git", "config", "--global", key, value] if where == "home" else None
+        if cmd is None:
+            cmd = ["git", "config", key, value]
+        subprocess.run(cmd, cwd=repo, check=True, env=child_env())
+
+    @staticmethod
+    def _generic_only(follow: str) -> dict[str, str]:
+        """gitbit's environment before FU1: only the generic http.followRedirects."""
+        from gitbit.auth import add_git_config
+
+        env = dict(child_env(), GIT_TERMINAL_PROMPT="0")
+        add_git_config(env, "http.sslVerify", "true")
+        add_git_config(env, "http.followRedirects", follow)
+        return env
+
+    @pytest.mark.parametrize("where", ["home", "repo"])
+    @pytest.mark.parametrize("value", ["initial", "true"])
+    @pytest.mark.parametrize("suffix", ["//", "/", ""])
+    def test_planted_url_scoped_follow_redirects_has_no_effect(
+        self, tmp_path, redirect_server, where: str, value: str, suffix: str
+    ) -> None:
+        """FU1: http.<url>//.followRedirects beats the generic key; gitbit forces the scopes."""
+        from gitbit import git_ops
+
+        url, hits = redirect_server
+        repo = tmp_path / "m.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+        self._plant(where, repo, f"http.{url}{suffix}.followRedirects", value)
+
+        def ls_remote(env: dict[str, str]) -> None:
+            hits.clear()
+            subprocess.run(["git", "ls-remote", url], cwd=repo, env=env, capture_output=True)
+
+        if suffix == "//":
+            # The threat: git matches '<url>/' against the planted '<url>//' key,
+            # which beats the generic http.followRedirects=false.
+            ls_remote(self._generic_only("false"))
+            assert any(p.startswith("/other.git/") for p in hits)
+        env = build_auth_env(None, child_env(), url=url)
+        forced = git_config(env)
+        assert (f"http.{url}.followRedirects", "false") in forced
+        assert (f"http.{url}//.followRedirects", "false") in forced
+        git_ops.ensure_tls_verification(url, env=env, cwd=str(repo))  # effective: false
+        ls_remote(env)
+        assert hits and not any(p.startswith("/other.git/") for p in hits)
+
+    @pytest.mark.parametrize(
+        "follow, planted",
+        [(False, "initial"), (False, "true"), (True, "true"), (True, "false")],
+    )
+    def test_guard_requires_exactly_gitbits_redirect_policy(
+        self, tmp_path, redirect_server, follow: bool, planted: str
+    ) -> None:
+        """FU1, layer 2: if a planted key beat the forced ones, nothing is sent."""
+        from gitbit import git_ops
+        from gitbit.exceptions import TLSTrustOverrideError
+
+        url, hits = redirect_server
+        self._plant("home", tmp_path, f"http.{url}//.followRedirects", planted)
+        gap = self._generic_only("initial" if follow else "false")
+        with pytest.raises(TLSTrustOverrideError, match="followRedirects"):
+            git_ops.ensure_tls_verification(url, env=gap)
+        with pytest.raises(TLSTrustOverrideError):
+            git_ops.ls_remote(url, env=gap, timeout=30)
+        assert hits == []
+        # With gitbit's real environment the forced scopes win and the guard passes.
+        env = build_auth_env(None, child_env(), url=url, follow_redirects=follow)
+        git_ops.ensure_tls_verification(url, env=env)
+
+    def test_forced_git_config_reads_the_last_forced_value(self) -> None:
+        from gitbit.auth import add_git_config, forced_git_config
+
+        env: dict[str, str] = {}
+        assert forced_git_config(env, "http.followRedirects") is None
+        add_git_config(env, "http.followRedirects", "false")
+        add_git_config(env, "http.https://h/.followRedirects", "true")  # scoped: another key
+        add_git_config(env, "HTTP.FOLLOWREDIRECTS", "initial")
+        assert forced_git_config(env, "http.followRedirects") == "initial"
+        assert forced_git_config({"GIT_CONFIG_COUNT": "x"}, "http.followRedirects") is None
+
+    def test_lfs_env_forces_redirect_policy_for_lfs_scopes(self) -> None:
+        from gitbit.git_ops import lfs_env
+
+        for follow, value in ((False, "false"), (True, "initial")):
+            env = build_auth_env(None, {}, url=URL, follow_redirects=follow)
+            forced = git_config(lfs_env(env, URL))
+            assert (f"http.{URL}/info/lfs//.followRedirects", value) in forced
+            assert ("http.https://gitlab.example.com/.followRedirects", value) in forced
+        assert ("http.https://h/x.git/info/lfs.followRedirects", "false") in git_config(
+            lfs_env({}, "https://h/x.git")
+        )
+
 
 class TestReadToken:
     def test_returns_and_registers_token(self, monkeypatch: pytest.MonkeyPatch) -> None:
