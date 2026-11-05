@@ -44,6 +44,12 @@ Architecture notes
   user. git honours the umask unless a repository sets core.sharedRepository,
   which gitbit never does.
 
+  main() also installs sys.excepthook and threading.excepthook handlers
+  that print an uncaught exception's traceback through redact.redact() and
+  redact.sanitize(), so a bug can never print a registered token, URL
+  credentials or a server's terminal control sequences (log records are
+  cleaned by RedactingFilter on both handlers).
+
   All commands catch GitMirrorError from the config/sync layers and convert
   them to a user-readable message on stderr + sys.exit(1). Library code never
   calls sys.exit() directly.
@@ -60,10 +66,13 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
+import traceback
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Callable, Protocol, TypeVar, cast
 
 import click
@@ -85,7 +94,7 @@ from .fsutil import resolve_trusted, restrict_file, secure_mkdir
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
-from .redact import RedactingFilter
+from .redact import RedactingFilter, redact, sanitize
 from .state import STATE_FILE, get_failed_repos, load_state, record_results, save_state
 from .sync import (
     RepoResult,
@@ -330,6 +339,36 @@ def main() -> None:
     # Owner-only for everything created from here on, by gitbit and by the
     # git / git-lfs processes it starts (they inherit the umask).
     os.umask(_PRIVATE_UMASK)
+    _install_excepthooks()
+
+
+def _redacting_excepthook(
+    exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None
+) -> None:
+    """sys.excepthook: print the traceback as Python would, redacted and sanitised."""
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    sys.stderr.write(sanitize(redact(text)))
+
+
+def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
+    """threading.excepthook: like the default (SystemExit is silent), redacted and sanitised."""
+    if args.exc_type is SystemExit:
+        return
+    name = args.thread.name if args.thread is not None else threading.get_ident()
+    text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+    sys.stderr.write(sanitize(redact(f"Exception in thread {name}:\n{text}")))
+
+
+def _install_excepthooks() -> None:
+    """Route uncaught exceptions (main and worker threads) through redact() and sanitize().
+
+    An unexpected exception (a bug) is printed by Python's default hooks
+    with its full message, which may contain a token git or a server echoed,
+    or terminal control sequences from a server. Logging already cleans
+    what it emits (RedactingFilter); these hooks clean the rest.
+    """
+    sys.excepthook = _redacting_excepthook
+    threading.excepthook = _redacting_thread_excepthook
 
 
 # ---------------------------------------------------------------------------

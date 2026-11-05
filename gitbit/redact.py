@@ -18,6 +18,9 @@ through redact() first.
   RedactingFilter         — logging.Filter that applies redact() and
                             sanitize() to every record a handler emits,
                             including its arguments and traceback.
+
+The CLI also installs sys.excepthook / threading.excepthook handlers that pass
+an uncaught exception's traceback through redact() and sanitize() (cli.main).
 """
 
 from __future__ import annotations

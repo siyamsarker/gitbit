@@ -62,6 +62,76 @@ class TestMainGroup:
         assert result.exit_code == 0
         assert "gitbit" in result.output
 
+    def test_uncaught_exception_traceback_is_redacted(self, tmp_path, capsys):
+        """S10(a): an unexpected exception's traceback never prints a token or escape codes."""
+        import sys
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        token = "glpat-uncaught-SECRET-1"
+        register_secret(token)
+        config = _make_config_file(tmp_path)
+        with patch("gitbit.cli.load_config", side_effect=RuntimeError(f"boom {token} {PAYLOAD}")):
+            result = CliRunner().invoke(main, ["validate", "-c", config])
+        assert isinstance(result.exception, RuntimeError)
+        assert sys.excepthook is cli._redacting_excepthook
+        sys.excepthook(*result.exc_info)  # what Python does with an uncaught exception
+        err = capsys.readouterr().err
+        assert "Traceback (most recent call last)" in err and "RuntimeError: boom ***" in err
+        assert token not in err
+        assert_clean(err)
+
+    def test_thread_exception_traceback_is_redacted(self, capsys):
+        import threading
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        token = "glpat-thread-SECRET-2"
+        register_secret(token)
+        CliRunner().invoke(main, ["logs"])
+        assert threading.excepthook is cli._redacting_thread_excepthook
+
+        def worker() -> None:
+            raise ValueError(f"oops https://user:{token}@h/x {PAYLOAD}")
+
+        thread = threading.Thread(target=worker, name="w1")
+        thread.start()
+        thread.join()
+        err = capsys.readouterr().err
+        assert "Exception in thread w1" in err and "ValueError: oops https://***@h/x" in err
+        assert token not in err
+        assert_clean(err)
+        cli._redacting_thread_excepthook(  # SystemExit in a thread is silent, as by default
+            threading.ExceptHookArgs((SystemExit, SystemExit(0), None, thread))
+        )
+        assert capsys.readouterr().err == ""
+
+    def test_real_interpreter_uses_the_redacting_hook(self, tmp_path):
+        """An uncaught exception in a real process goes through sys.excepthook."""
+        import os
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        script = (
+            "from gitbit import cli\n"
+            "from gitbit.redact import register_secret\n"
+            "cli._install_excepthooks()\n"
+            "register_secret('glpat-process-SECRET-3')\n"
+            "raise RuntimeError('leak glpat-process-SECRET-3 \\x1b]0;title\\x07 end')\n"
+        )
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True
+        )
+        assert result.returncode == 1
+        assert "RuntimeError: leak ***  end" in result.stderr
+        assert "glpat-process-SECRET-3" not in result.stderr and "\x1b" not in result.stderr
+
     def test_no_args_shows_usage(self):
         runner = CliRunner()
         result = runner.invoke(main, [])

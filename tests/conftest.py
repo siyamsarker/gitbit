@@ -38,6 +38,17 @@ def _restore_umask() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _restore_excepthooks() -> Iterator[None]:
+    """The CLI installs process-wide exception hooks; restore them after every test."""
+    import sys
+    import threading
+
+    hooks = sys.excepthook, threading.excepthook
+    yield
+    sys.excepthook, threading.excepthook = hooks
+
+
+@pytest.fixture(autouse=True)
 def _no_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the retry count but skip the backoff sleeps so tests stay fast."""
     from gitbit import git_ops
