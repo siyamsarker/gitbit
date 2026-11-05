@@ -1,4 +1,5 @@
 """Tests for gitbit.lock."""
+
 from __future__ import annotations
 
 import subprocess
@@ -37,7 +38,9 @@ class TestRunLock:
         with run_lock(str(tmp_path)):
             out = subprocess.run(
                 [sys.executable, "-c", code, str(tmp_path), repo_root],
-                capture_output=True, text=True, check=True,
+                capture_output=True,
+                text=True,
+                check=True,
                 env={"PYTHONDONTWRITEBYTECODE": "1"},
             ).stdout.strip()
         assert out == "locked"

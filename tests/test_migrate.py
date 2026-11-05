@@ -1,4 +1,5 @@
 """Tests for gitbit.migrate (GitLab servers faked in memory)."""
+
 from __future__ import annotations
 
 import copy
@@ -19,8 +20,11 @@ from tests.fake_gitlab import FakeGitLab
 
 SRC_URL = "https://old.example.com"
 DST_URL = "https://new.example.com"
-REFS = {"refs/heads/main": "a" * 40, "refs/tags/v1": "b" * 40,
-        "refs/merge-requests/1/head": "c" * 40}
+REFS = {
+    "refs/heads/main": "a" * 40,
+    "refs/tags/v1": "b" * 40,
+    "refs/merge-requests/1/head": "c" * 40,
+}
 
 
 class World:
@@ -29,19 +33,25 @@ class World:
     def __init__(self, tmp_path: Path, mocker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("OLD_T", "glpat-old-token")
         monkeypatch.setenv("NEW_T", "glpat-new-token")
-        self.cfg = MigrationConfig.model_validate({
-            "global": {"work_dir": str(tmp_path / "work"), "poll_interval": 5,
-                       "stage_timeout": 600},
-            "gitlab": {"source": {"url": SRC_URL, "token_env": "OLD_T"},
-                       "dest": {"url": DST_URL, "token_env": "NEW_T"}},
-            "projects": [{"source_path": "g/app", "dest_path": "g/app"}],
-        })
+        self.cfg = MigrationConfig.model_validate(
+            {
+                "global": {
+                    "work_dir": str(tmp_path / "work"),
+                    "poll_interval": 5,
+                    "stage_timeout": 600,
+                },
+                "gitlab": {
+                    "source": {"url": SRC_URL, "token_env": "OLD_T"},
+                    "dest": {"url": DST_URL, "token_env": "NEW_T"},
+                },
+                "projects": [{"source_path": "g/app", "dest_path": "g/app"}],
+            }
+        )
         self.project = self.cfg.projects[0]
         self.src = FakeGitLab("16.8.1")
         self.dst = FakeGitLab("16.10.0")
         self.sp = self.src.add_project("g/app", name="App", description="desc")
-        for resource, n in (("issues", 3), ("merge_requests", 2), ("releases", 1),
-                            ("snippets", 0)):
+        for resource, n in (("issues", 3), ("merge_requests", 2), ("releases", 1), ("snippets", 0)):
             self.src.set(self.sp, resource, [{}] * n)
         self.src.set(self.sp, "labels", [{"name": "bug"}])
         self.src.set(self.sp, "milestones", [{"title": "v1"}])
@@ -76,8 +86,9 @@ class World:
             return dict(self.src_refs) if url.startswith(SRC_URL) else dict(self.dst_refs)
 
         mocker.patch("gitbit.migrate._ls", side_effect=fake_ls)
-        self.archive = ArchiveInfo(version="0.2.4", repo_refs=dict(REFS),
-                                   newest_mtime=1_800_000_100.0)
+        self.archive = ArchiveInfo(
+            version="0.2.4", repo_refs=dict(REFS), newest_mtime=1_800_000_100.0
+        )
         mocker.patch("gitbit.migrate.check_archive", side_effect=lambda path: self.archive)
         self.sync = mocker.patch(
             "gitbit.migrate.sync_repo",
@@ -90,14 +101,23 @@ class World:
             return self.now
 
         self.ctx = MigrationContext(
-            self.cfg, self.src, self.dst,  # type: ignore[arg-type]
-            Version(16, 8, 1), Version(16, 10, 0),
-            sleep=lambda s: None, clock=clock,
+            self.cfg,
+            self.src,
+            self.dst,  # type: ignore[arg-type]
+            Version(16, 8, 1),
+            Version(16, 10, 0),
+            sleep=lambda s: None,
+            clock=clock,
         )
 
     def run(self, dry_run: bool = False) -> RepoResult:
-        return migrate_project(self.project, self.cfg.global_config.mirrors_dir,
-                               timeout=60, dry_run=dry_run, ctx=self.ctx)
+        return migrate_project(
+            self.project,
+            self.cfg.global_config.mirrors_dir,
+            timeout=60,
+            dry_run=dry_run,
+            ctx=self.ctx,
+        )
 
 
 @pytest.fixture()
@@ -127,8 +147,9 @@ class TestHappyPath:
         assert repo.source == f"{SRC_URL}/g/app.git" and repo.dest == f"{DST_URL}/g/app.git"
         assert repo.source_auth.token_env == "OLD_T"
         assert repo.dest_auth.token_env == "NEW_T"
-        assert world.sync.call_args_list[0][1]["exclude_refs"] == \
-            world.cfg.global_config.exclude_refs
+        assert (
+            world.sync.call_args_list[0][1]["exclude_refs"] == world.cfg.global_config.exclude_refs
+        )
 
     def test_wiki_is_synced_when_it_has_content(self, world: World) -> None:
         world.src_wiki = {"refs/heads/main": "d" * 40}
@@ -231,12 +252,18 @@ class TestImportFailures:
         assert not result.success and "boom" in result.message
 
     def test_failed_relations_fail_the_project(self, world: World) -> None:
-        world.dst.import_statuses = [{
-            "import_status": "finished",
-            "failed_relations": [{"relation_name": "merge_requests",
-                                  "exception_class": "RuntimeError",
-                                  "exception_message": "A failure occurred"}],
-        }]
+        world.dst.import_statuses = [
+            {
+                "import_status": "finished",
+                "failed_relations": [
+                    {
+                        "relation_name": "merge_requests",
+                        "exception_class": "RuntimeError",
+                        "exception_message": "A failure occurred",
+                    }
+                ],
+            }
+        ]
         result = world.run()
         assert not result.success
         assert "1 failed relation" in result.message and "merge_requests" in result.message
@@ -385,8 +412,9 @@ class TestWikiSnapshot:
 class TestBuildContext:
     def test_reads_versions(self, world: World) -> None:
         clients = iter([world.src, world.dst])
-        ctx = build_context(world.cfg, force_overwrite=True,
-                            client_factory=lambda server: next(clients))
+        ctx = build_context(
+            world.cfg, force_overwrite=True, client_factory=lambda server: next(clients)
+        )
         assert ctx.src_version == Version(16, 8, 1)
         assert ctx.dst_version == Version(16, 10, 0)
         assert ctx.force_overwrite is True
@@ -402,8 +430,7 @@ class TestBuildContext:
 
 
 class TestLsAndVerifyBranches:
-    def test_ls_uses_server_credentials(self, mocker: Any,
-                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_ls_uses_server_credentials(self, mocker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TOK", "glpat-ls-token")
         ls = mocker.patch("gitbit.migrate.git_ops.ls_remote", return_value={"refs/heads/a": "1"})
         from gitbit.config import AuthConfig

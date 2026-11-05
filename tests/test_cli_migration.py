@@ -1,4 +1,5 @@
 """CLI tests for the GitLab migration commands (preflight, migrate, verify)."""
+
 from __future__ import annotations
 
 import json

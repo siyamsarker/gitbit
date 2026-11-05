@@ -18,6 +18,7 @@ every check with severity 'error' passes. Checks performed:
     labels, milestones                         (every source title must exist)
     LFS storage                                (warning: statistics are async)
 """
+
 from __future__ import annotations
 
 import json
@@ -123,8 +124,9 @@ def _subset_check(name: str, src: set[str], dst: set[str]) -> Check:
     return Check(name, False, f"{len(missing)} missing: {', '.join(missing[:10])}")
 
 
-def _list_or_empty(client: GitLabClient, path: str, params: Optional[dict[str, Any]] = None
-                   ) -> list[dict[str, Any]]:
+def _list_or_empty(
+    client: GitLabClient, path: str, params: Optional[dict[str, Any]] = None
+) -> list[dict[str, Any]]:
     try:
         return list(client.paginate(path, params))
     except GitMirrorError as e:
@@ -142,17 +144,22 @@ def api_checks(
     """Compare GitLab-level data of two projects through the REST API."""
     checks: list[Check] = []
     for attr, severity in (
-        ("default_branch", "error"), ("name", "error"), ("description", "error"),
+        ("default_branch", "error"),
+        ("name", "error"),
+        ("description", "error"),
         # GitLab may cap visibility to the target group's, and archiving is a
         # separate flag; report differences without failing the project.
-        ("visibility", "warning"), ("archived", "warning"),
+        ("visibility", "warning"),
+        ("archived", "warning"),
     ):
         src_value, dst_value = src_project.get(attr), dst_project.get(attr)
         if severity == "error":
             src_value, dst_value = src_value or "", dst_value or ""
         same = src_value == dst_value
-        detail = "" if same else (
-            f"source {src_project.get(attr)!r}, destination {dst_project.get(attr)!r}"
+        detail = (
+            ""
+            if same
+            else (f"source {src_project.get(attr)!r}, destination {dst_project.get(attr)!r}")
         )
         checks.append(Check(attr, same, detail, severity=severity))
 
@@ -164,45 +171,62 @@ def api_checks(
         ("snippets", "/snippets", None),
     )
     for name, suffix, params in counted:
-        checks.append(_count_check(
-            name,
-            src.count(f"/projects/{sid}{suffix}", params),
-            dst.count(f"/projects/{did}{suffix}", params),
-        ))
+        checks.append(
+            _count_check(
+                name,
+                src.count(f"/projects/{sid}{suffix}", params),
+                dst.count(f"/projects/{did}{suffix}", params),
+            )
+        )
 
     src_wiki = src.get_or_none(f"/projects/{sid}/wikis")
     dst_wiki = dst.get_or_none(f"/projects/{did}/wikis")
-    checks.append(_count_check(
-        "wiki_pages",
-        None if src_wiki is None else len(src_wiki),
-        None if dst_wiki is None else len(dst_wiki),
-    ))
+    checks.append(
+        _count_check(
+            "wiki_pages",
+            None if src_wiki is None else len(src_wiki),
+            None if dst_wiki is None else len(dst_wiki),
+        )
+    )
 
     # Source: project-level labels only (group labels are group data and are not
     # part of a project export). Destination: include ancestor groups, because
     # GitLab may attach imported labels to an existing group label.
-    checks.append(_subset_check(
-        "labels",
-        _titles(_list_or_empty(src, f"/projects/{sid}/labels",
-                               {"include_ancestor_groups": "false"})),
-        _titles(_list_or_empty(dst, f"/projects/{did}/labels",
-                               {"include_ancestor_groups": "true"})),
-    ))
-    checks.append(_subset_check(
-        "milestones",
-        _titles(_list_or_empty(src, f"/projects/{sid}/milestones")),
-        _titles(_list_or_empty(dst, f"/projects/{did}/milestones")),
-    ))
+    checks.append(
+        _subset_check(
+            "labels",
+            _titles(
+                _list_or_empty(src, f"/projects/{sid}/labels", {"include_ancestor_groups": "false"})
+            ),
+            _titles(
+                _list_or_empty(dst, f"/projects/{did}/labels", {"include_ancestor_groups": "true"})
+            ),
+        )
+    )
+    checks.append(
+        _subset_check(
+            "milestones",
+            _titles(_list_or_empty(src, f"/projects/{sid}/milestones")),
+            _titles(_list_or_empty(dst, f"/projects/{did}/milestones")),
+        )
+    )
 
     src_lfs = (src_project.get("statistics") or {}).get("lfs_objects_size")
     dst_lfs = (dst_project.get("statistics") or {}).get("lfs_objects_size")
     if src_lfs:
-        checks.append(Check(
-            "lfs_storage", src_lfs == dst_lfs,
-            f"source {src_lfs} bytes, destination {dst_lfs} bytes"
-            + ("" if src_lfs == dst_lfs else " (statistics update asynchronously; re-run verify)"),
-            severity="warning",
-        ))
+        checks.append(
+            Check(
+                "lfs_storage",
+                src_lfs == dst_lfs,
+                f"source {src_lfs} bytes, destination {dst_lfs} bytes"
+                + (
+                    ""
+                    if src_lfs == dst_lfs
+                    else " (statistics update asynchronously; re-run verify)"
+                ),
+                severity="warning",
+            )
+        )
     return checks
 
 

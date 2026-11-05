@@ -35,6 +35,7 @@ save_state() writes to a .tmp file first, then renames it over the real file.
 This guarantees that a crash mid-write never leaves a corrupt state file — the
 rename is atomic on POSIX systems.
 """
+
 from __future__ import annotations
 
 import json

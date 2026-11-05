@@ -1,4 +1,5 @@
 """In-memory stand-in for gitbit.gitlab_api.GitLabClient used by migration tests."""
+
 from __future__ import annotations
 
 import re
@@ -39,9 +40,15 @@ class FakeGitLab:
     def add_project(self, path: str, **attrs: Any) -> dict[str, Any]:
         self._next_id += 1
         project = {
-            "id": self._next_id, "path_with_namespace": path, "name": path.split("/")[-1],
-            "description": "", "default_branch": "main", "visibility": "private",
-            "archived": False, "empty_repo": False, "last_activity_at": "2026-10-01T00:00:00Z",
+            "id": self._next_id,
+            "path_with_namespace": path,
+            "name": path.split("/")[-1],
+            "description": "",
+            "default_branch": "main",
+            "visibility": "private",
+            "archived": False,
+            "empty_repo": False,
+            "last_activity_at": "2026-10-01T00:00:00Z",
             "statistics": {"lfs_objects_size": 0, "storage_size": 1000},
         }
         project.update(attrs)

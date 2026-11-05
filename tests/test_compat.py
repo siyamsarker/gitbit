@@ -1,4 +1,5 @@
 """Tests for gitbit.compat (GitLab export/import version rule)."""
+
 from __future__ import annotations
 
 import pytest
@@ -12,15 +13,18 @@ def v(text: str) -> Version:
 
 
 class TestMinorDistance:
-    @pytest.mark.parametrize("src, dst, expected", [
-        ("13.0", "13.0", 0),
-        ("12.10", "13.0", 1),   # GitLab docs example: 13.0 accepts 12.10
-        ("12.9", "13.0", 2),    # GitLab docs example: 13.0 accepts 12.9
-        ("12.10", "13.1", 2),   # GitLab docs example: 13.1 accepts 12.10
-        ("13.12", "14.1", 2),
-        ("14.10", "16.0", 13),
-        ("16.0", "15.11", -1),
-    ])
+    @pytest.mark.parametrize(
+        "src, dst, expected",
+        [
+            ("13.0", "13.0", 0),
+            ("12.10", "13.0", 1),  # GitLab docs example: 13.0 accepts 12.10
+            ("12.9", "13.0", 2),  # GitLab docs example: 13.0 accepts 12.9
+            ("12.10", "13.1", 2),  # GitLab docs example: 13.1 accepts 12.10
+            ("13.12", "14.1", 2),
+            ("14.10", "16.0", 13),
+            ("16.0", "15.11", -1),
+        ],
+    )
     def test_distance(self, src: str, dst: str, expected: int) -> None:
         assert minor_distance(v(src), v(dst)) == expected
 
@@ -30,9 +34,14 @@ class TestMinorDistance:
 
 
 class TestCheckCompatibility:
-    @pytest.mark.parametrize("src, dst", [
-        ("16.8.1", "16.8.1"), ("16.8.1", "16.10.0"), ("12.9.0", "13.0.0"),
-    ])
+    @pytest.mark.parametrize(
+        "src, dst",
+        [
+            ("16.8.1", "16.8.1"),
+            ("16.8.1", "16.10.0"),
+            ("12.9.0", "13.0.0"),
+        ],
+    )
     def test_compatible(self, src: str, dst: str) -> None:
         assert check_compatibility(v(src), v(dst)) is None
 

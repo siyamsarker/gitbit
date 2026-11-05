@@ -1,4 +1,5 @@
 """Tests for gitbit.sync."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -50,7 +51,9 @@ class TestImportRepo:
         monkeypatch.setenv("DST_TOKEN", "glpat-dest-only")
         mock_clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
         repo = RepoConfig(
-            name="R", source="https://old.example.com/g/p.git", dest="https://new/g/p.git",
+            name="R",
+            source="https://old.example.com/g/p.git",
+            dest="https://new/g/p.git",
             source_auth=AuthConfig(type="https", token_env="SRC_TOKEN"),
             dest_auth=AuthConfig(type="https", token_env="DST_TOKEN"),
         )
@@ -168,10 +171,12 @@ class TestExportRepo:
     def test_lfs_pushed_before_refs(self, mocker, tmp_path: Path) -> None:
         (tmp_path / "LFSRepo").mkdir()
         order: list[str] = []
-        mocker.patch("gitbit.sync.git_ops.lfs_push_all",
-                     side_effect=lambda *a, **k: order.append("lfs"))
-        mocker.patch("gitbit.sync.git_ops.push_mirror",
-                     side_effect=lambda *a, **k: order.append("refs"))
+        mocker.patch(
+            "gitbit.sync.git_ops.lfs_push_all", side_effect=lambda *a, **k: order.append("lfs")
+        )
+        mocker.patch(
+            "gitbit.sync.git_ops.push_mirror", side_effect=lambda *a, **k: order.append("refs")
+        )
         repo = _make_repo(name="LFSRepo", lfs=True)
         assert export_repo(repo, str(tmp_path), timeout=60, dry_run=False).success
         assert order == ["lfs", "refs"]
@@ -182,7 +187,9 @@ class TestExportRepo:
         (tmp_path / "R").mkdir()
         mock_push = mocker.patch("gitbit.sync.git_ops.push_mirror")
         repo = RepoConfig(
-            name="R", source="https://old/g/p.git", dest="https://new.example.com/g/p.git",
+            name="R",
+            source="https://old/g/p.git",
+            dest="https://new.example.com/g/p.git",
             source_auth=AuthConfig(type="https", token_env="SRC_TOKEN"),
             dest_auth=AuthConfig(type="https", token_env="DST_TOKEN"),
         )
@@ -275,7 +282,12 @@ class TestRunParallel:
             return RepoResult(name=repo.name, success=True, message="ok")
 
         run_parallel(
-            fake_op, [_make_repo()], str(tmp_path), workers=1, timeout=60, dry_run=False,
+            fake_op,
+            [_make_repo()],
+            str(tmp_path),
+            workers=1,
+            timeout=60,
+            dry_run=False,
             extra_kwargs={"exclude_refs": ["refs/x/*"]},
         )
         assert seen == [["refs/x/*"]]
@@ -410,7 +422,7 @@ class TestRunParallelFailFast:
         repos = [_make_repo(f"Repo{c}") for c in ["A", "B", "C", "D", "E", "F", "G"]]
 
         blockers_release = threading.Event()  # releases B, C, D
-        efg_release = threading.Event()       # releases E, F, G
+        efg_release = threading.Event()  # releases E, F, G
 
         def op(repo, mirrors_dir, *, env=None, timeout=300, dry_run=False):
             if repo.name == "RepoA":
@@ -470,9 +482,14 @@ class TestRunParallelFailFast:
             return RepoResult(name=repo.name, success=True, message="ok")
 
         results = run_parallel(
-            first_fails, repos, str(tmp_path),
-            workers=1, timeout=60, dry_run=False, fail_fast=False,
+            first_fails,
+            repos,
+            str(tmp_path),
+            workers=1,
+            timeout=60,
+            dry_run=False,
+            fail_fast=False,
         )
         assert len(results) == 3
         skipped = [r for r in results if "skipped" in r.message]
-        assert len(skipped) == 0   # no skips when fail_fast=False
+        assert len(skipped) == 0  # no skips when fail_fast=False

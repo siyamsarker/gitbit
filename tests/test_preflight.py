@@ -1,4 +1,5 @@
 """Tests for gitbit.preflight."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -32,8 +33,10 @@ class TestInstance:
     def test_clean_run_has_no_errors(self, world: World) -> None:
         findings = run(world)
         assert messages(findings, "error") == []
-        assert any("source GitLab 16.8.1, destination GitLab 16.10.0" in m
-                   for m in messages(findings, "info"))
+        assert any(
+            "source GitLab 16.8.1, destination GitLab 16.10.0" in m
+            for m in messages(findings, "info")
+        )
         assert any("will create g/app" in m for m in messages(findings, "info"))
 
     def test_incompatible_versions(self, world: World) -> None:
@@ -56,8 +59,10 @@ class TestInstance:
         assert any("Enterprise Edition" in m for m in messages(run(world), "warning"))
 
     def test_old_git(self, world: World, mocker: Any) -> None:
-        mocker.patch("gitbit.preflight.git_ops.ensure_git_version",
-                     side_effect=PrerequisiteError("git 2.31 or later is required"))
+        mocker.patch(
+            "gitbit.preflight.git_ops.ensure_git_version",
+            side_effect=PrerequisiteError("git 2.31 or later is required"),
+        )
         assert "git 2.31 or later is required" in messages(run(world), "error")
 
     def test_git_lfs_missing(self, world: World, mocker: Any) -> None:
@@ -118,10 +123,16 @@ class TestProject:
             {"id": 3, "public_email": "c@x.com"},
         ]
         world.dst.users_list = [{"email": "A@x.com"}]
-        world.src.set(world.sp, "members/all", [
-            {"id": 1, "username": "alice"}, {"id": 2, "username": "bob"},
-            {"id": 3, "username": "carol"},
-        ] + [{"id": 2, "username": f"u{i}"} for i in range(20)])
+        world.src.set(
+            world.sp,
+            "members/all",
+            [
+                {"id": 1, "username": "alice"},
+                {"id": 2, "username": "bob"},
+                {"id": 3, "username": "carol"},
+            ]
+            + [{"id": 2, "username": f"u{i}"} for i in range(20)],
+        )
         warning = next(m for m in messages(run(world), "warning") if "will NOT be mapped" in m)
         assert "bob (no public email on source)" in warning
         assert "carol (c@x.com not found on destination)" in warning

@@ -1,4 +1,5 @@
 """CLI integration tests using click.testing.CliRunner."""
+
 from __future__ import annotations
 
 import json
@@ -11,7 +12,6 @@ from click.testing import CliRunner
 from gitbit import __version__
 from gitbit.cli import main
 from gitbit.sync import RepoResult
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -78,8 +78,9 @@ class TestSyncAll:
     def test_success_exits_zero(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             result = runner.invoke(main, ["sync-all", "-c", config])
         assert result.exit_code == 0
@@ -90,8 +91,9 @@ class TestSyncAll:
     def test_all_failures_exits_one(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_fail()]), patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_fail()]),
+            patch("gitbit.cli.print_summary"),
         ):
             result = runner.invoke(main, ["sync-all", "-c", config])
         assert result.exit_code == 1
@@ -99,9 +101,10 @@ class TestSyncAll:
     def test_partial_failure_exits_one(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch(
-            "gitbit.cli.run_parallel", return_value=[_ok("R1"), _fail("R2")]
-        ), patch("gitbit.cli.print_summary"):
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok("R1"), _fail("R2")]),
+            patch("gitbit.cli.print_summary"),
+        ):
             result = runner.invoke(main, ["sync-all", "-c", config])
         assert result.exit_code == 1
 
@@ -114,8 +117,9 @@ class TestSyncAll:
     def test_dry_run_flag_propagated(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             runner.invoke(main, ["sync-all", "-c", config, "--dry-run"])
         _, kwargs = mock_rp.call_args
@@ -124,8 +128,9 @@ class TestSyncAll:
     def test_parallel_override(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             runner.invoke(main, ["sync-all", "-c", config, "--parallel", "8"])
         _, kwargs = mock_rp.call_args
@@ -134,8 +139,9 @@ class TestSyncAll:
     def test_timeout_override(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             runner.invoke(main, ["sync-all", "-c", config, "--timeout", "999"])
         _, kwargs = mock_rp.call_args
@@ -144,12 +150,13 @@ class TestSyncAll:
     def test_config_defaults_used_when_no_overrides(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             runner.invoke(main, ["sync-all", "-c", config])
         _, kwargs = mock_rp.call_args
-        assert kwargs["workers"] == 2   # from config global.parallel
+        assert kwargs["workers"] == 2  # from config global.parallel
         assert kwargs["timeout"] == 60  # from config global.timeout
 
     def test_missing_config_flag_shows_error(self):
@@ -168,8 +175,9 @@ class TestImportAll:
     def test_success_exits_zero(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]), patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]),
+            patch("gitbit.cli.print_summary"),
         ):
             result = runner.invoke(main, ["import-all", "-c", config])
         assert result.exit_code == 0
@@ -177,8 +185,9 @@ class TestImportAll:
     def test_failure_exits_one(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_fail()]), patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_fail()]),
+            patch("gitbit.cli.print_summary"),
         ):
             result = runner.invoke(main, ["import-all", "-c", config])
         assert result.exit_code == 1
@@ -186,8 +195,9 @@ class TestImportAll:
     def test_dry_run_propagated(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             runner.invoke(main, ["import-all", "-c", config, "--dry-run"])
         _, kwargs = mock_rp.call_args
@@ -203,8 +213,9 @@ class TestImportAll:
         runner = CliRunner()
         from gitbit import sync as sync_mod
 
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             runner.invoke(main, ["import-all", "-c", config])
         positional_fn = mock_rp.call_args[0][0]
@@ -220,8 +231,9 @@ class TestExportAll:
     def test_success_exits_zero(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]), patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]),
+            patch("gitbit.cli.print_summary"),
         ):
             result = runner.invoke(main, ["export-all", "-c", config])
         assert result.exit_code == 0
@@ -229,8 +241,9 @@ class TestExportAll:
     def test_failure_exits_one(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_fail()]), patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_fail()]),
+            patch("gitbit.cli.print_summary"),
         ):
             result = runner.invoke(main, ["export-all", "-c", config])
         assert result.exit_code == 1
@@ -245,8 +258,9 @@ class TestExportAll:
         runner = CliRunner()
         from gitbit import sync as sync_mod
 
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             runner.invoke(main, ["export-all", "-c", config])
         positional_fn = mock_rp.call_args[0][0]
@@ -266,8 +280,10 @@ class TestSyncSingle:
                 main,
                 [
                     "sync",
-                    "--source", "git@github.com:org/proj.git",
-                    "--dest", "git@backup.example.com:mirrors/proj.git",
+                    "--source",
+                    "git@github.com:org/proj.git",
+                    "--dest",
+                    "git@backup.example.com:mirrors/proj.git",
                 ],
             )
         assert result.exit_code == 0
@@ -280,8 +296,10 @@ class TestSyncSingle:
                 main,
                 [
                     "sync",
-                    "--source", "git@github.com:org/proj.git",
-                    "--dest", "git@backup.example.com:mirrors/proj.git",
+                    "--source",
+                    "git@github.com:org/proj.git",
+                    "--dest",
+                    "git@backup.example.com:mirrors/proj.git",
                 ],
             )
         assert result.exit_code == 1
@@ -309,8 +327,10 @@ class TestSyncSingle:
                 main,
                 [
                     "sync",
-                    "--source", "git@github.com:org/proj.git",
-                    "--dest", "git@backup.example.com:mirrors/proj.git",
+                    "--source",
+                    "git@github.com:org/proj.git",
+                    "--dest",
+                    "git@backup.example.com:mirrors/proj.git",
                     "--lfs",
                 ],
             )
@@ -324,9 +344,12 @@ class TestSyncSingle:
                 main,
                 [
                     "sync",
-                    "--source", "git@github.com:org/proj.git",
-                    "--dest", "git@backup.example.com:mirrors/proj.git",
-                    "--name", "my-repo",
+                    "--source",
+                    "git@github.com:org/proj.git",
+                    "--dest",
+                    "git@backup.example.com:mirrors/proj.git",
+                    "--name",
+                    "my-repo",
                 ],
             )
         repo_arg = mock_sync.call_args[0][0]
@@ -339,9 +362,12 @@ class TestSyncSingle:
                 main,
                 [
                     "sync",
-                    "--source", "git@github.com:org/proj.git",
-                    "--dest", "git@backup.example.com:mirrors/proj.git",
-                    "--timeout", "600",
+                    "--source",
+                    "git@github.com:org/proj.git",
+                    "--dest",
+                    "git@backup.example.com:mirrors/proj.git",
+                    "--timeout",
+                    "600",
                 ],
             )
         _, kwargs = mock_sync.call_args
@@ -354,8 +380,10 @@ class TestSyncSingle:
                 main,
                 [
                     "sync",
-                    "--source", "git@github.com:org/proj.git",
-                    "--dest", "git@backup.example.com:mirrors/proj.git",
+                    "--source",
+                    "git@github.com:org/proj.git",
+                    "--dest",
+                    "git@backup.example.com:mirrors/proj.git",
                 ],
             )
         _, kwargs = mock_sync.call_args
@@ -368,8 +396,10 @@ class TestSyncSingle:
                 main,
                 [
                     "sync",
-                    "--source", "git@github.com:org/proj.git",
-                    "--dest", "git@backup.example.com:mirrors/proj.git",
+                    "--source",
+                    "git@github.com:org/proj.git",
+                    "--dest",
+                    "git@backup.example.com:mirrors/proj.git",
                     "--dry-run",
                 ],
             )
@@ -393,10 +423,14 @@ class TestValidateCmd:
 
     def test_config_errors_exit_one(self, tmp_path):
         from gitbit.config import ValidationIssue
+
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        issues = [ValidationIssue(field="auth.token_env", message="TOKEN not set",
-                                  severity="error", repo="RepoA")]
+        issues = [
+            ValidationIssue(
+                field="auth.token_env", message="TOKEN not set", severity="error", repo="RepoA"
+            )
+        ]
         with patch("gitbit.cli.validate_config", return_value=issues):
             result = runner.invoke(main, ["validate", "-c", config])
         assert result.exit_code == 1
@@ -404,10 +438,12 @@ class TestValidateCmd:
 
     def test_warnings_only_exit_zero(self, tmp_path):
         from gitbit.config import ValidationIssue
+
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        issues = [ValidationIssue(field="mirrors_dir", message="does not exist",
-                                  severity="warning")]
+        issues = [
+            ValidationIssue(field="mirrors_dir", message="does not exist", severity="warning")
+        ]
         with patch("gitbit.cli.validate_config", return_value=issues):
             result = runner.invoke(main, ["validate", "-c", config])
         assert result.exit_code == 0
@@ -434,10 +470,18 @@ class TestValidateCmd:
 class TestStatusCmd:
     def test_shows_present_and_missing_repos(self, tmp_path):
         from gitbit.sync import RepoStatus
+
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        statuses = [RepoStatus(name="RepoA", mirror_path="/m/RepoA.git",
-                               present=True, size_mb=12.5, last_modified=None)]
+        statuses = [
+            RepoStatus(
+                name="RepoA",
+                mirror_path="/m/RepoA.git",
+                present=True,
+                size_mb=12.5,
+                last_modified=None,
+            )
+        ]
         with patch("gitbit.cli.get_repo_status", side_effect=statuses):
             result = runner.invoke(main, ["status", "-c", config])
         assert result.exit_code == 0
@@ -446,6 +490,7 @@ class TestStatusCmd:
 
     def test_missing_mirror_shown_as_missing(self, tmp_path):
         from gitbit.sync import RepoStatus
+
         config = _make_config_file(tmp_path)
         runner = CliRunner()
         statuses = [RepoStatus(name="RepoA", mirror_path="/m/RepoA.git", present=False)]
@@ -461,10 +506,18 @@ class TestStatusCmd:
 
     def test_summary_line_shows_counts(self, tmp_path):
         from gitbit.sync import RepoStatus
+
         config = _make_config_file(tmp_path)
         runner = CliRunner()
-        statuses = [RepoStatus(name="RepoA", mirror_path="/m/RepoA.git",
-                               present=True, size_mb=5.0, last_modified=None)]
+        statuses = [
+            RepoStatus(
+                name="RepoA",
+                mirror_path="/m/RepoA.git",
+                present=True,
+                size_mb=5.0,
+                last_modified=None,
+            )
+        ]
         with patch("gitbit.cli.get_repo_status", side_effect=statuses):
             result = runner.invoke(main, ["status", "-c", config])
         assert "1 repo(s)" in result.output
@@ -479,12 +532,21 @@ class TestStatusCmd:
 
     def test_last_modified_shown_when_present(self, tmp_path):
         import time
+
         from gitbit.sync import RepoStatus
+
         config = _make_config_file(tmp_path)
         runner = CliRunner()
         ts = time.time() - 90  # 90 seconds ago → "1m ago"
-        statuses = [RepoStatus(name="RepoA", mirror_path="/m/RepoA.git",
-                               present=True, size_mb=1.0, last_modified=ts)]
+        statuses = [
+            RepoStatus(
+                name="RepoA",
+                mirror_path="/m/RepoA.git",
+                present=True,
+                size_mb=1.0,
+                last_modified=ts,
+            )
+        ]
         with patch("gitbit.cli.get_repo_status", side_effect=statuses):
             result = runner.invoke(main, ["status", "-c", config])
         assert "ago" in result.output
@@ -492,35 +554,49 @@ class TestStatusCmd:
 
 class TestFormatAge:
     def test_seconds(self):
-        from gitbit.cli import _format_age
         import time
+
+        from gitbit.cli import _format_age
+
         assert "s ago" in _format_age(time.time() - 30)
 
     def test_minutes(self):
-        from gitbit.cli import _format_age
         import time
+
+        from gitbit.cli import _format_age
+
         assert "m ago" in _format_age(time.time() - 120)
 
     def test_hours(self):
-        from gitbit.cli import _format_age
         import time
+
+        from gitbit.cli import _format_age
+
         assert "h ago" in _format_age(time.time() - 7200)
 
     def test_days(self):
-        from gitbit.cli import _format_age
         import time
+
+        from gitbit.cli import _format_age
+
         assert "d ago" in _format_age(time.time() - 172800)
 
 
 class TestCommandFilter:
     def test_filter_injects_command_into_record(self) -> None:
-        from gitbit.cli import _CommandFilter
         import logging
+
+        from gitbit.cli import _CommandFilter
 
         f = _CommandFilter("sync-all")
         record = logging.LogRecord(
-            name="gitbit.sync", level=logging.INFO,
-            pathname="", lineno=0, msg="test", args=(), exc_info=None,
+            name="gitbit.sync",
+            level=logging.INFO,
+            pathname="",
+            lineno=0,
+            msg="test",
+            args=(),
+            exc_info=None,
         )
         f.filter(record)
         assert record.command == "sync-all"  # type: ignore[attr-defined]
@@ -530,6 +606,7 @@ class TestCommandFilter:
         loggers (e.g. worker threads) have %(command)s injected before formatting."""
         import logging
         from logging.handlers import RotatingFileHandler
+
         from gitbit.cli import _setup_logging
 
         _setup_logging(verbose=False, command="test-cmd")
@@ -540,9 +617,7 @@ class TestCommandFilter:
                 "_CommandFilter must NOT be on the root logger; it must be on the "
                 "file handler so propagated records from child loggers are covered."
             )
-            file_hdlr = next(
-                (h for h in root.handlers if isinstance(h, RotatingFileHandler)), None
-            )
+            file_hdlr = next((h for h in root.handlers if isinstance(h, RotatingFileHandler)), None)
             assert file_hdlr is not None
             handler_filter_types = [type(f).__name__ for f in file_hdlr.filters]
             assert "_CommandFilter" in handler_filter_types
@@ -556,6 +631,7 @@ class TestCommandFilter:
         import logging
         from concurrent.futures import ThreadPoolExecutor
         from logging.handlers import RotatingFileHandler
+
         from gitbit.cli import _setup_logging
 
         captured: list = []
@@ -571,9 +647,7 @@ class TestCommandFilter:
             capturing = CapturingHandler()
             for f in file_hdlr.filters:
                 capturing.addFilter(f)
-            root.handlers = [
-                h for h in root.handlers if not isinstance(h, RotatingFileHandler)
-            ]
+            root.handlers = [h for h in root.handlers if not isinstance(h, RotatingFileHandler)]
             root.addHandler(capturing)
 
             child = logging.getLogger("gitbit.sync")
@@ -602,21 +676,26 @@ class TestCommandFilter:
 class TestFormatSyncAge:
     def test_none_returns_never(self):
         from gitbit.cli import _format_sync_age
+
         assert _format_sync_age(None) == "never"
 
     def test_empty_string_returns_never(self):
         from gitbit.cli import _format_sync_age
+
         assert _format_sync_age("") == "never"
 
     def test_valid_iso_string_returns_ago(self):
-        from gitbit.cli import _format_sync_age
         from datetime import datetime, timedelta
+
+        from gitbit.cli import _format_sync_age
+
         two_hours_ago = (datetime.now() - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S")
         result = _format_sync_age(two_hours_ago)
         assert "ago" in result
 
     def test_invalid_format_returns_question_mark(self):
         from gitbit.cli import _format_sync_age
+
         assert _format_sync_age("not-a-date") == "?"
 
 
@@ -630,6 +709,7 @@ class TestSelectRepos:
 
     def _make_repos(self, names):
         from gitbit.config import RepoConfig
+
         return [
             RepoConfig(
                 name=n,
@@ -641,12 +721,14 @@ class TestSelectRepos:
 
     def test_no_filters_returns_all_repos(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB", "RepoC"])
         result = _select_repos(repos, (), (), False, {"repos": {}})
         assert [r.name for r in result] == ["RepoA", "RepoB", "RepoC"]
 
     def test_only_valid_name_returns_single_repo(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         result = _select_repos(repos, ("RepoA",), (), False, {"repos": {}})
         assert result is not None
@@ -654,12 +736,14 @@ class TestSelectRepos:
 
     def test_only_unknown_name_returns_none(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         result = _select_repos(repos, ("NonExistent",), (), False, {"repos": {}})
         assert result is None
 
     def test_exclude_valid_name_removes_repo(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB", "RepoC"])
         result = _select_repos(repos, (), ("RepoB",), False, {"repos": {}})
         assert result is not None
@@ -667,6 +751,7 @@ class TestSelectRepos:
 
     def test_exclude_unknown_name_returns_all_repos(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         result = _select_repos(repos, (), ("Ghost",), False, {"repos": {}})
         assert result is not None
@@ -674,6 +759,7 @@ class TestSelectRepos:
 
     def test_retry_failed_with_one_failure(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         state = {"repos": {"RepoA": {"last_sync_status": "failed"}}}
         result = _select_repos(repos, (), (), True, state)
@@ -682,6 +768,7 @@ class TestSelectRepos:
 
     def test_retry_failed_no_failures_returns_empty(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         state = {"repos": {"RepoA": {"last_sync_status": "success"}}}
         result = _select_repos(repos, (), (), True, state)
@@ -689,17 +776,21 @@ class TestSelectRepos:
 
     def test_retry_failed_stale_name_not_in_config_is_skipped(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA"])
-        state = {"repos": {
-            "RepoA": {"last_sync_status": "failed"},
-            "OldRepo": {"last_sync_status": "failed"},
-        }}
+        state = {
+            "repos": {
+                "RepoA": {"last_sync_status": "failed"},
+                "OldRepo": {"last_sync_status": "failed"},
+            }
+        }
         result = _select_repos(repos, (), (), True, state)
         assert result is not None
         assert [r.name for r in result] == ["RepoA"]
 
     def test_retry_failed_all_stale_returns_empty(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA"])
         state = {"repos": {"OldRepo": {"last_sync_status": "failed"}}}
         result = _select_repos(repos, (), (), True, state)
@@ -707,18 +798,21 @@ class TestSelectRepos:
 
     def test_only_and_exclude_mutually_exclusive(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         result = _select_repos(repos, ("RepoA",), ("RepoB",), False, {"repos": {}})
         assert result is None
 
     def test_only_and_retry_failed_mutually_exclusive(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         result = _select_repos(repos, ("RepoA",), (), True, {"repos": {}})
         assert result is None
 
     def test_all_three_flags_mutually_exclusive(self):
         from gitbit.cli import _select_repos
+
         repos = self._make_repos(["RepoA", "RepoB"])
         result = _select_repos(repos, ("RepoA",), ("RepoB",), True, {"repos": {}})
         assert result is None
@@ -736,20 +830,30 @@ class TestSyncAllFilterFlags:
         return _make_config_file(
             tmp_path,
             repos=[
-                {"name": "RepoA", "source": "git@github.com:org/A.git",
-                 "dest": "git@backup.example.com:mirrors/A.git", "lfs": False},
-                {"name": "RepoB", "source": "git@github.com:org/B.git",
-                 "dest": "git@backup.example.com:mirrors/B.git", "lfs": False},
+                {
+                    "name": "RepoA",
+                    "source": "git@github.com:org/A.git",
+                    "dest": "git@backup.example.com:mirrors/A.git",
+                    "lfs": False,
+                },
+                {
+                    "name": "RepoB",
+                    "source": "git@github.com:org/B.git",
+                    "dest": "git@backup.example.com:mirrors/B.git",
+                    "lfs": False,
+                },
             ],
         )
 
     def test_only_repoa_passes_just_repoa_to_run_parallel(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel", return_value=[_ok("RepoA")]) as mock_rp, \
-             patch("gitbit.cli.print_summary"), \
-             patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok("RepoA")]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
             result = runner.invoke(main, ["sync-all", "-c", config, "--only", "RepoA"])
         assert result.exit_code == 0
         repos_passed = mock_rp.call_args[0][1]
@@ -759,18 +863,22 @@ class TestSyncAllFilterFlags:
     def test_only_nonexistent_repo_exits_one(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
+        with (
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
             result = runner.invoke(main, ["sync-all", "-c", config, "--only", "NonExistent"])
         assert result.exit_code == 1
 
     def test_retry_failed_no_failures_exits_zero_without_run_parallel(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel") as mock_rp, \
-             patch("gitbit.cli.print_summary"), \
-             patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
+        with (
+            patch("gitbit.cli.run_parallel") as mock_rp,
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
             result = runner.invoke(main, ["sync-all", "-c", config, "--retry-failed"])
         assert result.exit_code == 0
         mock_rp.assert_not_called()
@@ -778,8 +886,10 @@ class TestSyncAllFilterFlags:
     def test_only_and_exclude_together_exits_one(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
+        with (
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
             result = runner.invoke(
                 main,
                 ["sync-all", "-c", config, "--only", "RepoA", "--exclude", "RepoB"],
@@ -789,20 +899,22 @@ class TestSyncAllFilterFlags:
     def test_import_all_only_nonexistent_exits_one(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
-            result = runner.invoke(
-                main, ["import-all", "-c", config, "--only", "NonExistent"]
-            )
+        with (
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
+            result = runner.invoke(main, ["import-all", "-c", config, "--only", "NonExistent"])
         assert result.exit_code == 1
 
     def test_export_all_retry_failed_no_failures_exits_zero(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel") as mock_rp, \
-             patch("gitbit.cli.print_summary"), \
-             patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
+        with (
+            patch("gitbit.cli.run_parallel") as mock_rp,
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
             result = runner.invoke(main, ["export-all", "-c", config, "--retry-failed"])
         assert result.exit_code == 0
         mock_rp.assert_not_called()
@@ -810,10 +922,12 @@ class TestSyncAllFilterFlags:
     def test_import_all_retry_failed_no_failures_exits_zero(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.run_parallel") as mock_rp, \
-             patch("gitbit.cli.print_summary"), \
-             patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
+        with (
+            patch("gitbit.cli.run_parallel") as mock_rp,
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
             result = runner.invoke(main, ["import-all", "-c", config, "--retry-failed"])
         assert result.exit_code == 0
         mock_rp.assert_not_called()
@@ -821,11 +935,11 @@ class TestSyncAllFilterFlags:
     def test_export_all_only_nonexistent_exits_one(self, tmp_path):
         config = self._make_two_repo_config(tmp_path)
         runner = CliRunner()
-        with patch("gitbit.cli.load_state", return_value={"repos": {}}), \
-             patch("gitbit.cli.save_state"):
-            result = runner.invoke(
-                main, ["export-all", "-c", config, "--only", "NonExistent"]
-            )
+        with (
+            patch("gitbit.cli.load_state", return_value={"repos": {}}),
+            patch("gitbit.cli.save_state"),
+        ):
+            result = runner.invoke(main, ["export-all", "-c", config, "--only", "NonExistent"])
         assert result.exit_code == 1
 
 
@@ -839,12 +953,14 @@ class TestLogHelpers:
 
     def test_log_files_no_files_exist(self, tmp_path):
         from gitbit.cli import _log_files
+
         with patch("gitbit.cli._LOG_FILE", tmp_path / "gitbit.log"):
             files = _log_files()
         assert files == []
 
     def test_log_files_main_log_exists(self, tmp_path):
         from gitbit.cli import _log_files
+
         main_log = tmp_path / "gitbit.log"
         main_log.write_text("line\n")
         with patch("gitbit.cli._LOG_FILE", main_log):
@@ -853,6 +969,7 @@ class TestLogHelpers:
 
     def test_log_files_rotated_files_come_before_main(self, tmp_path):
         from gitbit.cli import _log_files
+
         main_log = tmp_path / "gitbit.log"
         main_log.write_text("main\n")
         rotated1 = tmp_path / "gitbit.log.1"
@@ -870,40 +987,51 @@ class TestLogHelpers:
     # --- _parse_since ---
 
     def test_parse_since_minutes(self):
-        from gitbit.cli import _parse_since
         from datetime import datetime, timedelta
+
+        from gitbit.cli import _parse_since
+
         result = _parse_since("30m")
         expected = datetime.now() - timedelta(minutes=30)
         assert abs((result - expected).total_seconds()) < 5
 
     def test_parse_since_hours(self):
-        from gitbit.cli import _parse_since
         from datetime import datetime, timedelta
+
+        from gitbit.cli import _parse_since
+
         result = _parse_since("2h")
         expected = datetime.now() - timedelta(hours=2)
         assert abs((result - expected).total_seconds()) < 5
 
     def test_parse_since_days(self):
-        from gitbit.cli import _parse_since
         from datetime import datetime, timedelta
+
+        from gitbit.cli import _parse_since
+
         result = _parse_since("7d")
         expected = datetime.now() - timedelta(days=7)
         assert abs((result - expected).total_seconds()) < 5
 
     def test_parse_since_date_string(self):
-        from gitbit.cli import _parse_since
         from datetime import datetime
+
+        from gitbit.cli import _parse_since
+
         result = _parse_since("2026-05-08")
         assert result == datetime(2026, 5, 8)
 
     def test_parse_since_datetime_string(self):
-        from gitbit.cli import _parse_since
         from datetime import datetime
+
+        from gitbit.cli import _parse_since
+
         result = _parse_since("2026-05-08T10:30:00")
         assert result == datetime(2026, 5, 8, 10, 30, 0)
 
     def test_parse_since_invalid_raises_value_error(self):
         from gitbit.cli import _parse_since
+
         with pytest.raises(ValueError, match="Cannot parse"):
             _parse_since("badvalue")
 
@@ -911,6 +1039,7 @@ class TestLogHelpers:
 
     def test_read_log_lines_reads_all_nonempty_lines(self, tmp_path):
         from gitbit.cli import _read_log_lines
+
         log_file = tmp_path / "gitbit.log"
         log_file.write_text("line1\nline2\n\nline3\n", encoding="utf-8")
         with patch("gitbit.cli._log_files", return_value=[log_file]):
@@ -919,6 +1048,7 @@ class TestLogHelpers:
 
     def test_read_log_lines_skips_empty_lines(self, tmp_path):
         from gitbit.cli import _read_log_lines
+
         log_file = tmp_path / "gitbit.log"
         log_file.write_text("\n\n\nonly-line\n\n", encoding="utf-8")
         with patch("gitbit.cli._log_files", return_value=[log_file]):
@@ -926,8 +1056,10 @@ class TestLogHelpers:
         assert lines == ["only-line"]
 
     def test_read_log_lines_filters_old_entries(self, tmp_path):
-        from gitbit.cli import _read_log_lines
         from datetime import datetime
+
+        from gitbit.cli import _read_log_lines
+
         log_file = tmp_path / "gitbit.log"
         log_file.write_text(
             "2026-05-08T10:30:00 INFO     sync-all     [RepoA] old entry\n"
@@ -942,6 +1074,7 @@ class TestLogHelpers:
 
     def test_read_log_lines_oserror_returns_empty(self, tmp_path):
         from gitbit.cli import _read_log_lines
+
         # A directory cannot be opened as a text file — raises IsADirectoryError (OSError).
         fake_log = tmp_path / "notafile"
         fake_log.mkdir()
@@ -950,8 +1083,10 @@ class TestLogHelpers:
         assert lines == []
 
     def test_read_log_lines_invalid_timestamp_still_includes_line(self, tmp_path):
-        from gitbit.cli import _read_log_lines
         from datetime import datetime
+
+        from gitbit.cli import _read_log_lines
+
         log_file = tmp_path / "gitbit.log"
         # month=13 matches the regex digits but strptime raises ValueError
         log_file.write_text(
@@ -971,40 +1106,51 @@ class TestLogHelpers:
 
     def test_matches_filters_no_filters(self):
         from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, 0, None, None) is True
 
     def test_matches_filters_level_too_high(self):
-        from gitbit.cli import _matches_filters
         import logging as _logging
+
+        from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, _logging.WARNING, None, None) is False
 
     def test_matches_filters_level_matches(self):
-        from gitbit.cli import _matches_filters
         import logging as _logging
+
+        from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, _logging.INFO, None, None) is True
 
     def test_matches_filters_cmd_no_match(self):
         from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, 0, "import-all", None) is False
 
     def test_matches_filters_cmd_matches(self):
         from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, 0, "sync-all", None) is True
 
     def test_matches_filters_cmd_case_insensitive(self):
         from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, 0, "SYNC-ALL", None) is True
 
     def test_matches_filters_repo_no_match(self):
         from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, 0, None, "RepoB") is False
 
     def test_matches_filters_repo_matches(self):
         from gitbit.cli import _matches_filters
+
         assert _matches_filters(self.SAMPLE_LINE, 0, None, "RepoA") is True
 
     def test_matches_filters_non_matching_line_format(self):
         from gitbit.cli import _matches_filters
+
         assert _matches_filters("this is not a log line", 0, None, None) is False
 
 
@@ -1016,10 +1162,7 @@ class TestLogHelpers:
 class TestLogsCmd:
     """End-to-end tests for the `logs` command via CliRunner."""
 
-    _ENTRIES = [
-        f"2026-05-08T10:30:0{i} INFO     sync-all     [RepoA] msg{i}"
-        for i in range(5)
-    ]
+    _ENTRIES = [f"2026-05-08T10:30:0{i} INFO     sync-all     [RepoA] msg{i}" for i in range(5)]
 
     def test_no_log_files_prints_message(self):
         runner = CliRunner()
@@ -1030,8 +1173,10 @@ class TestLogsCmd:
 
     def test_has_entries_default_tail_shows_all(self):
         runner = CliRunner()
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES),
+        ):
             result = runner.invoke(main, ["logs"])
         assert result.exit_code == 0
         for entry in self._ENTRIES:
@@ -1039,8 +1184,10 @@ class TestLogsCmd:
 
     def test_tail_3_shows_only_last_3(self):
         runner = CliRunner()
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES),
+        ):
             result = runner.invoke(main, ["logs", "--tail", "3"])
         assert result.exit_code == 0
         assert "msg0" not in result.output
@@ -1049,8 +1196,10 @@ class TestLogsCmd:
 
     def test_tail_0_shows_all(self):
         runner = CliRunner()
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES),
+        ):
             result = runner.invoke(main, ["logs", "--tail", "0"])
         assert result.exit_code == 0
         for entry in self._ENTRIES:
@@ -1058,11 +1207,11 @@ class TestLogsCmd:
 
     def test_no_matching_entries_shows_no_match_message(self):
         runner = CliRunner()
-        error_entries = [
-            "2026-05-08T10:30:00 ERROR    sync-all     [RepoA] failed"
-        ]
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=error_entries):
+        error_entries = ["2026-05-08T10:30:00 ERROR    sync-all     [RepoA] failed"]
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=error_entries),
+        ):
             result = runner.invoke(main, ["logs", "--level", "ERROR", "--repo", "RepoB"])
         assert result.exit_code == 0
         assert "No log entries match" in result.output
@@ -1073,8 +1222,10 @@ class TestLogsCmd:
             "2026-05-08T10:30:00 INFO     sync-all     [RepoA] info msg",
             "2026-05-08T10:30:01 ERROR    sync-all     [RepoA] error msg",
         ]
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=mixed_entries):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=mixed_entries),
+        ):
             result = runner.invoke(main, ["logs", "--level", "ERROR"])
         assert result.exit_code == 0
         assert "error msg" in result.output
@@ -1086,8 +1237,10 @@ class TestLogsCmd:
             "2026-05-08T10:30:00 INFO     sync-all     [RepoA] sync msg",
             "2026-05-08T10:30:01 INFO     validate     [RepoA] validate msg",
         ]
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=mixed_entries):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=mixed_entries),
+        ):
             result = runner.invoke(main, ["logs", "--command", "validate"])
         assert result.exit_code == 0
         assert "validate msg" in result.output
@@ -1099,8 +1252,10 @@ class TestLogsCmd:
             "2026-05-08T10:30:00 INFO     sync-all     [RepoA] msg for A",
             "2026-05-08T10:30:01 INFO     sync-all     [RepoB] msg for B",
         ]
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=mixed_entries):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=mixed_entries),
+        ):
             result = runner.invoke(main, ["logs", "--repo", "RepoA"])
         assert result.exit_code == 0
         assert "msg for A" in result.output
@@ -1114,14 +1269,17 @@ class TestLogsCmd:
 
     def test_valid_since_exits_zero(self):
         runner = CliRunner()
-        with patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]), \
-             patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=self._ENTRIES),
+        ):
             result = runner.invoke(main, ["logs", "--since", "1h"])
         assert result.exit_code == 0
 
     def test_follow_exits_cleanly_on_keyboard_interrupt(self, tmp_path):
         """--follow: echoes initial lines, reads new data from tail, exits cleanly on Ctrl-C."""
         from unittest.mock import MagicMock
+
         existing_line = "2026-05-08T10:30:00 INFO     sync-all     [RepoA] old entry"
         new_line = "2026-05-08T10:31:00 INFO     sync-all     [RepoA] new entry"
         # Mock the live log file handle: first readline returns a new line, second returns ""
@@ -1131,9 +1289,11 @@ class TestLogsCmd:
         mock_log = MagicMock()
         mock_log.open.return_value.__enter__.return_value = mock_fh
         runner = CliRunner()
-        with patch("gitbit.cli._read_log_lines", return_value=[existing_line]), \
-             patch("gitbit.cli._LOG_FILE", mock_log), \
-             patch("gitbit.cli.time") as mock_time:
+        with (
+            patch("gitbit.cli._read_log_lines", return_value=[existing_line]),
+            patch("gitbit.cli._LOG_FILE", mock_log),
+            patch("gitbit.cli.time") as mock_time,
+        ):
             mock_time.sleep.side_effect = KeyboardInterrupt()
             result = runner.invoke(main, ["logs", "--follow"])
         assert result.exit_code == 0
@@ -1152,10 +1312,13 @@ class TestBatchGuards:
         from gitbit.exceptions import PrerequisiteError
 
         config = _make_config_file(tmp_path)
-        with patch(
-            "gitbit.cli.git_ops.ensure_git_version",
-            side_effect=PrerequisiteError("git 2.31 or later is required"),
-        ), patch("gitbit.cli.run_parallel") as mock_rp:
+        with (
+            patch(
+                "gitbit.cli.git_ops.ensure_git_version",
+                side_effect=PrerequisiteError("git 2.31 or later is required"),
+            ),
+            patch("gitbit.cli.run_parallel") as mock_rp,
+        ):
             result = CliRunner().invoke(main, [command, "-c", config])
         assert result.exit_code == 1
         assert "2.31" in result.output
@@ -1173,16 +1336,18 @@ class TestBatchGuards:
 
     def test_exclude_refs_forwarded_to_sync(self, tmp_path):
         config = _make_config_file(tmp_path)
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             CliRunner().invoke(main, ["sync-all", "-c", config])
         assert "refs/merge-requests/*" in mock_rp.call_args[1]["extra_kwargs"]["exclude_refs"]
 
     def test_import_gets_no_exclude_refs(self, tmp_path):
         config = _make_config_file(tmp_path)
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp, patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
+            patch("gitbit.cli.print_summary"),
         ):
             CliRunner().invoke(main, ["import-all", "-c", config])
         assert mock_rp.call_args[1]["extra_kwargs"] == {}
@@ -1212,8 +1377,9 @@ class TestBatchGuards:
         from gitbit import cli
 
         config = _make_config_file(tmp_path)
-        with patch("gitbit.cli.run_parallel", return_value=[_ok()]), patch(
-            "gitbit.cli.print_summary"
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]),
+            patch("gitbit.cli.print_summary"),
         ):
             CliRunner().invoke(main, ["sync-all", "-c", config])
         assert oct(cli._LOG_FILE.stat().st_mode & 0o777) == "0o600"

@@ -1,4 +1,5 @@
 """Tests for gitbit.config."""
+
 from __future__ import annotations
 
 import json
@@ -47,11 +48,7 @@ class TestLoadConfig:
             load_config(str(p))
 
     def test_repo_missing_required_field_raises(self, tmp_path: Path) -> None:
-        data = {
-            "repos": [
-                {"name": "Incomplete"}  # missing source and dest
-            ]
-        }
+        data = {"repos": [{"name": "Incomplete"}]}  # missing source and dest
         p = tmp_path / "cfg.json"
         p.write_text(json.dumps(data))
         with pytest.raises(ConfigError, match="Config validation failed"):
@@ -66,9 +63,7 @@ class TestLoadConfig:
 
     def test_global_config_defaults_without_global_key(self, tmp_path: Path) -> None:
         data = {
-            "repos": [
-                {"name": "R", "source": "git@x.com:org/r.git", "dest": "git@y.com:org/r.git"}
-            ]
+            "repos": [{"name": "R", "source": "git@x.com:org/r.git", "dest": "git@y.com:org/r.git"}]
         }
         p = tmp_path / "cfg.json"
         p.write_text(json.dumps(data))
@@ -160,8 +155,7 @@ class TestValidateConfig:
         cfg = self._cfg(tmp_path, repos=[repo])
         issues = validate_config(cfg)
         assert any(
-            i.severity == "error" and "MISSING_TOK" in i.message and i.repo == "R"
-            for i in issues
+            i.severity == "error" and "MISSING_TOK" in i.message and i.repo == "R" for i in issues
         )
 
     def test_set_https_token_env_passes(
@@ -192,8 +186,7 @@ class TestValidateConfig:
         cfg = self._cfg(tmp_path, repos=[repo])
         issues = validate_config(cfg)
         assert any(
-            i.severity == "error" and "private_key" in i.field and i.repo == "R"
-            for i in issues
+            i.severity == "error" and "private_key" in i.field and i.repo == "R" for i in issues
         )
 
     def test_existing_ssh_key_file_passes(self, tmp_path: "Path") -> None:
@@ -267,7 +260,9 @@ class TestValidateConfigNewChecks:
         from gitbit.config import AuthConfig, RepoConfig
 
         repo = RepoConfig(
-            name="R", source="https://x/r.git", dest="https://y/r.git",
+            name="R",
+            source="https://x/r.git",
+            dest="https://y/r.git",
             dest_auth=AuthConfig(type="https"),
         )
         issues = validate_config(self._cfg(tmp_path, repo))
@@ -281,7 +276,9 @@ class TestValidateConfigNewChecks:
         monkeypatch.delenv("OLD_T", raising=False)
         monkeypatch.delenv("NEW_T", raising=False)
         repo = RepoConfig(
-            name="R", source="https://x/r.git", dest="https://y/r.git",
+            name="R",
+            source="https://x/r.git",
+            dest="https://y/r.git",
             source_auth=AuthConfig(type="https", token_env="OLD_T"),
             dest_auth=AuthConfig(type="https", token_env="NEW_T"),
         )
@@ -291,9 +288,7 @@ class TestValidateConfigNewChecks:
     def test_credentials_in_url_are_error(self, tmp_path: "Path") -> None:
         from gitbit.config import RepoConfig
 
-        repo = RepoConfig(
-            name="R", source="https://oauth2:tok@x/r.git", dest="git@y:r.git"
-        )
+        repo = RepoConfig(name="R", source="https://oauth2:tok@x/r.git", dest="git@y:r.git")
         issues = validate_config(self._cfg(tmp_path, repo))
         assert any(i.field == "source" and "credentials" in i.message for i in issues)
 
@@ -317,8 +312,11 @@ class TestMigrationConfig:
         data = {
             "gitlab": {
                 "source": {"url": "https://old.example.com/", "token_env": "A"},
-                "dest": {"url": "https://new.example.com", "token_env": "B",
-                         "ca_bundle": "~/ca.pem"},
+                "dest": {
+                    "url": "https://new.example.com",
+                    "token_env": "B",
+                    "ca_bundle": "~/ca.pem",
+                },
             },
             "projects": [{"source_path": "/g/sub/app/"}],
         }
@@ -361,20 +359,27 @@ class TestMigrationConfig:
         from gitbit.config import load_migration_config
 
         with pytest.raises(ConfigError, match="invalid project path"):
-            load_migration_config(self._write(tmp_path, self._data(
-                projects=[{"source_path": path}])))
+            load_migration_config(
+                self._write(tmp_path, self._data(projects=[{"source_path": path}]))
+            )
 
     def test_duplicates_rejected(self, tmp_path: Path) -> None:
         from gitbit.config import load_migration_config
 
-        dup_src = self._data(projects=[
-            {"source_path": "g/a"}, {"source_path": "g/a", "dest_path": "h/a"},
-        ])
+        dup_src = self._data(
+            projects=[
+                {"source_path": "g/a"},
+                {"source_path": "g/a", "dest_path": "h/a"},
+            ]
+        )
         with pytest.raises(ConfigError, match="Duplicate project name: g__a"):
             load_migration_config(self._write(tmp_path, dup_src))
-        dup_dst = self._data(projects=[
-            {"source_path": "g/a"}, {"source_path": "h/a", "dest_path": "g/a"},
-        ])
+        dup_dst = self._data(
+            projects=[
+                {"source_path": "g/a"},
+                {"source_path": "h/a", "dest_path": "g/a"},
+            ]
+        )
         with pytest.raises(ConfigError, match="Duplicate project target path: g/a"):
             load_migration_config(self._write(tmp_path, dup_dst))
 
@@ -403,6 +408,8 @@ class TestExampleConfigs:
 
         cfg = load_migration_config(str(self.ROOT / "migrate.example.json"))
         assert [p.target_path for p in cfg.projects] == [
-            "backend/billing-service", "mobile/rider-app", "platform/new-name",
+            "backend/billing-service",
+            "mobile/rider-app",
+            "platform/new-name",
         ]
         assert cfg.projects[1].lfs is True and cfg.projects[2].wiki is False

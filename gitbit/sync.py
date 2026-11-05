@@ -40,6 +40,7 @@ raising. This allows run_parallel() to collect results from all repos even when
 some fail, enabling the summary to report the full picture. The CLI layer then
 inspects the results and sets the process exit code appropriately.
 """
+
 from __future__ import annotations
 
 import logging
@@ -49,10 +50,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, Sequence
 
+from . import git_ops
 from .auth import build_auth_env, safe_url
 from .config import DEFAULT_EXCLUDED_REFS, RepoConfig
 from .exceptions import GitMirrorError, PrerequisiteError
-from . import git_ops
 
 logger = logging.getLogger(__name__)
 
@@ -267,7 +268,7 @@ def import_repo(
             git_ops.lfs_fetch_all(local_dir, env=env, timeout=timeout, dry_run=dry_run)
         elif not dry_run and git_ops.uses_lfs(local_dir):
             raise PrerequisiteError(
-                "repository tracks files with Git LFS but lfs=false; set \"lfs\": true "
+                'repository tracks files with Git LFS but lfs=false; set "lfs": true '
                 "or the LFS file contents will not be mirrored"
             )
 
@@ -490,11 +491,13 @@ def run_parallel(
                     if pending_future.cancel():
                         # cancel() returns True only when the future had not
                         # yet started — exactly the ones we want to skip.
-                        results.append(RepoResult(
-                            name=pending_repo.name,
-                            success=False,
-                            message=f"skipped — fail-fast triggered by [{failed_repo}]",
-                        ))
+                        results.append(
+                            RepoResult(
+                                name=pending_repo.name,
+                                success=False,
+                                message=f"skipped — fail-fast triggered by [{failed_repo}]",
+                            )
+                        )
 
     return results
 

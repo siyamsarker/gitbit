@@ -1,4 +1,5 @@
 """Tests for gitbit.state — load_state, save_state, record_results, get_failed_repos."""
+
 from __future__ import annotations
 
 import json
@@ -6,10 +7,8 @@ import logging
 from pathlib import Path
 from unittest.mock import patch
 
-
 from gitbit.state import get_failed_repos, load_state, record_results, save_state
 from gitbit.sync import RepoResult
-
 
 # ---------------------------------------------------------------------------
 # load_state
@@ -168,6 +167,7 @@ class TestRecordResults:
         ts = state["repos"]["R1"]["last_sync_at"]
         # Should parse as ISO-8601 without error
         from datetime import datetime
+
         parsed = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S")
         assert parsed is not None
 

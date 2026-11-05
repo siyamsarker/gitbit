@@ -15,6 +15,7 @@ Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
 so multi-gigabyte projects never have to fit in memory.
 """
+
 from __future__ import annotations
 
 import logging
@@ -125,8 +126,13 @@ class GitLabClient:
                 data, headers = body_factory()
             try:
                 resp = self._session.request(
-                    method, url, params=params, data=data, headers=headers,
-                    stream=stream, timeout=self.timeout,
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    headers=headers,
+                    stream=stream,
+                    timeout=self.timeout,
                 )
             except requests.RequestException as e:
                 if idempotent and attempt < _MAX_ATTEMPTS:
@@ -152,7 +158,7 @@ class GitLabClient:
 
     def _backoff(self, attempt: int, retry_after: Optional[str], reason: str) -> None:
         """Sleep before the next attempt: Retry-After if given, else exponential."""
-        delay = min(2 ** attempt, 60)
+        delay = min(2**attempt, 60)
         if retry_after and retry_after.isdigit():
             delay = int(retry_after)
         logger.warning("GitLab API retry %d/%d in %ss (%s)", attempt, _MAX_ATTEMPTS, delay, reason)
@@ -292,9 +298,7 @@ class GitLabClient:
             resp.close()
         if expected.isdigit() and int(expected) != written:
             os.remove(part)
-            raise GitLabAPIError(
-                f"Export download truncated: got {written} of {expected} bytes"
-            )
+            raise GitLabAPIError(f"Export download truncated: got {written} of {expected} bytes")
         os.replace(part, dest)
         return written
 
@@ -323,13 +327,15 @@ class GitLabClient:
         def body() -> tuple[Any, dict[str, str]]:
             fh = open(archive, "rb")
             opened.append(fh)
-            encoder = MultipartEncoder(fields={
-                ns_field: namespace,
-                "path": path,
-                "name": name,
-                "overwrite": "true" if overwrite else "false",
-                "file": (os.path.basename(archive), fh, "application/gzip"),
-            })
+            encoder = MultipartEncoder(
+                fields={
+                    ns_field: namespace,
+                    "path": path,
+                    "name": name,
+                    "overwrite": "true" if overwrite else "false",
+                    "file": (os.path.basename(archive), fh, "application/gzip"),
+                }
+            )
             return encoder, {"Content-Type": encoder.content_type}
 
         try:
@@ -356,6 +362,4 @@ def client_for(
     token = os.environ.get(server.token_env, "")
     if not token:
         raise GitLabAPIError(f"Environment variable '{server.token_env}' is not set or empty")
-    return GitLabClient(
-        server.url, token, ca_bundle=server.ca_bundle, timeout=timeout, sleep=sleep
-    )
+    return GitLabClient(server.url, token, ca_bundle=server.ca_bundle, timeout=timeout, sleep=sleep)

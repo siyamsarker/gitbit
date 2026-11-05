@@ -1,4 +1,5 @@
 """Tests for gitbit.gitlab_api (HTTP mocked with `responses`)."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -26,11 +27,14 @@ def client(sleeps: list) -> GitLabClient:
 
 
 class TestVersion:
-    @pytest.mark.parametrize("text, expected", [
-        ("13.12.15", Version(13, 12, 15)),
-        ("16.8.1-ee", Version(16, 8, 1)),
-        ("17.0", Version(17, 0, 0)),
-    ])
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("13.12.15", Version(13, 12, 15)),
+            ("16.8.1-ee", Version(16, 8, 1)),
+            ("17.0", Version(17, 0, 0)),
+        ],
+    )
     def test_parse(self, text: str, expected: Version) -> None:
         assert Version.parse(text) == expected
 
@@ -161,7 +165,8 @@ class TestExport:
     @responses.activate
     def test_schedule_returns_server_time(self, client: GitLabClient) -> None:
         responses.post(
-            f"{API}/projects/7/export", status=202,
+            f"{API}/projects/7/export",
+            status=202,
             headers={"Date": "Wed, 29 Oct 2026 10:00:00 GMT"},
         )
         assert client.schedule_export(7) == 1793268000.0
@@ -180,8 +185,11 @@ class TestExport:
     @responses.activate
     def test_download_streams_to_file(self, client: GitLabClient, tmp_path: Path) -> None:
         body = b"x" * 10_000
-        responses.get(f"{API}/projects/7/export/download", body=body,
-                      headers={"Content-Length": str(len(body))})
+        responses.get(
+            f"{API}/projects/7/export/download",
+            body=body,
+            headers={"Content-Length": str(len(body))},
+        )
         dest = tmp_path / "a.tar.gz"
         assert client.download_export(7, str(dest)) == len(body)
         assert dest.read_bytes() == body
@@ -189,8 +197,12 @@ class TestExport:
 
     @responses.activate
     def test_truncated_download_rejected(self, client: GitLabClient, tmp_path: Path) -> None:
-        responses.get(f"{API}/projects/7/export/download", body=b"abc",
-                      headers={"Content-Length": "999"}, auto_calculate_content_length=False)
+        responses.get(
+            f"{API}/projects/7/export/download",
+            body=b"abc",
+            headers={"Content-Length": "999"},
+            auto_calculate_content_length=False,
+        )
         dest = tmp_path / "a.tar.gz"
         with pytest.raises(GitLabAPIError, match="download failed"):
             client.download_export(7, str(dest))
@@ -201,8 +213,9 @@ class TestExport:
     def test_short_body_rejected_by_length_check(
         self, client: GitLabClient, tmp_path: Path, mocker
     ) -> None:
-        responses.get(f"{API}/projects/7/export/download", body=b"abc",
-                      headers={"Content-Length": "3"})
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", headers={"Content-Length": "3"}
+        )
         # Simulate a transport that silently stops early.
         mocker.patch.object(requests.Response, "iter_content", return_value=iter([b"ab"]))
         dest = tmp_path / "a.tar.gz"
@@ -224,18 +237,25 @@ class TestImport:
         p.write_bytes(b"archive-bytes")
         return str(p)
 
-    @pytest.mark.parametrize("version, field", [
-        (Version(16, 11, 0), "namespace"),
-        (Version(18, 7, 0), "namespace_path"),
-    ])
+    @pytest.mark.parametrize(
+        "version, field",
+        [
+            (Version(16, 11, 0), "namespace"),
+            (Version(18, 7, 0), "namespace_path"),
+        ],
+    )
     @responses.activate
     def test_upload_fields(
         self, client: GitLabClient, tmp_path: Path, version: Version, field: str
     ) -> None:
         responses.post(f"{API}/projects/import", status=201, json={"id": 42})
         result = client.import_project(
-            self._archive(tmp_path), namespace="g/sub", path="app", name="App",
-            overwrite=True, server_version=version,
+            self._archive(tmp_path),
+            namespace="g/sub",
+            path="app",
+            name="App",
+            overwrite=True,
+            server_version=version,
         )
         assert result == {"id": 42}
         req = responses.calls[0].request
@@ -253,8 +273,12 @@ class TestImport:
         responses.post(f"{API}/projects/import", status=429)
         responses.post(f"{API}/projects/import", status=201, json={"id": 1})
         client.import_project(
-            self._archive(tmp_path), namespace="g", path="a", name="a",
-            overwrite=False, server_version=Version(16, 0),
+            self._archive(tmp_path),
+            namespace="g",
+            path="a",
+            name="a",
+            overwrite=False,
+            server_version=Version(16, 0),
         )
         assert len(responses.calls) == 2
 

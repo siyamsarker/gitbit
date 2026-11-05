@@ -13,6 +13,7 @@ check_archive() reads the whole archive once, in streaming mode:
 Nothing is ever extracted to a path taken from the archive, so a malicious
 archive cannot write outside the temporary files gitbit creates itself.
 """
+
 from __future__ import annotations
 
 import gzip

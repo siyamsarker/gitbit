@@ -1,4 +1,5 @@
 """Tests for gitbit.archive using real tar.gz archives and real git bundles."""
+
 from __future__ import annotations
 
 import gzip
@@ -15,14 +16,19 @@ from gitbit.exceptions import MigrationError
 
 _ENV = {
     **os.environ,
-    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t",
-    "GIT_COMMITTER_EMAIL": "t@e", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@e",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@e",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
 }
 
 
 def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, env=_ENV, check=True,
-                          capture_output=True, text=True).stdout.strip()
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=_ENV, check=True, capture_output=True, text=True
+    ).stdout.strip()
 
 
 @pytest.fixture()
@@ -54,10 +60,15 @@ class TestCheckArchive:
         bundle_path, sha = bundle
         data = bundle_path.read_bytes()
         archive = tmp_path / "e.tar.gz"
-        _make_archive(archive, {
-            "VERSION": b"0.2.4\n", "project.bundle": data, "project.wiki.bundle": data,
-            "tree/project.json": b"{}",
-        })
+        _make_archive(
+            archive,
+            {
+                "VERSION": b"0.2.4\n",
+                "project.bundle": data,
+                "project.wiki.bundle": data,
+                "tree/project.json": b"{}",
+            },
+        )
         info = check_archive(str(archive))
         assert info.version == "0.2.4"
         assert info.repo_refs == {"refs/heads/main": sha, "refs/tags/v1": sha}

@@ -41,6 +41,7 @@ Both AuthConfig.private_key and GlobalConfig.mirrors_dir apply os.expanduser()
 and os.expandvars() via Pydantic field validators, so paths like
 '~/keys/id_rsa' and '$HOME/mirrors' work transparently.
 """
+
 from __future__ import annotations
 
 import json
@@ -112,10 +113,10 @@ class AuthConfig(BaseModel):
     """
 
     type: Literal["ssh", "https"]
-    username: str = "oauth2"           # HTTPS username sent with the token
-    ca_bundle: Optional[str] = None    # PEM file of CAs trusted for HTTPS (self-signed servers)
+    username: str = "oauth2"  # HTTPS username sent with the token
+    ca_bundle: Optional[str] = None  # PEM file of CAs trusted for HTTPS (self-signed servers)
     private_key: Optional[str] = None  # path to SSH private key; ~ and $VAR expanded
-    token_env: Optional[str] = None    # name of env var holding the HTTPS bearer token
+    token_env: Optional[str] = None  # name of env var holding the HTTPS bearer token
 
     @field_validator("private_key", "ca_bundle")
     @classmethod
@@ -318,7 +319,7 @@ class ValidationIssue:
 
     field: str
     message: str
-    severity: str       # "error" | "warning"
+    severity: str  # "error" | "warning"
     repo: Optional[str] = None  # None means this is a global (non-repo) issue
 
 
@@ -366,12 +367,14 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
     seen: set[str] = set()
     for repo in cfg.repos:
         if repo.name in seen:
-            issues.append(ValidationIssue(
-                field="name",
-                message=f"Duplicate repository name '{repo.name}'",
-                severity="error",
-                repo=repo.name,
-            ))
+            issues.append(
+                ValidationIssue(
+                    field="name",
+                    message=f"Duplicate repository name '{repo.name}'",
+                    severity="error",
+                    repo=repo.name,
+                )
+            )
         seen.add(repo.name)
 
     # --- Check 2: mirrors_dir existence ---
@@ -379,14 +382,16 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
     # calls Path.mkdir(parents=True, exist_ok=True) before cloning. Flag as
     # warning so the user is aware, but don't block them from running.
     if not Path(cfg.global_config.mirrors_dir).exists():
-        issues.append(ValidationIssue(
-            field="mirrors_dir",
-            message=(
-                f"'{cfg.global_config.mirrors_dir}' does not exist"
-                " — will be created automatically on first import"
-            ),
-            severity="warning",
-        ))
+        issues.append(
+            ValidationIssue(
+                field="mirrors_dir",
+                message=(
+                    f"'{cfg.global_config.mirrors_dir}' does not exist"
+                    " — will be created automatically on first import"
+                ),
+                severity="warning",
+            )
+        )
 
     # --- Checks 3 & 4: Per-repo authentication pre-flight ---
     for repo in cfg.repos:
@@ -402,12 +407,14 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
     for repo in cfg.repos:
         for field_name, url in (("source", repo.source), ("dest", repo.dest)):
             if _url_has_credentials(url):
-                issues.append(ValidationIssue(
-                    field=field_name,
-                    message="URL contains embedded credentials; use auth.token_env instead",
-                    severity="error",
-                    repo=repo.name,
-                ))
+                issues.append(
+                    ValidationIssue(
+                        field=field_name,
+                        message="URL contains embedded credentials; use auth.token_env instead",
+                        severity="error",
+                        repo=repo.name,
+                    )
+                )
 
     return issues
 
@@ -426,30 +433,36 @@ def _check_auth(
         return []  # No auth block; git uses ambient credentials — nothing to check.
     if auth.type == "https":
         if not auth.token_env:
-            return [ValidationIssue(
-                field=f"{field_name}.token_env",
-                message="https auth requires token_env to be set",
-                severity="error",
-                repo=repo_name,
-            )]
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.token_env",
+                    message="https auth requires token_env to be set",
+                    severity="error",
+                    repo=repo_name,
+                )
+            ]
         # The token must exist in the environment right now: build_auth_env()
         # reads it at the start of every import/export. Missing means instant failure.
         if not os.environ.get(auth.token_env):
-            return [ValidationIssue(
-                field=f"{field_name}.token_env",
-                message=f"Environment variable '{auth.token_env}' is not set or empty",
-                severity="error",
-                repo=repo_name,
-            )]
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.token_env",
+                    message=f"Environment variable '{auth.token_env}' is not set or empty",
+                    severity="error",
+                    repo=repo_name,
+                )
+            ]
     elif auth.private_key and not Path(auth.private_key).exists():
         # The key path was already expanded (~ / $VAR) by the Pydantic
         # validator, so we can check existence directly without re-expanding.
-        return [ValidationIssue(
-            field=f"{field_name}.private_key",
-            message=f"SSH key not found: {auth.private_key}",
-            severity="error",
-            repo=repo_name,
-        )]
+        return [
+            ValidationIssue(
+                field=f"{field_name}.private_key",
+                message=f"SSH key not found: {auth.private_key}",
+                severity="error",
+                repo=repo_name,
+            )
+        ]
     return []
 
 
@@ -495,7 +508,9 @@ class GitLabServerConfig(BaseModel):
     def auth(self) -> AuthConfig:
         """Return the git HTTPS auth for this server."""
         return AuthConfig(
-            type="https", token_env=self.token_env, username=self.username,
+            type="https",
+            token_env=self.token_env,
+            username=self.username,
             ca_bundle=self.ca_bundle,
         )
 

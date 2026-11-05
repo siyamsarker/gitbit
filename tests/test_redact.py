@@ -1,4 +1,5 @@
 """Tests for gitbit.redact."""
+
 from __future__ import annotations
 
 import logging

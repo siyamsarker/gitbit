@@ -1,4 +1,5 @@
 """Tests for gitbit.auth."""
+
 from __future__ import annotations
 
 import subprocess
@@ -40,9 +41,7 @@ class TestBuildAuthEnv:
         assert result["GIT_SSH_COMMAND"].startswith("ssh -p 2222 ")
         assert "BatchMode=yes" in result["GIT_SSH_COMMAND"]
 
-    def test_https_sets_credential_helper_not_url(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_https_sets_credential_helper_not_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         auth = AuthConfig(type="https", token_env="MY_TOKEN")
         result = build_auth_env(auth, {"PATH": "/usr/bin"})
@@ -106,7 +105,10 @@ class TestBuildAuthEnv:
         out = subprocess.run(
             ["git", "credential", "fill"],
             input="protocol=https\nhost=gitlab.example.com\n\n",
-            capture_output=True, text=True, env=env, check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
         ).stdout
         assert "username=oauth2" in out
         assert "password=glpat-e2e-token" in out

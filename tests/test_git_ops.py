@@ -1,4 +1,5 @@
 """Tests for gitbit.git_ops."""
+
 from __future__ import annotations
 
 import subprocess
@@ -30,7 +31,6 @@ from gitbit.git_ops import (
     push_mirror,
 )
 from gitbit.redact import register_secret
-
 
 # ---------------------------------------------------------------------------
 # _run_command
@@ -232,9 +232,7 @@ class TestCloneMirror:
         clone_mirror("git@h:o/r.git", local_dir, env={}, timeout=120, dry_run=False)
         assert Path(local_dir).is_dir()
 
-    def test_failure_removes_partial_and_never_creates_mirror(
-        self, mocker, tmp_path: Path
-    ) -> None:
+    def test_failure_removes_partial_and_never_creates_mirror(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
         local_dir = str(tmp_path / "repo")
 
@@ -297,7 +295,11 @@ class TestPushMirror:
     def test_custom_exclusions(self, mocker, tmp_path: Path) -> None:
         mock_run = mocker.patch("subprocess.run", return_value=_ok())
         push_mirror(
-            str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False,
+            str(tmp_path),
+            "git@b:m/r.git",
+            env={},
+            timeout=120,
+            dry_run=False,
             exclude_refs=["refs/x/*"],
         )
         assert mock_run.call_args[0][0][5:] == ["^refs/x/*"]
@@ -315,12 +317,15 @@ class TestPushMirror:
         with pytest.raises(GitOperationError):
             push_mirror(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
 
-    @pytest.mark.parametrize("stderr", [
-        " ! [remote rejected] main -> main (pre-receive hook declined)",
-        "remote: GitLab: You are not allowed to force push code to a protected branch",
-        " ! [remote rejected] refs/keep-around/abc (deny updating a hidden ref)",
-        "remote: GitLab: LFS objects are missing. Ensure LFS is properly set up",
-    ])
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            " ! [remote rejected] main -> main (pre-receive hook declined)",
+            "remote: GitLab: You are not allowed to force push code to a protected branch",
+            " ! [remote rejected] refs/keep-around/abc (deny updating a hidden ref)",
+            "remote: GitLab: LFS objects are missing. Ensure LFS is properly set up",
+        ],
+    )
     def test_rejection_raises_without_retry(self, mocker, tmp_path: Path, stderr: str) -> None:
         mock_run = mocker.patch(
             "subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", stderr)
@@ -426,9 +431,7 @@ class TestRunCommandHardening:
         assert "glpat-never-leak-42" not in str(exc.value)
 
     def test_check_false_returns_nonzero_result(self, mocker) -> None:
-        mocker.patch(
-            "subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "")
-        )
+        mocker.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", ""))
         assert _run_command(["git", "grep"], check=False).returncode == 1
 
 

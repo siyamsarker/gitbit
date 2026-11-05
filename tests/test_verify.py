@@ -1,4 +1,5 @@
 """Tests for gitbit.verify."""
+
 from __future__ import annotations
 
 import json
@@ -21,13 +22,16 @@ EXCLUDE = ["refs/merge-requests/*", "refs/keep-around/*", "refs/exact"]
 
 
 class TestRefs:
-    @pytest.mark.parametrize("ref, excluded", [
-        ("refs/merge-requests/1/head", True),
-        ("refs/keep-around/abc", True),
-        ("refs/exact", True),
-        ("refs/exactly", False),
-        ("refs/heads/main", False),
-    ])
+    @pytest.mark.parametrize(
+        "ref, excluded",
+        [
+            ("refs/merge-requests/1/head", True),
+            ("refs/keep-around/abc", True),
+            ("refs/exact", True),
+            ("refs/exactly", False),
+            ("refs/heads/main", False),
+        ],
+    )
     def test_is_excluded(self, ref: str, excluded: bool) -> None:
         assert is_excluded(ref, EXCLUDE) is excluded
 
@@ -74,8 +78,18 @@ class TestApiChecks:
         checks = api_checks(src, dst, sp, dp)  # type: ignore[arg-type]
         assert all(c.ok for c in checks), [c for c in checks if not c.ok]
         assert {c.name for c in checks} >= {
-            "default_branch", "name", "description", "visibility", "archived", "issues",
-            "merge_requests", "releases", "snippets", "wiki_pages", "labels", "milestones",
+            "default_branch",
+            "name",
+            "description",
+            "visibility",
+            "archived",
+            "issues",
+            "merge_requests",
+            "releases",
+            "snippets",
+            "wiki_pages",
+            "labels",
+            "milestones",
             "lfs_storage",
         }
 
@@ -133,9 +147,15 @@ class TestApiChecks:
 
 class TestReport:
     def test_ok_and_summary(self) -> None:
-        r = VerifyReport("p", "g/p", "g/p", [
-            Check("a", True), Check("b", False, "x", severity="warning"),
-        ])
+        r = VerifyReport(
+            "p",
+            "g/p",
+            "g/p",
+            [
+                Check("a", True),
+                Check("b", False, "x", severity="warning"),
+            ],
+        )
         assert r.ok
         assert r.summary() == "1/2 checks passed; warnings: b"
         r.checks.append(Check("c", False, "boom"))
@@ -159,7 +179,9 @@ class TestFsckCheck:
         assert fsck_check(str(tmp_path), timeout=10).ok
         from gitbit.exceptions import GitOperationError
 
-        mocker.patch("gitbit.verify.git_ops.fsck_mirror",
-                     side_effect=GitOperationError("error: object corrupt\nmore"))
+        mocker.patch(
+            "gitbit.verify.git_ops.fsck_mirror",
+            side_effect=GitOperationError("error: object corrupt\nmore"),
+        )
         check = fsck_check(str(tmp_path), timeout=10)
         assert not check.ok and check.detail == "error: object corrupt"

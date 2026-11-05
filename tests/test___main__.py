@@ -1,4 +1,5 @@
 """Tests for the python -m gitbit entrypoint (__main__.py)."""
+
 from __future__ import annotations
 
 import runpy

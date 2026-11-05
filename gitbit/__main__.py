@@ -7,6 +7,7 @@ the command line once the package is installed.
 
 The actual command group and all subcommands are defined in gitbit.cli.
 """
+
 from gitbit.cli import main
 
 if __name__ == "__main__":

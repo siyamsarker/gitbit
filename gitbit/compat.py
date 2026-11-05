@@ -11,6 +11,7 @@ Counting across a major release requires the last minor version of each
 major series. Versions outside this table are treated as UNKNOWN and rejected
 (fail closed) rather than guessed.
 """
+
 from __future__ import annotations
 
 from typing import Optional

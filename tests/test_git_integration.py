@@ -5,6 +5,7 @@ every branch, tag, note and rewritten ref arrives at the destination,
 deletions propagate, GitLab hidden namespaces are left alone, and no
 credential is ever written into a mirror's config.
 """
+
 from __future__ import annotations
 
 import os
@@ -20,9 +21,12 @@ from gitbit.sync import export_repo, import_repo, sync_repo
 
 _GIT_ENV = {
     **os.environ,
-    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
-    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
-    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
 }
 
 

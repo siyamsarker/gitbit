@@ -13,6 +13,7 @@ through redact() first.
   RedactingFilter         — logging.Filter that applies redact() to every
                             record a handler emits, including its arguments.
 """
+
 from __future__ import annotations
 
 import logging

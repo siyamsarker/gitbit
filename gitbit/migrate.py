@@ -23,6 +23,7 @@ failure (the failure is recorded; nothing is assumed to have worked):
   8. Freeze    — take the snapshot again; any new ref change or new event on
                  the source fails the project ("source modified during migration").
 """
+
 from __future__ import annotations
 
 import logging
@@ -133,7 +134,7 @@ def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
     if lfs_size and not project.lfs:
         raise MigrationError(
             f"source project stores {lfs_size} bytes of Git LFS objects but lfs=false; "
-            "set \"lfs\": true for this project"
+            'set "lfs": true for this project'
         )
     namespace, _, path = project.target_path.rpartition("/")
     if ctx.dst.namespace(namespace) is None:
@@ -227,12 +228,19 @@ def export_project(
 
     def failed(status: str, elapsed: float) -> Optional[str]:
         if status == "none" and (saw_running or elapsed > _EXPORT_START_TIMEOUT):
-            return "GitLab reports no export (the export job failed or never started; " \
-                   "check the source server's Sidekiq logs)"
+            return (
+                "GitLab reports no export (the export job failed or never started; "
+                "check the source server's Sidekiq logs)"
+            )
         return None
 
-    _wait(ctx, f"export of {project.source_path}", lambda: ctx.src.export_status(source_id),
-          done, failed)
+    _wait(
+        ctx,
+        f"export of {project.source_path}",
+        lambda: ctx.src.export_status(source_id),
+        done,
+        failed,
+    )
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
     archive = ctx.path("exports", f"{project.name}-{stamp}.tar.gz")
     for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
@@ -300,10 +308,13 @@ def import_project(
         return str(last.get("import_status"))
 
     _wait(
-        ctx, f"import of {project.target_path}", poll,
+        ctx,
+        f"import of {project.target_path}",
+        poll,
         lambda status, _: status == "finished",
-        lambda status, _: (last.get("import_error") or "unknown error")
-        if status == "failed" else None,
+        lambda status, _: (
+            (last.get("import_error") or "unknown error") if status == "failed" else None
+        ),
     )
     relations = last.get("failed_relations") or []
     if relations:
@@ -323,8 +334,12 @@ def import_project(
             f"import reported success but no project exists at '{project.target_path}'"
         )
     if int(dest["id"]) != pid:
-        logger.info("[%s] Import finished as project ID %s (upload returned %s)",
-                    project.name, dest["id"], pid)
+        logger.info(
+            "[%s] Import finished as project ID %s (upload returned %s)",
+            project.name,
+            dest["id"],
+            pid,
+        )
     return dest
 
 
@@ -397,8 +412,10 @@ def verify_project(
 def freeze_check(before: Snapshot, after: Snapshot) -> None:
     """Raise MigrationError if the source changed while the migration ran."""
     changes = []
-    for label, a, b in (("repository", before.repo_refs, after.repo_refs),
-                        ("wiki", before.wiki_refs, after.wiki_refs)):
+    for label, a, b in (
+        ("repository", before.repo_refs, after.repo_refs),
+        ("wiki", before.wiki_refs, after.wiki_refs),
+    ):
         if a != b:
             changes.append(f"{label} refs changed")
     if before.last_event_id != after.last_event_id:
@@ -434,7 +451,8 @@ def migrate_project(
         action = "overwrite existing" if plan.dest is not None else "create"
         if dry_run:
             return RepoResult(
-                name, True,
+                name,
+                True,
                 f"dry-run: would export {project.source_path} and import it into "
                 f"{project.target_path} ({action}), then mirror git refs and verify",
             )

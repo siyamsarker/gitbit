@@ -1,4 +1,5 @@
 """Shared pytest fixtures for gitbit tests."""
+
 from __future__ import annotations
 
 import json

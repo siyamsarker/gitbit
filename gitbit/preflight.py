@@ -14,6 +14,7 @@ project absent / empty / non-empty; LFS usage versus the 'lfs' setting;
 import size limit; data GitLab does not export (counted where the API allows);
 project members who will not be mapped to the same user on the destination.
 """
+
 from __future__ import annotations
 
 import logging
@@ -52,8 +53,8 @@ NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
 class Finding:
     """One pre-flight result."""
 
-    level: str      # "error" | "warning" | "info"
-    scope: str      # "instance" or a project name
+    level: str  # "error" | "warning" | "info"
+    scope: str  # "instance" or a project name
     message: str
 
 
@@ -63,38 +64,51 @@ def _instance_checks(
     """Instance-level findings and the destination import size limit in bytes (0 = none)."""
     out: list[Finding] = []
     src_raw, dst_raw = raw_versions
-    out.append(Finding(
-        "info", "instance", f"source GitLab {src_raw}, destination GitLab {dst_raw}"
-    ))
+    out.append(
+        Finding("info", "instance", f"source GitLab {src_raw}, destination GitLab {dst_raw}")
+    )
     reason = check_compatibility(ctx.src_version, ctx.dst_version)
     if reason:
         out.append(Finding("error", "instance", reason))
     if src_raw.endswith("-ee") and not dst_raw.endswith("-ee"):
-        out.append(Finding(
-            "warning", "instance",
-            "source is Enterprise Edition and destination is not; EE-only data is lost on import",
-        ))
+        out.append(
+            Finding(
+                "warning",
+                "instance",
+                "source is Enterprise Edition and destination is not; "
+                "EE-only data is lost on import",
+            )
+        )
 
     for label, client in (("source", ctx.src), ("destination", ctx.dst)):
         user = client.current_user()
         if not user.get("is_admin"):
-            out.append(Finding(
-                "error", "instance",
-                f"{label} token user '{user.get('username')}' is not an administrator "
-                "(required to export/import with correct user mapping)",
-            ))
+            out.append(
+                Finding(
+                    "error",
+                    "instance",
+                    f"{label} token user '{user.get('username')}' is not an administrator "
+                    "(required to export/import with correct user mapping)",
+                )
+            )
 
     src_settings = ctx.src.app_settings()
     if src_settings.get("project_export_enabled") is False:
-        out.append(Finding("error", "instance",
-                           "project export is disabled on the source (Admin > Settings)"))
+        out.append(
+            Finding(
+                "error", "instance", "project export is disabled on the source (Admin > Settings)"
+            )
+        )
     dst_settings = ctx.dst.app_settings()
     if "gitlab_project" not in (dst_settings.get("import_sources") or []):
-        out.append(Finding(
-            "error", "instance",
-            "'GitLab export' is not an enabled import source on the destination "
-            "(Admin > Settings > General > Import and export settings)",
-        ))
+        out.append(
+            Finding(
+                "error",
+                "instance",
+                "'GitLab export' is not an enabled import source on the destination "
+                "(Admin > Settings > General > Import and export settings)",
+            )
+        )
     max_import_bytes = int(dst_settings.get("max_import_size") or 0) * 1024 * 1024
 
     try:
@@ -121,12 +135,16 @@ def _members_findings(
         elif public_email not in dst_emails:
             unmapped.append(f"{member.get('username')} ({public_email} not found on destination)")
     if unmapped:
-        out.append(Finding(
-            "warning", project.name,
-            f"{len(unmapped)} member(s) will NOT be mapped; their contributions will be "
-            "attributed to the importing admin: " + ", ".join(unmapped[:20])
-            + (" …" if len(unmapped) > 20 else ""),
-        ))
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"{len(unmapped)} member(s) will NOT be mapped; their contributions will be "
+                "attributed to the importing admin: "
+                + ", ".join(unmapped[:20])
+                + (" …" if len(unmapped) > 20 else ""),
+            )
+        )
     return out
 
 
@@ -149,23 +167,36 @@ def _project_checks(
     if plan.dest is None:
         out.append(Finding("info", project.name, f"will create {project.target_path}"))
     elif plan.dest_is_empty:
-        out.append(Finding("info", project.name,
-                           f"will overwrite empty project {project.target_path}"))
+        out.append(
+            Finding("info", project.name, f"will overwrite empty project {project.target_path}")
+        )
     elif ctx.force_overwrite:
-        out.append(Finding("warning", project.name,
-                           f"{project.target_path} contains data and WILL BE DESTROYED "
-                           "(--force-overwrite)"))
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"{project.target_path} contains data and WILL BE DESTROYED " "(--force-overwrite)",
+            )
+        )
     else:
-        out.append(Finding("error", project.name,
-                           f"{project.target_path} already contains data; refusing to overwrite"))
+        out.append(
+            Finding(
+                "error",
+                project.name,
+                f"{project.target_path} already contains data; refusing to overwrite",
+            )
+        )
 
     if max_import_bytes and size > max_import_bytes:
-        out.append(Finding(
-            "warning", project.name,
-            f"project storage is {size / 1e6:.0f} MB and the destination max_import_size is "
-            f"{max_import_bytes / 1e6:.0f} MB; the import may be rejected if the archive "
-            "exceeds it",
-        ))
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"project storage is {size / 1e6:.0f} MB and the destination max_import_size is "
+                f"{max_import_bytes / 1e6:.0f} MB; the import may be rejected if the archive "
+                "exceeds it",
+            )
+        )
     if plan.source.get("archived"):
         out.append(Finding("info", project.name, "source project is archived"))
 
@@ -181,11 +212,14 @@ def _project_checks(
         if count:
             not_exported.append(f"{count} {label}")
     if not_exported:
-        out.append(Finding(
-            "warning", project.name,
-            "NOT included in GitLab exports — recreate manually on the destination: "
-            + ", ".join(not_exported),
-        ))
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                "NOT included in GitLab exports — recreate manually on the destination: "
+                + ", ".join(not_exported),
+            )
+        )
     out.extend(_members_findings(ctx, project, plan.source, src_users, dst_emails))
     return out, size
 
@@ -198,8 +232,9 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
 
     needs_lfs = any(p.lfs for p in projects)
     if needs_lfs and not git_ops.lfs_available():
-        findings.append(Finding("error", "instance",
-                                "git-lfs is not installed but some projects use lfs=true"))
+        findings.append(
+            Finding("error", "instance", "git-lfs is not installed but some projects use lfs=true")
+        )
 
     src_users = {u["id"]: u for u in ctx.src.users()}
     dst_emails = {str(u.get("email") or "").lower() for u in ctx.dst.users()} - {""}
@@ -216,17 +251,22 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
     # Each project needs its export archive plus a bare mirror (repo + LFS).
     needed = 2 * total
     level = "error" if free < total else ("warning" if free < needed else "info")
-    findings.append(Finding(
-        level, "instance",
-        f"work_dir free space {free / 1e9:.1f} GB; projects total {total / 1e9:.1f} GB "
-        f"(about {needed / 1e9:.1f} GB recommended)",
-    ))
-    findings.append(Finding(
-        "info", "instance",
-        "never exported by GitLab, check manually: " + ", ".join(
-            label for label, suffix in NOT_EXPORTED if suffix is None
-        ),
-    ))
+    findings.append(
+        Finding(
+            level,
+            "instance",
+            f"work_dir free space {free / 1e9:.1f} GB; projects total {total / 1e9:.1f} GB "
+            f"(about {needed / 1e9:.1f} GB recommended)",
+        )
+    )
+    findings.append(
+        Finding(
+            "info",
+            "instance",
+            "never exported by GitLab, check manually: "
+            + ", ".join(label for label, suffix in NOT_EXPORTED if suffix is None),
+        )
+    )
     return findings
 
 

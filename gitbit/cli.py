@@ -36,6 +36,7 @@ Architecture notes
     0 — all repos succeeded (or no errors found for validate).
     1 — one or more repos failed, config is invalid, or errors were found.
 """
+
 from __future__ import annotations
 
 import io
@@ -52,8 +53,7 @@ from typing import Any, Callable, Protocol, TypeVar, cast
 import click
 from pydantic import ValidationError
 
-from . import __version__
-from . import git_ops
+from . import __version__, git_ops
 from .config import (
     Config,
     MigrationConfig,
@@ -69,7 +69,6 @@ from .migrate import MigrationContext, build_context, migrate_project, verify_pr
 from .preflight import Finding, run_preflight
 from .redact import RedactingFilter
 from .state import STATE_FILE, get_failed_repos, load_state, record_results, save_state
-from .verify import Check, VerifyReport, write_report
 from .sync import (
     RepoResult,
     export_repo,
@@ -79,6 +78,7 @@ from .sync import (
     run_parallel,
     sync_repo,
 )
+from .verify import Check, VerifyReport, write_report
 
 
 class _HasName(Protocol):
@@ -101,15 +101,15 @@ CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"], max_content_width=10
 _LOG_DIR = Path.home() / ".gitbit" / "logs"
 _LOG_FILE = _LOG_DIR / "gitbit.log"
 _LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB per file before rotation
-_LOG_BACKUP_COUNT = 5              # keep 5 rotated files → up to 30 MB total
+_LOG_BACKUP_COUNT = 5  # keep 5 rotated files → up to 30 MB total
 
 # Parses a structured line written by the file log handler:
 #   2026-05-08T10:30:00 INFO     sync-all     [Test Project] Cloning mirror...
 _LOG_LINE_RE = re.compile(
-    r'^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})'
-    r'\s+(?P<level>[A-Z]+)'
-    r'\s+(?P<command>\S+)'
-    r'\s+(?P<message>.*)$'
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"
+    r"\s+(?P<level>[A-Z]+)"
+    r"\s+(?P<command>\S+)"
+    r"\s+(?P<message>.*)$"
 )
 
 _LEVEL_VALUES: dict[str, int] = {
@@ -157,10 +157,12 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
     level = logging.DEBUG if verbose else logging.INFO
 
     console_handler = logging.StreamHandler(sys.stderr)
-    console_handler.setFormatter(logging.Formatter(
-        fmt="%(asctime)s %(levelname)-8s %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%S",
-    ))
+    console_handler.setFormatter(
+        logging.Formatter(
+            fmt="%(asctime)s %(levelname)-8s %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
+        )
+    )
 
     _LOG_DIR.mkdir(parents=True, exist_ok=True)
     file_handler = _PrivateRotatingFileHandler(
@@ -169,10 +171,12 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
         backupCount=_LOG_BACKUP_COUNT,
         encoding="utf-8",
     )
-    file_handler.setFormatter(logging.Formatter(
-        fmt="%(asctime)s %(levelname)-8s %(command)-12s %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%S",
-    ))
+    file_handler.setFormatter(
+        logging.Formatter(
+            fmt="%(asctime)s %(levelname)-8s %(command)-12s %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
+        )
+    )
 
     # Attach the filter to the file_handler, NOT the root logger.
     # Logger-level filters are only applied to records logged directly to that
@@ -198,6 +202,7 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
 # Custom help renderer
 # ---------------------------------------------------------------------------
 
+
 class _GitbitGroup(click.Group):
     """Click Group subclass that renders a styled, modern help screen."""
 
@@ -211,10 +216,10 @@ class _GitbitGroup(click.Group):
 
         def section(label: str, width: int = 68) -> str:
             """Return a styled "── LABEL ─────" divider filling `width` columns."""
-            prefix = "  ── "          # "  ── "
+            prefix = "  ── "  # "  ── "
             fill = max(0, width - len(prefix) - len(label) - 1)
             line = prefix + label + " " + "─" * fill
-            return s(line, "1", "33")           # bold yellow
+            return s(line, "1", "33")  # bold yellow
 
         def cmd_row(name: str, desc: str) -> str:
             return f"    {s(f'{name:<12}', '1', '32')}  {desc}"
@@ -228,7 +233,7 @@ class _GitbitGroup(click.Group):
             (
                 f"  {s('gitbit', '1', '36')}"
                 f"  {s('v' + __version__, '90')}"
-                f"  {s(chr(183), '90')}"        # · middle dot
+                f"  {s(chr(183), '90')}"  # · middle dot
                 f"  {s('Mirror Git repositories with full ref fidelity', '2')}"
             ),
             "",
@@ -241,22 +246,22 @@ class _GitbitGroup(click.Group):
             ),
             "",
             section("Batch Commands"),
-            cmd_row("sync-all",   short("sync-all")),
+            cmd_row("sync-all", short("sync-all")),
             cmd_row("import-all", short("import-all")),
             cmd_row("export-all", short("export-all")),
             "",
             section("Single Repository"),
-            cmd_row("sync",       short("sync")),
+            cmd_row("sync", short("sync")),
             "",
             section("GitLab Migration"),
-            cmd_row("preflight",  short("preflight")),
-            cmd_row("migrate",    short("migrate")),
-            cmd_row("verify",     short("verify")),
+            cmd_row("preflight", short("preflight")),
+            cmd_row("migrate", short("migrate")),
+            cmd_row("verify", short("verify")),
             "",
             section("Inspect & Verify"),
-            cmd_row("validate",   short("validate")),
-            cmd_row("status",     short("status")),
-            cmd_row("logs",       short("logs")),
+            cmd_row("validate", short("validate")),
+            cmd_row("status", short("status")),
+            cmd_row("logs", short("logs")),
             "",
             section("Options"),
             f"    {s('--version', '1')}      Show the version and exit.",
@@ -288,7 +293,8 @@ def main() -> None:
 # ---------------------------------------------------------------------------
 
 _config_option = click.option(
-    "-c", "--config",
+    "-c",
+    "--config",
     "config_path",
     required=True,
     metavar="FILE",
@@ -419,8 +425,7 @@ def _select_repos(
         if retry_failed:
             combos.append("--retry-failed")
         click.echo(
-            f"Error: {' and '.join(combos)} are mutually exclusive. "
-            "Use at most one.",
+            f"Error: {' and '.join(combos)} are mutually exclusive. " "Use at most one.",
             err=True,
         )
         return None
@@ -499,8 +504,16 @@ def _run_batch(
         # two concurrent runs can neither race on mirrors nor clobber state.
         with run_lock(cfg.global_config.mirrors_dir):
             results = _run_selected(
-                command, operation, cfg, dry_run, parallel, timeout,
-                only, exclude, fail_fast, retry_failed,
+                command,
+                operation,
+                cfg,
+                dry_run,
+                parallel,
+                timeout,
+                only,
+                exclude,
+                fail_fast,
+                retry_failed,
             )
     except GitMirrorError as e:
         click.echo(f"Error: {e}", err=True)
@@ -534,10 +547,7 @@ def _run_selected(
     workers = parallel or cfg.global_config.parallel
     secs = timeout or cfg.global_config.timeout
     # import_repo never pushes, so it takes no exclude_refs.
-    extra = (
-        {} if operation is import_repo
-        else {"exclude_refs": cfg.global_config.exclude_refs}
-    )
+    extra = {} if operation is import_repo else {"exclude_refs": cfg.global_config.exclude_refs}
 
     results = run_parallel(
         operation,
@@ -595,8 +605,17 @@ def sync_all(
     unless --fail-fast is set.
     """
     _run_batch(
-        "sync-all", sync_repo, config_path, dry_run, parallel, timeout, verbose,
-        only, exclude, fail_fast, retry_failed,
+        "sync-all",
+        sync_repo,
+        config_path,
+        dry_run,
+        parallel,
+        timeout,
+        verbose,
+        only,
+        exclude,
+        fail_fast,
+        retry_failed,
     )
 
 
@@ -637,8 +656,17 @@ def import_all(
     or use 'sync-all' to do both in one command.
     """
     _run_batch(
-        "import-all", import_repo, config_path, dry_run, parallel, timeout, verbose,
-        only, exclude, fail_fast, retry_failed,
+        "import-all",
+        import_repo,
+        config_path,
+        dry_run,
+        parallel,
+        timeout,
+        verbose,
+        only,
+        exclude,
+        fail_fast,
+        retry_failed,
     )
 
 
@@ -679,8 +707,17 @@ def export_all(
     or use 'sync-all' to fetch and push in a single step.
     """
     _run_batch(
-        "export-all", export_repo, config_path, dry_run, parallel, timeout, verbose,
-        only, exclude, fail_fast, retry_failed,
+        "export-all",
+        export_repo,
+        config_path,
+        dry_run,
+        parallel,
+        timeout,
+        verbose,
+        only,
+        exclude,
+        fail_fast,
+        retry_failed,
     )
 
 
@@ -855,9 +892,7 @@ def preflight_cmd(
     """
     _setup_logging(verbose, "preflight")
     cfg, ctx = _load_migration(config_path, force_overwrite)
-    selected = _select_repos(
-        cfg.projects, _project_names(only), _project_names(exclude), False, {}
-    )
+    selected = _select_repos(cfg.projects, _project_names(only), _project_names(exclude), False, {})
     if selected is None:
         sys.exit(1)
     click.echo(f"Pre-flight for {len(selected)} project(s) from {config_path}")
@@ -969,9 +1004,7 @@ def verify_cmd(
     """
     _setup_logging(verbose, "verify")
     cfg, ctx = _load_migration(config_path, False)
-    selected = _select_repos(
-        cfg.projects, _project_names(only), _project_names(exclude), False, {}
-    )
+    selected = _select_repos(cfg.projects, _project_names(only), _project_names(exclude), False, {})
     if selected is None:
         sys.exit(1)
     reports: list[VerifyReport] = []
@@ -985,7 +1018,8 @@ def verify_cmd(
         tag = "OK  " if report.ok else "FAIL"
         click.echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")
     path = report_path or os.path.join(
-        cfg.global_config.work_dir, "reports",
+        cfg.global_config.work_dir,
+        "reports",
         f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json",
     )
     write_report(reports, path)
@@ -1029,8 +1063,7 @@ def validate_cmd(config_path: str, verbose: bool) -> None:
 
     click.echo(f"Validating {config_path}")
     click.echo(
-        f"  {len(cfg.repos)} repo(s) defined  |  "
-        f"mirrors_dir: {cfg.global_config.mirrors_dir}"
+        f"  {len(cfg.repos)} repo(s) defined  |  " f"mirrors_dir: {cfg.global_config.mirrors_dir}"
     )
     click.echo()
 
@@ -1127,9 +1160,7 @@ def status_cmd(config_path: str, verbose: bool) -> None:
         f"  {'NAME':<{name_w}}  {'MIRROR':<9}  {'SIZE':<11}  {'LAST MODIFIED':<22}"
         f"  {'LAST SYNC':<12}  STATUS"
     )
-    click.echo(
-        f"  {'-' * name_w}  {'-' * 9}  {'-' * 11}  {'-' * 22}  {'-' * 12}  {'-' * 7}"
-    )
+    click.echo(f"  {'-' * name_w}  {'-' * 9}  {'-' * 11}  {'-' * 22}  {'-' * 12}  {'-' * 7}")
 
     for s in statuses:
         # Pull sync metadata from the state file (may be absent for unseen repos).
@@ -1179,19 +1210,18 @@ def _parse_since(value: str) -> datetime:
     Accepts relative durations (30m, 2h, 7d) and absolute timestamps
     (2026-05-08, 2026-05-08T10:30:00).
     """
-    m = re.fullmatch(r'(\d+)([hmd])', value.strip())
+    m = re.fullmatch(r"(\d+)([hmd])", value.strip())
     if m:
         n, unit = int(m.group(1)), m.group(2)
-        delta = {'h': timedelta(hours=n), 'm': timedelta(minutes=n), 'd': timedelta(days=n)}[unit]
+        delta = {"h": timedelta(hours=n), "m": timedelta(minutes=n), "d": timedelta(days=n)}[unit]
         return datetime.now() - delta
-    for fmt in ('%Y-%m-%dT%H:%M:%S', '%Y-%m-%d'):
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
         try:
             return datetime.strptime(value.strip(), fmt)
         except ValueError:
             continue
     raise ValueError(
-        f"Cannot parse '{value}'. "
-        "Use: 30m, 2h, 7d, 2026-05-08, or 2026-05-08T10:30:00"
+        f"Cannot parse '{value}'. " "Use: 30m, 2h, 7d, 2026-05-08, or 2026-05-08T10:30:00"
     )
 
 
@@ -1246,7 +1276,8 @@ def _matches_filters(
 
 @main.command("logs")
 @click.option(
-    "-n", "--tail",
+    "-n",
+    "--tail",
     default=100,
     type=int,
     metavar="N",
@@ -1288,7 +1319,8 @@ def _matches_filters(
     ),
 )
 @click.option(
-    "-f", "--follow",
+    "-f",
+    "--follow",
     is_flag=True,
     default=False,
     help="Stream new log entries as they are written (Ctrl-C to stop).",

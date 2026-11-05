@@ -8,6 +8,7 @@ run_lock() takes an exclusive, non-blocking flock on '<directory>/.gitbit.lock'
 for the duration of a command. The lock is released automatically when the
 process exits, even if it crashes, so a stale lock file never blocks a run.
 """
+
 from __future__ import annotations
 
 import os

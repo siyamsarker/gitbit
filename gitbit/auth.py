@@ -48,6 +48,7 @@ Credential safety
   - safe_url() strips credentials before any URL is passed to a logger.
   - No credential value is ever written to disk by this module.
 """
+
 from __future__ import annotations
 
 import os

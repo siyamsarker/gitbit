@@ -33,6 +33,7 @@ Exception hierarchy:
     ├── GitLabAPIError
     └── MigrationError
 """
+
 from __future__ import annotations
 
 

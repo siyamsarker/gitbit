@@ -58,6 +58,7 @@ Public API (called by sync.py / verify.py)
   check_disk_space()   — pre-flight disk space guard
   lfs_available()      — probe whether git-lfs is installed
 """
+
 from __future__ import annotations
 
 import logging
@@ -214,9 +215,9 @@ def _run_command(
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,  # Never let git read from the terminal
-            capture_output=True,       # Capture stdout and stderr separately
-            text=True,                 # Decode output as UTF-8 strings
-            errors="replace",          # Never crash on non-UTF-8 ref names/output
+            capture_output=True,  # Capture stdout and stderr separately
+            text=True,  # Decode output as UTF-8 strings
+            errors="replace",  # Never crash on non-UTF-8 ref names/output
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as e:
@@ -349,14 +350,16 @@ def _retryable_run(
         AuthError / RemoteRejectedError: Immediately on the first occurrence.
         GitOperationError: After all 5 retry attempts have been exhausted.
     """
-    return _with_retry(lambda: _run_command(
-        cmd,
-        cwd=cwd,
-        env=env,
-        timeout=timeout,
-        dry_run=dry_run,
-        redact_args=redact_args,
-    ))
+    return _with_retry(
+        lambda: _run_command(
+            cmd,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+            dry_run=dry_run,
+            redact_args=redact_args,
+        )
+    )
 
 
 def clone_mirror(
@@ -578,23 +581,37 @@ def uses_lfs(local_dir: str) -> bool:
     """
     out = _run_command(
         [
-            "git", "for-each-ref",
+            "git",
+            "for-each-ref",
             "--format=%(objectname) %(objecttype) %(*objecttype)",
-            "refs/heads", "refs/tags",
+            "refs/heads",
+            "refs/tags",
         ],
         cwd=local_dir,
         timeout=300,
     ).stdout
-    tips = sorted({
-        parts[0]
-        for parts in (line.split(" ") for line in out.splitlines())
-        if "commit" in parts[1:]
-    })
+    tips = sorted(
+        {
+            parts[0]
+            for parts in (line.split(" ") for line in out.splitlines())
+            if "commit" in parts[1:]
+        }
+    )
     # Search in chunks to stay well below OS argument-length limits.
     for i in range(0, len(tips), 200):
         result = _run_command(
-            ["git", "grep", "-q", "-I", "-e", "filter=lfs", *tips[i:i + 200],
-             "--", ".gitattributes", ":(glob)**/.gitattributes"],
+            [
+                "git",
+                "grep",
+                "-q",
+                "-I",
+                "-e",
+                "filter=lfs",
+                *tips[i : i + 200],
+                "--",
+                ".gitattributes",
+                ":(glob)**/.gitattributes",
+            ],
             cwd=local_dir,
             timeout=300,
             check=False,
