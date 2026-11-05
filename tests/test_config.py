@@ -289,7 +289,7 @@ class TestValidateConfig:
         assert [(i.severity, i.field) for i in issues] == [
             ("error", "source_auth.known_hosts_file")
         ]
-        assert "must not contain whitespace" in issues[0].message
+        assert "because ssh would parse" in issues[0].message
 
     def test_explicit_accept_new_with_known_hosts_file_warns(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig

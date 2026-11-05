@@ -169,6 +169,19 @@ class TestBuildAuthEnv:
             build_auth_env(None, {"GIT_SSH_COMMAND": "ssh -p 2222 -o ConnectTimeout=5"})
         assert caplog.text == ""
 
+    @pytest.mark.parametrize("program", ["ssh", "/usr/bin/ssh", "C:/OpenSSH/ssh.exe"])
+    def test_inherited_command_must_run_ssh(self, program: str) -> None:
+        cmd = build_auth_env(None, {"GIT_SSH_COMMAND": f"{program} -p 2222"})["GIT_SSH_COMMAND"]
+        assert shlex.split(cmd)[0] == program
+
+    @pytest.mark.parametrize(
+        "inherited", ["sshpass -p secret ssh", "env FOO=1 ssh", "/usr/bin/ssh-wrapper", "plink"]
+    )
+    def test_inherited_wrapper_command_rejected(self, inherited: str) -> None:
+        """gitbit's -o options would go to the wrapper, not to ssh."""
+        with pytest.raises(AuthError, match="must start with the ssh program"):
+            build_auth_env(None, {"GIT_SSH_COMMAND": inherited})
+
     def test_empty_inherited_command_uses_ssh(self) -> None:
         cmd = build_auth_env(None, {"GIT_SSH_COMMAND": "  "})["GIT_SSH_COMMAND"]
         assert cmd == "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
@@ -410,6 +423,7 @@ class TestKnownHostsFileTrust:
             ('/kh/"a b"', "/kh/a b"),  # quotes are parsed away
             ("/kh/'a'", "/kh/a"),
             ("/kh/%h", "/kh/example.invalid"),  # %-tokens are expanded
+            ("/kh${HOME}", "/kh{home}"),  # ${VAR} is expanded from the environment
         ],
     )
     def test_real_ssh_reinterprets_such_paths(self, value: str, ssh_sees: str) -> None:
@@ -428,11 +442,29 @@ class TestKnownHostsFileTrust:
             text=True,
             check=True,
         ).stdout.splitlines()
-        assert f"userknownhostsfile {ssh_sees}" in out
+        import os
+
+        assert f"userknownhostsfile {ssh_sees.replace('{home}', os.environ['HOME'])}" in out
 
     @pytest.mark.parametrize(
         "name",
-        ["known hosts", "known\thosts", 'known"hosts', "known'hosts", "known\\hosts", "kh%h"],
+        [
+            "known hosts",
+            "known\thosts",
+            'known"hosts',
+            "known'hosts",
+            "known\\hosts",
+            "kh%h",
+            # Undefined names: the config's own os.path.expandvars leaves them
+            # literal, but ssh would still try to expand them.
+            "kh${GITBIT_TEST_UNSET_VAR}",
+            "kh$GITBIT_TEST_UNSET_VAR",
+            "kh{x}",
+            "kh~",
+            "kh*",
+            "kh\u00e9",
+            "kh;x",
+        ],
     )
     def test_path_characters_ssh_would_misparse_rejected(self, tmp_path, name: str) -> None:
         d = tmp_path / "ssh"
@@ -440,7 +472,7 @@ class TestKnownHostsFileTrust:
         known = d / name
         known.write_text("")
         known.chmod(0o600)
-        with pytest.raises(AuthError, match="must not contain whitespace"):
+        with pytest.raises(AuthError, match="because ssh would parse"):
             build_auth_env(self._auth(known), {})
 
     def test_symlink_into_directory_with_space_rejected(self, tmp_path) -> None:
@@ -452,7 +484,7 @@ class TestKnownHostsFileTrust:
         target.chmod(0o600)
         link = tmp_path / "known_hosts_link"
         link.symlink_to(target)
-        with pytest.raises(AuthError, match="must not contain whitespace"):
+        with pytest.raises(AuthError, match="because ssh would parse"):
             build_auth_env(self._auth(link), {})
 
     def test_symlink_is_resolved_for_ssh(self, tmp_path) -> None:

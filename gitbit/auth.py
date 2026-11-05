@@ -115,6 +115,7 @@ import logging
 import os
 import re
 import shlex
+from pathlib import PurePosixPath
 from typing import Iterable, Optional
 from urllib.parse import urlparse, urlsplit, urlunparse
 
@@ -228,8 +229,9 @@ def _ssh_command(auth: AuthConfig | None, inherited: str | None) -> str:
         A shell-quoted command string (git runs GIT_SSH_COMMAND via the shell).
 
     Raises:
-        AuthError: If the inherited command cannot be parsed, or a configured
-                   known_hosts_file is missing or untrusted.
+        AuthError: If the inherited command cannot be parsed or does not start
+                   with ssh, or a configured known_hosts_file is missing or
+                   untrusted.
     """
     options = _ssh_options(auth)
     if auth is not None and auth.type == "ssh" and auth.private_key:
@@ -239,6 +241,13 @@ def _ssh_command(auth: AuthConfig | None, inherited: str | None) -> str:
     except ValueError as e:
         raise AuthError(f"Cannot parse GIT_SSH_COMMAND from the environment: {e}") from e
     program, user_args = (words[0], words[1:]) if words else ("ssh", [])
+    if PurePosixPath(program.replace("\\", "/")).name not in ("ssh", "ssh.exe"):
+        # gitbit's -o options are inserted after the first word; for a wrapper
+        # (sshpass, env, a script) they would not reach ssh at all.
+        raise AuthError(
+            f"GIT_SSH_COMMAND from the environment must start with the ssh program "
+            f"(found {program!r}); gitbit passes its host-key options to that program"
+        )
     overridden = sorted(_ssh_option_names(user_args) & {o.lower() for o in _SSH_ENFORCED_OPTIONS})
     if overridden:
         names = ", ".join(o for o in _SSH_ENFORCED_OPTIONS if o.lower() in overridden)
