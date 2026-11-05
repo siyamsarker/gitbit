@@ -110,6 +110,13 @@ class AuthConfig(BaseModel):
         ca_bundle:   Path to a PEM CA bundle used to verify the server's TLS
                      certificate (internal CA / self-signed). TLS verification
                      is never disabled. ~ and $ENVVAR are expanded.
+        ssh_host_key_policy: ssh StrictHostKeyChecking value. 'accept-new'
+                     (default) trusts a host key the first time it is seen
+                     and rejects changed keys; 'yes' accepts only keys that
+                     are already known (pre-seed known_hosts_file).
+        known_hosts_file: Path of the known_hosts file ssh uses instead of
+                     ~/.ssh/known_hosts. ~ and $ENVVAR are expanded;
+                     validate_config() reports a missing file as an error.
     """
 
     type: Literal["ssh", "https"]
@@ -117,11 +124,13 @@ class AuthConfig(BaseModel):
     ca_bundle: Optional[str] = None  # PEM file of CAs trusted for HTTPS (self-signed servers)
     private_key: Optional[str] = None  # path to SSH private key; ~ and $VAR expanded
     token_env: Optional[str] = None  # name of env var holding the HTTPS bearer token
+    ssh_host_key_policy: Literal["accept-new", "yes"] = "accept-new"
+    known_hosts_file: Optional[str] = None  # ssh UserKnownHostsFile; ~ and $VAR expanded
 
-    @field_validator("private_key", "ca_bundle")
+    @field_validator("private_key", "ca_bundle", "known_hosts_file")
     @classmethod
     def expand_key_path(cls, v: Optional[str]) -> Optional[str]:
-        """Expand ~ and $ENVVAR references in the SSH key path at parse time.
+        """Expand ~ and $ENVVAR references in file paths at parse time.
 
         Expanding at parse time (rather than at use time) means the stored path
         is always a fully resolved absolute path, avoiding repeated expansion and
@@ -345,7 +354,8 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
          now. A missing token causes an immediate AuthError at sync time.
       4. SSH key file exists (error): If a repo specifies a private_key path,
          that file must exist on disk. A missing key file causes an immediate
-         AuthError at sync time.
+         AuthError at sync time. Likewise a configured known_hosts_file
+         must exist (otherwise ssh would treat every host as unknown).
       Checks 3 and 4 run for both the source and the destination auth.
       5. Credentials embedded in a source/dest URL (error): they would be
          stored in the mirror's .git/config and appear in logs.
@@ -459,6 +469,18 @@ def _check_auth(
             ValidationIssue(
                 field=f"{field_name}.private_key",
                 message=f"SSH key not found: {auth.private_key}",
+                severity="error",
+                repo=repo_name,
+            )
+        ]
+    if auth.known_hosts_file and not Path(auth.known_hosts_file).is_file():
+        # ssh treats a missing UserKnownHostsFile as "no keys known": with
+        # policy 'yes' every connection fails, with 'accept-new' it would
+        # silently start trusting first-seen keys again.
+        return [
+            ValidationIssue(
+                field=f"{field_name}.known_hosts_file",
+                message=f"SSH known_hosts file not found: {auth.known_hosts_file}",
                 severity="error",
                 repo=repo_name,
             )

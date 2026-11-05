@@ -16,10 +16,14 @@ gitbit sets the GIT_SSH_COMMAND environment variable. The options used are:
       Use exactly this key. Without IdentitiesOnly, keys loaded in an
       ssh-agent are offered first and could authenticate as a different user.
 
-  -o StrictHostKeyChecking=accept-new
-      Automatically accepts a host key the first time it is seen, but rejects
-      changed keys. Prevents interactive "yes/no" prompts in automated pipelines
-      without disabling host verification entirely.
+  -o StrictHostKeyChecking=<auth.ssh_host_key_policy>
+      'accept-new' (default, also used without an auth block) accepts a host
+      key the first time it is seen but rejects changed keys, so automated
+      pipelines never hit a "yes/no" prompt. 'yes' accepts only keys already
+      in known_hosts — the strict choice for a pre-seeded known_hosts_file.
+
+  -o UserKnownHostsFile=<auth.known_hosts_file>   (only when configured)
+      Use this known_hosts file instead of ~/.ssh/known_hosts (shell-quoted).
 
   -o BatchMode=yes
       Disables all interactive prompts. If the key fails, git exits immediately
@@ -70,7 +74,14 @@ _CREDENTIAL_HELPER = (
     'echo "password=${GITBIT_GIT_TOKEN}"; }; f'
 )
 
-_SSH_BATCH_OPTS = "-o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+
+def _ssh_options(auth: AuthConfig | None) -> str:
+    """Return the host-key and batch-mode options appended to every ssh command."""
+    policy = auth.ssh_host_key_policy if auth is not None else "accept-new"
+    opts = f"-o StrictHostKeyChecking={policy}"
+    if auth is not None and auth.known_hosts_file:
+        opts += f" -o UserKnownHostsFile={shlex.quote(auth.known_hosts_file)}"
+    return f"{opts} -o BatchMode=yes"
 
 
 def read_token(auth: AuthConfig) -> str:
@@ -133,11 +144,11 @@ def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[st
         # interpreted as a shell string by git. A key path containing spaces
         # or special characters would otherwise break the command.
         env["GIT_SSH_COMMAND"] = (
-            f"ssh -i {shlex.quote(auth.private_key)} -o IdentitiesOnly=yes {_SSH_BATCH_OPTS}"
+            f"ssh -i {shlex.quote(auth.private_key)} -o IdentitiesOnly=yes {_ssh_options(auth)}"
         )
     else:
         # Keep any user-provided ssh command but never allow it to prompt.
-        env["GIT_SSH_COMMAND"] = f"{env.get('GIT_SSH_COMMAND', 'ssh')} {_SSH_BATCH_OPTS}"
+        env["GIT_SSH_COMMAND"] = f"{env.get('GIT_SSH_COMMAND', 'ssh')} {_ssh_options(auth)}"
 
     if auth is not None and auth.ca_bundle:
         # Honoured by both git and git-lfs.

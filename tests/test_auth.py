@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 
 import pytest
@@ -40,6 +41,51 @@ class TestBuildAuthEnv:
         result = build_auth_env(auth, {"GIT_SSH_COMMAND": "ssh -p 2222"})
         assert result["GIT_SSH_COMMAND"].startswith("ssh -p 2222 ")
         assert "BatchMode=yes" in result["GIT_SSH_COMMAND"]
+
+    def test_default_host_key_policy_is_accept_new(self) -> None:
+        for auth in (None, AuthConfig(type="ssh"), AuthConfig(type="ssh", private_key="/k")):
+            cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
+            assert "-o StrictHostKeyChecking=accept-new" in cmd
+            assert "UserKnownHostsFile" not in cmd
+
+    def test_strict_host_key_policy_and_known_hosts_file(self) -> None:
+        auth = AuthConfig(
+            type="ssh",
+            private_key="/k",
+            ssh_host_key_policy="yes",
+            known_hosts_file="/etc/gitbit/known hosts",
+        )
+        cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
+        assert "-o StrictHostKeyChecking=yes" in cmd
+        assert "accept-new" not in cmd
+        assert "-o UserKnownHostsFile='/etc/gitbit/known hosts'" in cmd
+        assert shlex.split(cmd)[-1] == "BatchMode=yes"
+
+    def test_real_ssh_parses_generated_command(self) -> None:
+        """`ssh -G` prints the effective options without connecting anywhere."""
+        auth = AuthConfig(
+            type="ssh",
+            private_key="/keys/id key",
+            ssh_host_key_policy="yes",
+            known_hosts_file="/etc/known hosts",
+        )
+        cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
+        out = subprocess.run(
+            ["sh", "-c", f"{cmd} -G example.invalid"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert "stricthostkeychecking true" in out  # 'yes'
+        assert "batchmode yes" in out
+        assert "identitiesonly yes" in out
+        assert any(line.startswith("userknownhostsfile ") and "known hosts" in line for line in out)
+
+    def test_known_hosts_file_without_key_keeps_user_command(self) -> None:
+        auth = AuthConfig(type="ssh", ssh_host_key_policy="yes", known_hosts_file="/kh")
+        cmd = build_auth_env(auth, {"GIT_SSH_COMMAND": "ssh -p 2222"})["GIT_SSH_COMMAND"]
+        assert cmd.startswith("ssh -p 2222 ")
+        assert "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/kh" in cmd
 
     def test_https_sets_credential_helper_not_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")

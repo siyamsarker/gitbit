@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from gitbit.config import Config, GlobalConfig, load_config, validate_config
 from gitbit.exceptions import ConfigError
@@ -87,6 +88,21 @@ class TestAuthConfigExpansion:
 
         auth = AuthConfig(type="ssh", private_key="$KEYDIR/id_rsa")
         assert auth.private_key == "/opt/keys/id_rsa"
+
+    def test_known_hosts_file_expanded_and_policy_validated(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gitbit.config import AuthConfig
+
+        monkeypatch.setenv("KHDIR", "/opt/ssh")
+        auth = AuthConfig(type="ssh", known_hosts_file="$KHDIR/known_hosts")
+        assert auth.known_hosts_file == "/opt/ssh/known_hosts"
+        assert auth.ssh_host_key_policy == "accept-new"
+        assert AuthConfig(type="ssh", known_hosts_file="~/kh").known_hosts_file == (
+            os.path.expanduser("~/kh")
+        )
+        with pytest.raises(ValidationError):
+            AuthConfig(type="ssh", ssh_host_key_policy="no")  # type: ignore[arg-type]
 
     def test_private_key_none_stays_none(self) -> None:
         from gitbit.config import AuthConfig
@@ -188,6 +204,34 @@ class TestValidateConfig:
         assert any(
             i.severity == "error" and "private_key" in i.field and i.repo == "R" for i in issues
         )
+
+    def test_missing_known_hosts_file_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            dest_auth=AuthConfig(type="ssh", known_hosts_file=str(tmp_path / "nope")),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert [(i.severity, i.field, i.repo) for i in issues] == [
+            ("error", "dest_auth.known_hosts_file", "R")
+        ]
+        assert "known_hosts file not found" in issues[0].message
+
+    def test_existing_known_hosts_file_passes(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        known = tmp_path / "known_hosts"
+        known.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", ssh_host_key_policy="yes", known_hosts_file=str(known)),
+        )
+        assert validate_config(self._cfg(tmp_path, repos=[repo])) == []
 
     def test_existing_ssh_key_file_passes(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig
