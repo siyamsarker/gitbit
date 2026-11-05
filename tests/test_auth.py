@@ -15,6 +15,17 @@ from gitbit.redact import redact
 URL = "https://gitlab.example.com/g/p.git"
 
 
+@pytest.fixture()
+def ssh_key(tmp_path):
+    """An existing private key file at a path ssh will not reinterpret."""
+    d = tmp_path / "keys"
+    d.mkdir(mode=0o700)
+    key = d / "id_test"
+    key.write_text("")
+    key.chmod(0o600)
+    return key
+
+
 def git_config(env: dict[str, str]) -> list[tuple[str, str]]:
     """Return the GIT_CONFIG_KEY_n/VALUE_n pairs of an environment, in order."""
     return [
@@ -32,19 +43,20 @@ class TestBuildAuthEnv:
         assert result["GIT_TERMINAL_PROMPT"] == "0"
         assert "BatchMode=yes" in result["GIT_SSH_COMMAND"]
 
-    def test_ssh_with_private_key_sets_git_ssh_command(self) -> None:
-        auth = AuthConfig(type="ssh", private_key="/home/user/.ssh/id_ed25519")
+    def test_ssh_with_private_key_sets_git_ssh_command(self, ssh_key) -> None:
+        auth = AuthConfig(type="ssh", private_key=str(ssh_key))
         result = build_auth_env(auth, {"PATH": "/usr/bin"})
         cmd = result["GIT_SSH_COMMAND"]
-        assert " -i /home/user/.ssh/id_ed25519 " in cmd
+        assert f" -i {ssh_key.resolve()} " in cmd
         assert "IdentitiesOnly=yes" in cmd
         assert "StrictHostKeyChecking=accept-new" in cmd
         assert "BatchMode=yes" in cmd
 
-    def test_ssh_key_path_is_shell_quoted(self) -> None:
-        auth = AuthConfig(type="ssh", private_key="/keys/my key;rm -rf")
-        cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
-        assert "'/keys/my key;rm -rf'" in cmd
+    def test_ssh_key_path_with_shell_characters_rejected(self, tmp_path) -> None:
+        key = tmp_path / "my key;rm -rf"
+        key.write_text("")
+        with pytest.raises(AuthError, match="because ssh would parse"):
+            build_auth_env(AuthConfig(type="ssh", private_key=str(key)), {})
 
     def test_ssh_without_private_key_keeps_user_command_in_batch_mode(self) -> None:
         auth = AuthConfig(type="ssh", private_key=None)
@@ -52,18 +64,19 @@ class TestBuildAuthEnv:
         assert cmd.startswith("ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes ")
         assert cmd.endswith(" -p 2222")
 
-    def test_default_host_key_policy_is_accept_new(self) -> None:
-        for auth in (None, AuthConfig(type="ssh"), AuthConfig(type="ssh", private_key="/k")):
+    def test_default_host_key_policy_is_accept_new(self, ssh_key) -> None:
+        keyed = AuthConfig(type="ssh", private_key=str(ssh_key))
+        for auth in (None, AuthConfig(type="ssh"), keyed):
             cmd = build_auth_env(auth, {})["GIT_SSH_COMMAND"]
             assert "-o StrictHostKeyChecking=accept-new" in cmd
             assert "UserKnownHostsFile" not in cmd
 
-    def test_strict_host_key_policy_and_known_hosts_file(self, tmp_path) -> None:
+    def test_strict_host_key_policy_and_known_hosts_file(self, tmp_path, ssh_key) -> None:
         known = tmp_path / "known_hosts"
         known.write_text("")
         auth = AuthConfig(
             type="ssh",
-            private_key="/k",
+            private_key=str(ssh_key),
             ssh_host_key_policy="yes",
             known_hosts_file=str(known),
         )
@@ -77,7 +90,7 @@ class TestBuildAuthEnv:
             "-o",
             "BatchMode=yes",
             "-i",
-            "/k",
+            str(ssh_key.resolve()),
             "-o",
             "IdentitiesOnly=yes",
         ]
@@ -143,12 +156,12 @@ class TestBuildAuthEnv:
         assert "port 2222" in out  # the user's other options still apply
         assert f"userknownhostsfile {known}" in out
 
-    def test_real_ssh_parses_key_command(self, tmp_path) -> None:
+    def test_real_ssh_parses_key_command(self, tmp_path, ssh_key) -> None:
         known = tmp_path / "known_hosts"
         known.write_text("")
         auth = AuthConfig(
             type="ssh",
-            private_key="/keys/id key",
+            private_key=str(ssh_key),
             ssh_host_key_policy="yes",
             known_hosts_file=str(known),
         )
@@ -175,7 +188,17 @@ class TestBuildAuthEnv:
         assert shlex.split(cmd)[0] == program
 
     @pytest.mark.parametrize(
-        "inherited", ["sshpass -p secret ssh", "env FOO=1 ssh", "/usr/bin/ssh-wrapper", "plink"]
+        "inherited",
+        [
+            "sshpass -p secret ssh",
+            "env FOO=1 ssh",
+            "/usr/bin/ssh-wrapper",
+            "plink",
+            "'evil\\ssh'",  # on POSIX a literal file name, not a path ending in ssh
+            "'./x\\ssh' -p 22",
+            "'C:\\OpenSSH\\ssh.exe'",
+            "sshd",
+        ],
     )
     def test_inherited_wrapper_command_rejected(self, inherited: str) -> None:
         """gitbit's -o options would go to the wrapper, not to ssh."""
@@ -240,8 +263,8 @@ class TestBuildAuthEnv:
         with pytest.raises(AuthError, match="NOPE_TOKEN"):
             build_auth_env(AuthConfig(type="https", token_env="NOPE_TOKEN"), {}, url=URL)
 
-    def test_does_not_mutate_base_env(self) -> None:
-        auth = AuthConfig(type="ssh", private_key="/tmp/key")
+    def test_does_not_mutate_base_env(self, ssh_key) -> None:
+        auth = AuthConfig(type="ssh", private_key=str(ssh_key))
         base = {"PATH": "/usr/bin"}
         build_auth_env(auth, base)
         assert base == {"PATH": "/usr/bin"}
@@ -390,6 +413,113 @@ def ancestors_trusted(path) -> bool:
         if info.st_mode & 0o022 and not info.st_mode & st.S_ISVTX:
             return False
     return True
+
+
+class TestPrivateKeyTrust:
+    """private_key is resolved, must be a regular file and a path ssh will not reinterpret."""
+
+    def test_symlink_is_resolved_for_ssh(self, tmp_path, ssh_key) -> None:
+        link = tmp_path / "key_link"
+        link.symlink_to(ssh_key)
+        argv = shlex.split(
+            build_auth_env(AuthConfig(type="ssh", private_key=str(link)), {})["GIT_SSH_COMMAND"]
+        )
+        assert argv[argv.index("-i") + 1] == str(ssh_key.resolve())
+
+    @pytest.mark.parametrize("kind", ["missing", "dangling", "directory"])
+    def test_missing_or_not_a_file_fails_closed(self, tmp_path, kind: str) -> None:
+        target = tmp_path / "id_x"
+        if kind == "dangling":
+            target.symlink_to(tmp_path / "nowhere")
+        elif kind == "directory":
+            target.mkdir()
+        with pytest.raises(AuthError, match="SSH key"):
+            build_auth_env(AuthConfig(type="ssh", private_key=str(target)), {})
+
+    @pytest.mark.parametrize(
+        "name", ["id key", "id%h", "id${GITBIT_TEST_UNSET_VAR}", "id'x", "id\\x", "id~", "id\u00e9"]
+    )
+    def test_path_characters_ssh_would_expand_rejected(self, tmp_path, name: str) -> None:
+        key = tmp_path / name
+        key.write_text("")
+        with pytest.raises(AuthError, match="because ssh would parse"):
+            build_auth_env(AuthConfig(type="ssh", private_key=str(key)), {})
+
+    def test_real_ssh_expands_identity_file_when_loading(self, tmp_path) -> None:
+        """Evidence (OpenSSH): -i values get %-token and ${VAR} expansion at key-load time.
+
+        ssh -G does not show it (it prints -i literally), so connect to a local
+        TCP listener: ssh loads its identities right after the TCP connect.
+        """
+        import os
+        import socket
+        import threading
+        import time
+
+        d = tmp_path / "ids"
+        (d / "${HOME}").mkdir(parents=True)
+        for name in ("127.0.0.1", "%h", "k", "${HOME}/k"):
+            (d / name).write_text("")
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(4)
+
+        def accept() -> None:
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                time.sleep(1)
+                conn.close()
+
+        threading.Thread(target=accept, daemon=True).start()
+        try:
+            seen = {}
+            for value in (f"{d}/%h", f"{d}/${{HOME}}/k"):
+                result = subprocess.run(
+                    [
+                        "ssh",
+                        "-v",
+                        "-F",
+                        "/dev/null",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=5",
+                        "-i",
+                        value,
+                        "-p",
+                        str(server.getsockname()[1]),
+                        "127.0.0.1",
+                        "true",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=dict(os.environ, HOME=str(d)),
+                )
+                seen[value] = [ln for ln in result.stderr.splitlines() if "identity file" in ln]
+        finally:
+            server.close()
+        assert any(f"identity file {d}/127.0.0.1 " in ln for ln in seen[f"{d}/%h"])
+        assert any(f"identity file {d}/{d}/k " in ln for ln in seen[f"{d}/${{HOME}}/k"])
+
+    @pytest.mark.parametrize("mode, accepted", [(0o600, True), (0o640, False), (0o644, False)])
+    def test_ssh_itself_refuses_readable_private_keys(self, tmp_path, mode, accepted) -> None:
+        """Why gitbit adds no mode check: OpenSSH refuses group/world-readable keys."""
+        key = tmp_path / "id_ed25519"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+            check=True,
+            capture_output=True,
+        )
+        key.chmod(mode)
+        result = subprocess.run(
+            ["ssh-keygen", "-y", "-f", str(key)], capture_output=True, text=True
+        )
+        assert (result.returncode == 0) is accepted
+        assert ("UNPROTECTED PRIVATE KEY FILE" in result.stderr) is not accepted
 
 
 class TestKnownHostsFileTrust:

@@ -310,6 +310,24 @@ class TestValidateConfig:
         ]
         assert "weakens" in issues[0].message
 
+    def test_ssh_key_path_ssh_would_expand_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        key = tmp_path / "id%h"
+        key.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            auth=AuthConfig(type="ssh", private_key=str(key)),
+        )
+        issues = validate_config(self._cfg(tmp_path, repos=[repo]))
+        assert {(i.severity, i.field) for i in issues} == {
+            ("error", "source_auth.private_key"),
+            ("error", "dest_auth.private_key"),
+        }
+        assert "because ssh would parse" in issues[0].message
+
     def test_existing_ssh_key_file_passes(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig
 

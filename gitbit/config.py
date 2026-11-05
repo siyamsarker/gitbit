@@ -522,17 +522,20 @@ def _check_auth(
                     repo=repo_name,
                 )
             ]
-    elif auth.private_key and not Path(auth.private_key).exists():
+    elif auth.private_key:
         # The key path was already expanded (~ / $VAR) by the Pydantic
-        # validator, so we can check existence directly without re-expanding.
-        return [
-            ValidationIssue(
-                field=f"{field_name}.private_key",
-                message=f"SSH key not found: {auth.private_key}",
-                severity="error",
-                repo=repo_name,
-            )
-        ]
+        # validator; check it exactly as build_auth_env() will.
+        try:
+            trusted_private_key_path(auth.private_key)
+        except ValueError as e:
+            return [
+                ValidationIssue(
+                    field=f"{field_name}.private_key",
+                    message=str(e),
+                    severity="error",
+                    repo=repo_name,
+                )
+            ]
     if auth.known_hosts_file:
         # A missing file would make ssh treat every host as unknown; a file
         # others can write could be filled with an attacker's host key.
@@ -601,14 +604,7 @@ def trusted_known_hosts_path(path: str) -> str:
         st = real.stat()
     except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
         raise ValueError(f"SSH known_hosts file not found: {path}")
-    if not _SSH_PATH_SAFE_RE.fullmatch(str(real)):
-        # ssh would expand or split such a path and read other files than the
-        # one checked here (see _SSH_PATH_SAFE_RE).
-        raise ValueError(
-            f"SSH known_hosts file path {str(real)!r} may only contain letters, digits and "
-            "'_./+@:,-' (no whitespace, quotes, backslashes, '%', '$', '~' ...) because ssh "
-            "would parse it as different files; move the file to a path without them"
-        )
+    _check_ssh_path_characters(real, "SSH known_hosts file")
     for directory in reversed(real.parents):  # "/" first
         dst = directory.stat()
         if dst.st_uid not in (uid, 0):
@@ -632,6 +628,43 @@ def trusted_known_hosts_path(path: str) -> str:
         raise ValueError(
             f"SSH known_hosts file {path} is group- or world-writable; run chmod go-w on it"
         )
+    return str(real)
+
+
+def _check_ssh_path_characters(real: Path, what: str) -> None:
+    """Raise ValueError unless a resolved path only has _SSH_PATH_SAFE_RE characters.
+
+    ssh would expand or split such a path and read another file than the one
+    gitbit checked (see _SSH_PATH_SAFE_RE).
+    """
+    if not _SSH_PATH_SAFE_RE.fullmatch(str(real)):
+        raise ValueError(
+            f"{what} path {str(real)!r} may only contain letters, digits and "
+            "'_./+@:,-' (no whitespace, quotes, backslashes, '%', '$', '~' ...) because ssh "
+            "would parse it as different files; move the file to a path without them"
+        )
+
+
+def trusted_private_key_path(path: str) -> str:
+    """Resolve an SSH private_key and check ssh will open exactly that file.
+
+    Symlinks are resolved (strict) and the RESOLVED path is returned for
+    `ssh -i`. It must be a regular file whose path only has the characters of
+    _SSH_PATH_SAFE_RE: OpenSSH expands %-tokens and ${VAR} in -i values when
+    it loads keys (proven in tests/test_auth.py). No ownership or mode check
+    is added: ssh itself refuses private keys readable by group or others.
+
+    Raises:
+        ValueError: With a human-readable reason when the key is unusable.
+    """
+    try:
+        real = Path(path).resolve(strict=True)
+        st = real.stat()
+    except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
+        raise ValueError(f"SSH key not found: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"SSH key is not a regular file: {path}")
+    _check_ssh_path_characters(real, "SSH private key")
     return str(real)
 
 

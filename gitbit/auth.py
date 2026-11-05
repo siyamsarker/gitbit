@@ -60,6 +60,10 @@ gitbit sets the GIT_SSH_COMMAND environment variable. The options used are:
   -i <key> -o IdentitiesOnly=yes   (only when private_key is configured)
       Use exactly this key. Without IdentitiesOnly, keys loaded in an
       ssh-agent are offered first and could authenticate as a different user.
+      <key> is the symlink-resolved path, checked by
+      config.trusted_private_key_path(): a regular file whose path ssh will
+      not reinterpret (OpenSSH expands %-tokens and ${VAR} in -i values when
+      it loads keys). ssh itself refuses keys readable by group or others.
 
 ssh keeps the FIRST value it sees for each option, so gitbit's options are
 placed directly after the program name. With a private_key the command is
@@ -123,7 +127,7 @@ from pathlib import PurePosixPath
 from typing import Iterable, Optional
 from urllib.parse import urlparse, urlsplit, urlunparse
 
-from .config import AuthConfig, trusted_known_hosts_path
+from .config import AuthConfig, trusted_known_hosts_path, trusted_private_key_path
 from .exceptions import AuthError
 from .redact import register_secret
 
@@ -239,15 +243,22 @@ def _ssh_command(auth: AuthConfig | None, inherited: str | None) -> str:
     """
     options = _ssh_options(auth)
     if auth is not None and auth.type == "ssh" and auth.private_key:
-        return shlex.join(["ssh", *options, "-i", auth.private_key, "-o", "IdentitiesOnly=yes"])
+        try:
+            # The resolved path, which ssh will not expand (see the docstring).
+            key = trusted_private_key_path(auth.private_key)
+        except ValueError as e:
+            raise AuthError(str(e)) from e
+        return shlex.join(["ssh", *options, "-i", key, "-o", "IdentitiesOnly=yes"])
     try:
         words = shlex.split(inherited or "")
     except ValueError as e:
         raise AuthError(f"Cannot parse GIT_SSH_COMMAND from the environment: {e}") from e
     program, user_args = (words[0], words[1:]) if words else ("ssh", [])
-    if PurePosixPath(program.replace("\\", "/")).name not in ("ssh", "ssh.exe"):
+    if "\\" in program or PurePosixPath(program).name not in ("ssh", "ssh.exe"):
         # gitbit's -o options are inserted after the first word; for a wrapper
-        # (sshpass, env, a script) they would not reach ssh at all.
+        # (sshpass, env, a script) they would not reach ssh at all. On POSIX a
+        # backslash is part of a file name ('evil\\ssh' is not ssh), so it is
+        # never accepted.
         raise AuthError(
             f"GIT_SSH_COMMAND from the environment must start with the ssh program "
             f"(found {program!r}); gitbit passes its host-key options to that program"
