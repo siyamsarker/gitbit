@@ -598,7 +598,7 @@ def _discovery_endpoint(remote_url: str) -> Optional[str]:
         m = _SCP_LIKE_RE.match(remote_url)
         if not m:
             return None
-        host, path = m.group(1), remote_url[m.end() :]
+        host, path = m.group(1).lower(), remote_url[m.end() :]  # as urlsplit does
     path = path.strip("/")
     path = path[: -len(".git")] if path.endswith(".git") else path
     return f"https://{host}/{path}.git/info/lfs"
@@ -656,6 +656,34 @@ def check_lfsconfig(local_dir: str, remote_url: str) -> None:
         )
 
 
+def _tls_scopes(remote_url: str) -> list[str]:
+    """URL scopes for which lfs_env forces http.<scope>.sslVerify=true.
+
+    A URL-scoped sslVerify=false for the LFS server would otherwise beat the
+    generic http.sslVerify=true. git-lfs matches these keys at host level
+    ('<scheme>://<host[:port]>', with or without a trailing '/'), not by path
+    like git (proven in tests/test_tls_real.py), so for each http(s) endpoint
+    — the forced one and the server-discovery https endpoint (the one git-lfs
+    uses for an ssh remote) — the endpoint, its origin (userinfo stripped,
+    lower-cased) and origin + '/' are returned, deduplicated, in order.
+
+    For an ssh remote git-lfs-authenticate may answer with an href on another
+    host, which cannot be known in advance: there only the generic
+    http.sslVerify=true applies, and a URL-scoped false for that host remains
+    a documented limitation.
+    """
+    scopes: list[str] = []
+    for endpoint in (lfs_endpoint(remote_url), _discovery_endpoint(remote_url)):
+        if endpoint is None or not endpoint.startswith(("http://", "https://")):
+            continue
+        parts = urlsplit(endpoint)
+        origin = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}".lower()
+        for scope in (endpoint, origin, f"{origin}/"):
+            if scope not in scopes:
+                scopes.append(scope)
+    return scopes
+
+
 def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
     """Return a copy of env with gitbit's LFS settings forced via GIT_CONFIG_*.
 
@@ -668,16 +696,8 @@ def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
     endpoint = lfs_endpoint(remote_url)
     for key in ("lfs.url", "lfs.pushurl", "remote.origin.lfsurl", "remote.origin.lfspushurl"):
         add_git_config(forced, key, endpoint)
-    if endpoint.startswith(("http://", "https://")):
-        # A URL-scoped sslVerify=false for the LFS server would otherwise beat
-        # the generic http.sslVerify=true. git-lfs matches these keys at host
-        # level ('<scheme>://<host[:port]>', with or without a trailing '/'),
-        # not by path like git (proven in tests/test_tls_real.py), so all
-        # three forms are forced; ours are read last and so win.
-        parts = urlsplit(endpoint)
-        origin = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
-        for scope in (endpoint, origin, f"{origin}/"):
-            add_git_config(forced, f"http.{scope}.sslVerify", "true")
+    for scope in _tls_scopes(remote_url):
+        add_git_config(forced, f"http.{scope}.sslVerify", "true")
     for key, value in _LFS_SAFETY_CONFIG:
         add_git_config(forced, key, value)
     return forced

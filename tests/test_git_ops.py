@@ -412,6 +412,48 @@ class TestLfs:
     def test_discovery_endpoint(self, url: str, endpoint) -> None:
         assert _discovery_endpoint(url) == endpoint
 
+    def test_lfs_env_tls_scopes_for_ssh_remote(self) -> None:
+        env = lfs_env({}, "git@GitLab.Example.com:g/p.git")
+        scopes = [k for k, v in _git_config(env) if k.endswith(".sslVerify")]
+        assert scopes == [
+            "http.https://gitlab.example.com/g/p.git/info/lfs.sslVerify",
+            "http.https://gitlab.example.com.sslVerify",
+            "http.https://gitlab.example.com/.sslVerify",
+        ]
+
+    def test_lfs_env_tls_scopes_deduplicated_for_https_remote(self) -> None:
+        env = lfs_env({}, "https://user@GitLab.Example.com:8443/g/p.git")
+        scopes = [k for k, v in _git_config(env) if k.endswith(".sslVerify")]
+        assert scopes == [
+            "http.https://user@GitLab.Example.com:8443/g/p.git/info/lfs.sslVerify",
+            "http.https://gitlab.example.com:8443.sslVerify",
+            "http.https://gitlab.example.com:8443/.sslVerify",
+        ]
+
+    def test_lfs_env_ssh_remote_beats_scoped_false_real_git(self, tmp_path: Path) -> None:
+        """git urlmatch on the https endpoint git-lfs derives for an ssh remote."""
+        import os
+
+        from gitbit.auth import child_env
+
+        (Path(os.environ["HOME"]) / ".gitconfig").write_text(
+            '[http "https://gitlab.example.com"]\n\tsslVerify = false\n'
+        )
+        batch = "https://gitlab.example.com/g/p.git/info/lfs/objects/batch"
+
+        def effective(env: dict[str, str]) -> str:
+            return subprocess.run(
+                ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", batch],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+        assert effective(child_env()) == "false"
+        assert effective(lfs_env(child_env(), "git@gitlab.example.com:g/p.git")) == "true"
+
     def test_lfs_env_forces_endpoint_and_safety_keys(self) -> None:
         env = lfs_env({"A": "1"}, "https://h.example.com/g/p.git")
         ep = "https://h.example.com/g/p.git/info/lfs"
