@@ -271,6 +271,49 @@ class TestImportFailures:
         assert "1 failed relation" in result.message and "merge_requests" in result.message
 
 
+class TestParitySyncConfig:
+    """Internal RepoConfig objects inherit allow_insecure_http and never raise raw errors."""
+
+    def _snap(self) -> migrate.Snapshot:
+        return migrate.Snapshot(dict(REFS), {}, None)
+
+    def test_http_source_server_allowed_over_http(self, world: World) -> None:
+        from gitbit.config import GitLabServerConfig
+
+        world.cfg.gitlab.source = GitLabServerConfig(
+            url="http://old.example.com", token_env="OLD_T", allow_insecure_http=True
+        )
+        migrate.parity_sync(world.ctx, world.project, self._snap())
+        repo = world.sync.call_args_list[0][0][0]
+        assert repo.source == "http://old.example.com/g/app.git"
+        assert repo.allow_insecure_http is True
+        assert repo.dest.startswith("https://")
+
+    def test_https_servers_keep_strict_repo_config(self, world: World) -> None:
+        migrate.parity_sync(world.ctx, world.project, self._snap())
+        assert world.sync.call_args_list[0][0][0].allow_insecure_http is False
+
+    def test_invalid_internal_repo_config_is_a_migration_error(
+        self, world: World, mocker: Any
+    ) -> None:
+        from pydantic import BaseModel, ValidationError
+
+        class Strict(BaseModel):
+            x: int
+
+        try:
+            Strict(x="nope")  # type: ignore[arg-type]
+        except ValidationError as e:
+            error = e
+        mocker.patch("gitbit.migrate.RepoConfig", side_effect=error)
+        with pytest.raises(MigrationError, match="cannot build the git parity config"):
+            migrate.parity_sync(world.ctx, world.project, self._snap())
+        # Through migrate_project it is an ordinary project failure, not "unexpected".
+        result = world.run()
+        assert not result.success
+        assert "cannot build the git parity config" in result.message
+
+
 class TestAfterImport:
     def test_parity_sync_failure(self, world: World) -> None:
         world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")

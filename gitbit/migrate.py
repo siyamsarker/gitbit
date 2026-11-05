@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterable, Optional
 
+from pydantic import ValidationError
+
 from . import git_ops
 from .archive import check_archive
 from .auth import build_auth_env, child_env
@@ -364,14 +366,21 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
     if snap.wiki_refs:
         targets.append((f"{project.name}__wiki", True))
     for name, wiki in targets:
-        repo = RepoConfig(
-            name=name,
-            source=src.git_url(project.source_path, wiki=wiki),
-            dest=dst.git_url(project.target_path, wiki=wiki),
-            source_auth=src.auth(),
-            dest_auth=dst.auth(),
-            lfs=project.lfs and not wiki,
-        )
+        try:
+            repo = RepoConfig(
+                name=name,
+                source=src.git_url(project.source_path, wiki=wiki),
+                dest=dst.git_url(project.target_path, wiki=wiki),
+                source_auth=src.auth(),
+                dest_auth=dst.auth(),
+                lfs=project.lfs and not wiki,
+                # Each server URL was already checked by GitLabServerConfig, so a
+                # server allowed over http stays allowed here (git still gets no
+                # token over http; the https server is unaffected).
+                allow_insecure_http=src.allow_insecure_http or dst.allow_insecure_http,
+            )
+        except ValidationError as e:
+            raise MigrationError(f"cannot build the git parity config for {name}: {e}") from e
         result = sync_repo(
             repo, g.mirrors_dir, timeout=g.timeout, dry_run=False, exclude_refs=g.exclude_refs
         )
