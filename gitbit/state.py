@@ -34,8 +34,8 @@ Atomic, private writes
 save_state() uses fsutil.atomic_write(): a new temporary file (unique name,
 mode 0600) is written and fsync-ed, then renamed over the real file, so a
 crash mid-write never leaves a corrupt state file and a symlink at the state
-path is never written through. The directory is created with
-fsutil.secure_mkdir() (0700; a symlinked directory is refused).
+path is never written through. The directory is resolved once with
+fsutil.resolve_trusted() and created with fsutil.secure_mkdir() (0700).
 
 Credentials in old entries
 --------------------------
@@ -49,12 +49,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .exceptions import GitMirrorError
-from .fsutil import atomic_write, secure_mkdir
+from .fsutil import atomic_write, resolve_trusted, secure_mkdir
 from .redact import redact
 
 if TYPE_CHECKING:
@@ -118,9 +119,11 @@ def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
         path:  Destination path. Defaults to STATE_FILE.
     """
     try:
-        secure_mkdir(path.parent)
+        # The directory is resolved once ($HOME may be a trusted link); the
+        # file name itself is never followed.
+        parent = secure_mkdir(resolve_trusted(path.parent))
         # 0600: the state file holds repo names and error details.
-        atomic_write(path, json.dumps(state, indent=2))
+        atomic_write(os.path.join(parent, path.name), json.dumps(state, indent=2))
     except (OSError, GitMirrorError) as exc:
         logger.error("Failed to save state file %s: %s", path, exc)
 

@@ -32,7 +32,7 @@ from typing import Any, Iterable, Optional, Sequence
 
 from . import git_ops
 from .exceptions import GitMirrorError
-from .fsutil import atomic_write, secure_mkdir
+from .fsutil import atomic_write, resolve_trusted, secure_mkdir
 from .gitlab_api import GitLabClient
 
 
@@ -252,7 +252,8 @@ def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) ->
 def write_report(reports: list[VerifyReport], path: str) -> None:
     """Write verification reports as JSON, atomically and owner-only (0600).
 
-    The parent directory is created with secure_mkdir() (0700) if missing,
+    The parent directory is resolved with resolve_trusted() (e.g. a --report
+    path below a linked $HOME), created with secure_mkdir() (0700) if missing,
     and must be a private directory of the user either way.
 
     Raises:
@@ -260,7 +261,10 @@ def write_report(reports: list[VerifyReport], path: str) -> None:
                          directory is shared or owned by someone else. A link
                          at `path` is left unchanged.
     """
-    secure_mkdir(os.path.dirname(os.path.abspath(path)))
+    # The directory is resolved once (trusted links only); the file name itself
+    # is never followed.
+    parent = secure_mkdir(resolve_trusted(os.path.dirname(path) or os.curdir))
+    path = os.path.join(parent, os.path.basename(path))
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "ok": all(r.ok for r in reports),

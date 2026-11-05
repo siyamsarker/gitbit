@@ -183,19 +183,29 @@ class TestReport:
         assert oct(path.stat().st_mode & 0o777) == "0o600"
         assert [p.name for p in path.parent.iterdir()] == ["r.json"]  # no temp file left
 
-    def test_write_report_refuses_symlinked_or_shared_parent(self, tmp_path: Path) -> None:
-        # A report is written only into a private directory of the user.
+    def test_write_report_follows_own_link_but_refuses_shared_parent(self, tmp_path: Path) -> None:
+        # The directory is resolved once (trusted links only) and must be private.
         real = tmp_path / "real"
         real.mkdir()
         (tmp_path / "via-link").symlink_to(real, target_is_directory=True)
-        with pytest.raises(UnsafePathError, match="symbolic link"):
-            write_report([VerifyReport("p", "g/p", "g/p")], str(tmp_path / "via-link" / "r.json"))
+        write_report([VerifyReport("p", "g/p", "g/p")], str(tmp_path / "via-link" / "r.json"))
+        assert json.loads((real / "r.json").read_text())["ok"] is True
         shared = tmp_path / "shared"
         shared.mkdir()
         shared.chmod(0o1777)
         with pytest.raises(UnsafePathError, match="group/world-writable"):
             write_report([VerifyReport("p", "g/p", "g/p")], str(shared / "r.json"))
-        assert list(real.iterdir()) == [] and list(shared.iterdir()) == []
+        assert list(shared.iterdir()) == []
+
+    def test_write_report_resolves_dot_dot_physically(self, tmp_path: Path) -> None:
+        (tmp_path / "a" / "lk-target").mkdir(parents=True)
+        (tmp_path / "b").mkdir()
+        (tmp_path / "b" / "lk").symlink_to(tmp_path / "a" / "lk-target")
+        write_report(
+            [VerifyReport("p", "g/p", "g/p")], str(tmp_path / "b" / "lk" / ".." / "r.json")
+        )
+        assert (tmp_path / "a" / "r.json").is_file()
+        assert not (tmp_path / "b" / "r.json").exists()
 
     def test_write_report_refuses_symlink_and_leaves_target(self, tmp_path: Path) -> None:
         victim = tmp_path / "victim.txt"

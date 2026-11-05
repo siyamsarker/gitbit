@@ -39,7 +39,12 @@ Path expansion
 --------------
 Both AuthConfig.private_key and GlobalConfig.mirrors_dir apply os.expanduser()
 and os.expandvars() via Pydantic field validators, so paths like
-'~/keys/id_rsa' and '$HOME/mirrors' work transparently.
+'~/keys/id_rsa' and '$HOME/mirrors' work transparently. The data directories
+(GlobalConfig.mirrors_dir, MigrationGlobal.work_dir) are then canonicalised
+once with fsutil.resolve_trusted(): only trusted symbolic links are followed
+(an untrusted one raises UnsafePathError while loading), and the resolved,
+link-free path is what every later check and git command uses.
+is_gitbit_owned() tells whether such a directory lies in ~/.gitbit.
 """
 
 from __future__ import annotations
@@ -56,6 +61,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from .exceptions import ConfigError
+from .fsutil import resolve_trusted
 
 # GitLab-internal ref namespaces that GitLab (Gitaly) manages itself and rejects
 # on push with "deny updating a hidden ref". They are fetched from the source
@@ -298,8 +304,12 @@ class GlobalConfig(BaseModel):
     @field_validator("mirrors_dir")
     @classmethod
     def expand_dir(cls, v: str) -> str:
-        """Expand ~ and $ENVVAR references in the mirrors directory path at parse time."""
-        return os.path.expandvars(os.path.expanduser(v))
+        """Expand ~ and $ENVVAR, then resolve trusted links once (fsutil.resolve_trusted).
+
+        Raises:
+            UnsafePathError: If the path goes through an untrusted symbolic link.
+        """
+        return resolve_trusted(os.path.expandvars(os.path.expanduser(v)))
 
 
 class Config(BaseModel):
@@ -328,6 +338,22 @@ class Config(BaseModel):
     # populate_by_name=True allows constructing Config(..., global_config=...) in
     # Python code while still accepting the 'global' alias from JSON input.
     model_config = {"populate_by_name": True}
+
+
+def gitbit_home() -> str:
+    """gitbit's own directory, '~/.gitbit' (not resolved)."""
+    return os.path.join(os.path.expanduser("~"), ".gitbit")
+
+
+def is_gitbit_owned(path: str) -> bool:
+    """True if a resolved path is ~/.gitbit or inside it.
+
+    Directories there belong to gitbit (default mirrors_dir and work_dir), so
+    gitbit tightens them (secure_mkdir(private=True)) instead of refusing
+    them when an older version or a umask-002 system left them open.
+    """
+    home = resolve_trusted(gitbit_home())
+    return path == home or path.startswith(home + os.sep)
 
 
 def _same_directory_groups(names: list[str]) -> list[list[str]]:
@@ -893,8 +919,12 @@ class MigrationGlobal(BaseModel):
     @field_validator("work_dir")
     @classmethod
     def expand_dir(cls, v: str) -> str:
-        """Expand ~ and $ENVVAR references in the work directory path."""
-        return os.path.expandvars(os.path.expanduser(v))
+        """Expand ~ and $ENVVAR, then resolve trusted links once (fsutil.resolve_trusted).
+
+        Raises:
+            UnsafePathError: If the path goes through an untrusted symbolic link.
+        """
+        return resolve_trusted(os.path.expandvars(os.path.expanduser(v)))
 
     @field_validator("exclude_refs")
     @classmethod

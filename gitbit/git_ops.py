@@ -42,7 +42,7 @@ Reliability guarantees
       new repository's config. Names cannot start with '.', so the staging
       area never collides with a repository (gitbit < 0.5 used
       '<name>.partial', the directory of a repository named 'x.partial').
-      '.partial' is created with fsutil.secure_mkdir (0700, no symlink).
+      '.partial' is gitbit's own: created, or tightened, to 0700 (secure_mkdir).
 
   Disk space pre-flight
       check_disk_space() is called before git clone --mirror.
@@ -530,7 +530,7 @@ def clone_mirror(
             _run_command(cmd, cwd=partial, env=env, timeout=timeout, dry_run=True)
         return
 
-    secure_mkdir(os.path.dirname(partial))
+    secure_mkdir(os.path.dirname(partial), private=True)  # gitbit's own staging area
     legacy = os.path.normpath(local_dir) + _LEGACY_PARTIAL_SUFFIX
     if os.path.isdir(legacy):
         logger.warning(
@@ -1108,6 +1108,28 @@ def uses_lfs(local_dir: str) -> bool:
                 f"git grep failed (exit {result.returncode}): {redact(result.stderr.strip())}"
             )
     return False
+
+
+def mirror_origin_url(local_dir: str) -> Optional[str]:
+    """remote.origin.url of a local mirror, or None if unset or unreadable.
+
+    Reads only '<local_dir>/config' (`git config --file`, which ignores
+    include directives by default), so nothing else the directory contains
+    is evaluated.
+    """
+    result = _run_command(
+        [
+            "git",
+            "config",
+            "--file",
+            os.path.join(local_dir, "config"),
+            "--get",
+            "remote.origin.url",
+        ],
+        timeout=60,
+        check=False,
+    )
+    return result.stdout.strip() or None if result.returncode == 0 else None
 
 
 def fsck_mirror(local_dir: str, *, timeout: int) -> None:

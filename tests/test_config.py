@@ -608,6 +608,55 @@ class TestDefaultPathsExpanded:
         assert MigrationGlobal().work_dir == os.path.expanduser("~/.gitbit/migration")
 
 
+class TestConfiguredPathsResolvedOnce:
+    """Configured directories are canonicalised at load time (fsutil.resolve_trusted)."""
+
+    def _link(self, tmp_path: Path) -> Path:
+        (tmp_path / "disk").mkdir()
+        (tmp_path / "data").symlink_to(tmp_path / "disk", target_is_directory=True)
+        return tmp_path / "data"
+
+    def test_mirrors_dir_through_own_link(self, tmp_path: Path) -> None:
+        link = self._link(tmp_path)
+        cfg = GlobalConfig(mirrors_dir=str(link / "lk" / ".." / "mirrors"))
+        assert cfg.mirrors_dir == str(tmp_path / "disk" / "mirrors")
+
+    def test_work_dir_and_its_mirrors_through_own_link(self, tmp_path: Path) -> None:
+        from gitbit.config import MigrationGlobal
+
+        g = MigrationGlobal(work_dir=str(self._link(tmp_path) / "migration"))
+        assert g.work_dir == str(tmp_path / "disk" / "migration")
+        assert g.mirrors_dir == str(tmp_path / "disk" / "migration" / "mirrors")
+
+    def test_symlinked_home_default(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("HOME", str(self._link(tmp_path)))
+        assert GlobalConfig().mirrors_dir == str(tmp_path / "disk" / ".gitbit" / "mirrors")
+
+    def test_untrusted_link_refused_at_load(self, tmp_path: Path, mocker) -> None:
+        from gitbit.exceptions import UnsafePathError
+
+        link = self._link(tmp_path)
+        shared = tmp_path
+        shared.chmod(0o777)  # another user could have replaced 'data'
+        try:
+            data = {"global": {"mirrors_dir": str(link / "mirrors")}, "repos": []}
+            path = tmp_path / "disk" / "c.json"
+            path.write_text(json.dumps(data))
+            with pytest.raises(UnsafePathError, match="writable by other users"):
+                load_config(str(path))
+        finally:
+            shared.chmod(0o700)
+
+    def test_is_gitbit_owned(self, tmp_path: Path) -> None:
+        from gitbit.config import gitbit_home, is_gitbit_owned
+
+        home = gitbit_home()
+        assert home == os.path.join(os.path.expanduser("~"), ".gitbit")
+        assert is_gitbit_owned(home) and is_gitbit_owned(os.path.join(home, "mirrors"))
+        assert not is_gitbit_owned(home + "-other")
+        assert not is_gitbit_owned(str(tmp_path / "mirrors"))
+
+
 class TestMigrationConfig:
     def _data(self, **overrides) -> dict:
         data = {

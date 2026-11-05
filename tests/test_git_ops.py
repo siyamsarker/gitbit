@@ -339,6 +339,25 @@ class TestCloneMirror:
         assert (tmp_path / "x").is_dir()
         assert "x.partial" in caplog.text and "no longer used" in caplog.text
 
+    def test_open_partial_directory_is_tightened(self, mocker, tmp_path: Path) -> None:
+        # '.partial' is gitbit's own (R5): fixed, not refused, after umask 002.
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
+        (tmp_path / PARTIAL_DIR).mkdir()
+        (tmp_path / PARTIAL_DIR).chmod(0o775)
+        run, _ = self.fake_git()
+        mocker.patch("subprocess.run", side_effect=run)
+        clone_mirror("git@h:o/r.git", str(tmp_path / "r"), env={}, timeout=120, dry_run=False)
+        assert oct((tmp_path / PARTIAL_DIR).stat().st_mode & 0o777) == "0o700"
+
+    def test_mirror_origin_url(self, tmp_path: Path) -> None:
+        from gitbit.git_ops import mirror_origin_url
+
+        (tmp_path / "config").write_text('[remote "origin"]\n\turl = https://h/g/p.wiki.git\n')
+        assert mirror_origin_url(str(tmp_path)) == "https://h/g/p.wiki.git"
+        (tmp_path / "config").write_text("[core]\n\tbare = true\n")
+        assert mirror_origin_url(str(tmp_path)) is None
+        assert mirror_origin_url(str(tmp_path / "missing")) is None
+
     def test_symlinked_partial_directory_refused(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
         outside = tmp_path / "outside"

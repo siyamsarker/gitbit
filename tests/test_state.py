@@ -175,13 +175,26 @@ class TestSaveState:
         assert victim.read_text() == "original"
         assert state_file.is_symlink()
 
-    def test_symlinked_state_directory_refused(self, tmp_path: Path, caplog) -> None:
+    def test_state_directory_through_own_link_is_followed(self, tmp_path: Path) -> None:
+        # e.g. $HOME -> /data/home: trusted links are resolved once.
+        real = tmp_path / "real"
+        real.mkdir()
+        (tmp_path / ".gitbit").symlink_to(real, target_is_directory=True)
+        save_state({"repos": {}}, tmp_path / ".gitbit" / "state.json")
+        assert json.loads((real / "state.json").read_text()) == {"repos": {}}
+
+    def test_state_directory_through_untrusted_link_refused(self, tmp_path: Path, caplog) -> None:
         outside = tmp_path / "outside"
         outside.mkdir()
-        gitbit_dir = tmp_path / ".gitbit"
-        gitbit_dir.symlink_to(outside, target_is_directory=True)
-        with caplog.at_level(logging.ERROR, logger="gitbit.state"):
-            save_state({"repos": {}}, gitbit_dir / "state.json")
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".gitbit").symlink_to(outside, target_is_directory=True)
+        shared.chmod(0o777)  # anyone could have planted or replaced that link
+        try:
+            with caplog.at_level(logging.ERROR, logger="gitbit.state"):
+                save_state({"repos": {}}, shared / ".gitbit" / "state.json")
+        finally:
+            shared.chmod(0o700)
         assert "symbolic link" in caplog.text
         assert list(outside.iterdir()) == []
 

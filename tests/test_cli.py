@@ -1503,28 +1503,157 @@ class TestPrivateFilesystem:
         for d in (cli._LOG_DIR.parent, cli._LOG_DIR):
             assert stat.S_IMODE(d.stat().st_mode) == 0o700
 
-    def test_symlinked_logs_dir_refused(self, tmp_path):
+    @staticmethod
+    def _untrusted(mocker, link):
+        """Make fsutil see `link` as owned by another user (creating that needs root)."""
+        import os
+        import stat
+
+        from gitbit import fsutil
+
+        real = fsutil._lstat_path
+
+        def lstat(path):
+            st = real(path)
+            if str(path) != str(link):
+                return st
+            values = list(st)
+            values[stat.ST_UID] = os.geteuid() + 1
+            return os.stat_result(values)
+
+        mocker.patch("gitbit.fsutil._lstat_path", side_effect=lstat)
+
+    def test_logs_dir_link_of_another_user_refused(self, tmp_path, mocker):
         from gitbit import cli
 
         outside = tmp_path / "outside"
         outside.mkdir()
         cli._LOG_DIR.parent.mkdir(mode=0o700)
         cli._LOG_DIR.symlink_to(outside, target_is_directory=True)
+        self._untrusted(mocker, cli._LOG_DIR)
         result = CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
         assert result.exit_code == 1
         assert "symbolic link" in result.output
         assert list(outside.iterdir()) == []
 
-    def test_symlinked_gitbit_home_refused(self, tmp_path):
+    def test_gitbit_home_link_of_another_user_refused(self, tmp_path, mocker):
         from gitbit import cli
 
         outside = tmp_path / "outside"
         outside.mkdir()
         cli._LOG_DIR.parent.symlink_to(outside, target_is_directory=True)
+        self._untrusted(mocker, cli._LOG_DIR.parent)
         result = CliRunner().invoke(main, ["validate", "-c", _make_config_file(tmp_path)])
         assert result.exit_code == 1
         assert "symbolic link" in result.output
         assert list(outside.iterdir()) == []
+
+    def test_symlinked_home_first_run_works(self, tmp_path, monkeypatch):
+        # Reviewer D1: $HOME is a link (e.g. /home -> /data/home); nothing exists yet.
+        import stat
+
+        from gitbit import cli
+
+        real_home = tmp_path / "real-home"
+        real_home.mkdir()
+        home = tmp_path / "home-link"
+        home.symlink_to(real_home, target_is_directory=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(cli, "_LOG_DIR", home / ".gitbit" / "logs")
+        monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
+        monkeypatch.setattr(cli, "STATE_FILE", home / ".gitbit" / "state.json")
+        config = _make_config_file(tmp_path)
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok()]),
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 0, result.output
+        logs = real_home / ".gitbit" / "logs"
+        assert stat.S_IMODE(logs.stat().st_mode) == 0o700
+        assert (logs / "gitbit.log").is_file()
+        assert (real_home / ".gitbit" / "state.json").is_file()
+
+    def test_sync_mirrors_dir_through_own_link_uses_resolved_path(self, tmp_path):
+        (tmp_path / "disk").mkdir()
+        (tmp_path / "data").symlink_to(tmp_path / "disk", target_is_directory=True)
+        with (
+            patch("gitbit.cli.sync_repo", return_value=_ok("adhoc")) as sync,
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "sync",
+                    "--source",
+                    "https://h/a.git",
+                    "--dest",
+                    "https://h/b.git",
+                    "--mirrors-dir",
+                    str(tmp_path / "data" / "mirrors"),
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert sync.call_args[0][1] == str(tmp_path / "disk" / "mirrors")
+        assert (tmp_path / "disk" / "mirrors").is_dir()
+
+    def test_sync_mirrors_dir_through_untrusted_link_refused(self, tmp_path, mocker):
+        (tmp_path / "disk").mkdir()
+        link = tmp_path / "data"
+        link.symlink_to(tmp_path / "disk", target_is_directory=True)
+        self._untrusted(mocker, link)
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(
+                main,
+                [
+                    "sync",
+                    "--source",
+                    "https://h/a.git",
+                    "--dest",
+                    "https://h/b.git",
+                    "--mirrors-dir",
+                    str(link / "mirrors"),
+                ],
+            )
+        assert result.exit_code == 1 and "symbolic link" in result.output
+        sync.assert_not_called()
+
+    def test_default_mirrors_dir_left_open_is_tightened(self, tmp_path):
+        # 0.3.x or a umask-002 system: ~/.gitbit/mirrors is gitbit's own directory.
+        import stat
+
+        from gitbit import cli
+
+        mirrors = cli._LOG_DIR.parent / "mirrors"
+        mirrors.mkdir(parents=True)
+        mirrors.chmod(0o775)
+        config = tmp_path / "default.json"
+        config.write_text(json.dumps({"repos": [{"name": "R", "source": "s", "dest": "d"}]}))
+        with (
+            patch("gitbit.cli.run_parallel", return_value=[_ok("R")]),
+            patch("gitbit.cli.print_summary"),
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(main, ["sync-all", "-c", str(config)])
+        assert result.exit_code == 0, result.output
+        assert stat.S_IMODE(mirrors.stat().st_mode) == 0o700
+
+    def test_user_configured_shared_mirrors_dir_refused_not_chmodded(self, tmp_path):
+        import stat
+
+        config = _make_config_file(tmp_path)
+        mirrors = tmp_path / "mirrors"
+        mirrors.mkdir()
+        mirrors.chmod(0o775)
+        with (
+            patch("gitbit.cli.run_parallel") as rp,
+            patch("gitbit.cli.git_ops.ensure_git_version"),
+        ):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 1 and "chmod go-w" in result.output
+        rp.assert_not_called()
+        assert stat.S_IMODE(mirrors.stat().st_mode) == 0o775
 
     def test_legacy_world_readable_logs_tightened(self, tmp_path):
         import stat
