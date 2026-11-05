@@ -61,3 +61,6 @@ MANIFEST
 
 repos.json
 migrate.json
+
+# Claude Code agent worktrees (local only)
+.claude/
