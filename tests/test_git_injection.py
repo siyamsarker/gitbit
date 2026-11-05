@@ -2,8 +2,9 @@
 
 Config validation refuses option-like and ext::/fd:: URLs (test_config.py);
 these tests bypass it on purpose and prove that the git layer holds on its
-own: gitbit's environment only allows the https, http, ssh and file
-transports, and every user-controlled URL or path reaches git after '--'.
+own: gitbit's environment only allows the https, http and ssh transports
+(plus file, for a remote that is itself a local path or file:// URL), and
+every user-controlled URL or path reaches git after '--'.
 Each test first shows the threat with plain git where that is meaningful.
 """
 
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from gitbit import git_ops
-from gitbit.auth import ALLOWED_PROTOCOLS, build_auth_env, child_env
+from gitbit.auth import NETWORK_PROTOCOLS, allowed_protocols, build_auth_env, child_env
 from gitbit.exceptions import GitMirrorError, GitOperationError
 
 _GIT_ID = {
@@ -52,16 +53,21 @@ def _ext_url(marker: Path) -> str:
     return f"ext::sh -c touch% {marker}"
 
 
-class TestProtocolAllowlist:
-    """S6(b): only https, http, ssh and file transports, whatever git config says."""
+def _forced(env: dict[str, str]) -> list[tuple[str, str]]:
+    count = int(env["GIT_CONFIG_COUNT"])
+    return [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)]
 
-    def test_environment(self) -> None:
-        env = build_auth_env(None, {}, url="/srv/p.git")
+
+class TestProtocolAllowlist:
+    """S6(b): only https, http, ssh (and file for a local remote), whatever git config says."""
+
+    @pytest.mark.parametrize("url", ["/srv/p.git", "rel/p.git", "file:///srv/p.git", "FILE:///x"])
+    def test_environment_for_a_local_remote(self, url: str) -> None:
+        env = build_auth_env(None, {}, url=url)
         assert env["GIT_ALLOW_PROTOCOL"] == "https:http:ssh:file"
-        assert ALLOWED_PROTOCOLS == ("https", "http", "ssh", "file")
-        count = int(env["GIT_CONFIG_COUNT"])
-        forced = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)]
-        assert forced[-5:] == [
+        assert NETWORK_PROTOCOLS == ("https", "http", "ssh")
+        assert allowed_protocols(url) == ("https", "http", "ssh", "file")
+        assert _forced(env)[-5:] == [
             ("protocol.allow", "never"),
             ("protocol.https.allow", "always"),
             ("protocol.http.allow", "always"),
@@ -69,9 +75,59 @@ class TestProtocolAllowlist:
             ("protocol.file.allow", "always"),
         ]
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://gitlab.example.com/g/p.git",
+            "http://gitlab.example.com/g/p.git",
+            "ssh://git@gitlab.example.com/g/p.git",
+            "git@gitlab.example.com:g/p.git",
+            None,  # no remote known: nothing local is allowed
+        ],
+    )
+    def test_no_file_transport_for_other_remotes(self, url: str | None) -> None:
+        """file is not even given the 'user' tier: protocol.allow=never covers it."""
+        env = build_auth_env(None, {}, url=url)
+        assert env["GIT_ALLOW_PROTOCOL"] == "https:http:ssh"
+        forced = _forced(env)
+        assert not any(key.startswith("protocol.file") for key, _ in forced)
+        assert forced[-4:] == [
+            ("protocol.allow", "never"),
+            ("protocol.https.allow", "always"),
+            ("protocol.http.allow", "always"),
+            ("protocol.ssh.allow", "always"),
+        ]
+
     def test_inherited_allow_protocol_is_replaced(self) -> None:
-        env = build_auth_env(None, {"GIT_ALLOW_PROTOCOL": "ext"}, url="/srv/p.git")
-        assert env["GIT_ALLOW_PROTOCOL"] == "https:http:ssh:file"
+        env = build_auth_env(None, {"GIT_ALLOW_PROTOCOL": "ext:file"}, url="https://h/p.git")
+        assert env["GIT_ALLOW_PROTOCOL"] == "https:http:ssh"
+
+    @pytest.mark.parametrize("planted", [False, True])
+    def test_https_remote_cannot_reach_a_local_repository(
+        self, source: Path, monkeypatch: pytest.MonkeyPatch, planted: bool
+    ) -> None:
+        """A url.<file://...>.insteadOf rewrite fails at git's protocol check (guard bypassed)."""
+        url = "https://gitlab.example.com/g/p.git"
+        for target in (source.as_uri(), str(source)):
+            subprocess.run(
+                ["git", "config", "--global", f"url.{target}.insteadOf", url], check=True
+            )
+            if planted:  # a config file trying to re-allow the transport
+                subprocess.run(
+                    ["git", "config", "--global", "protocol.file.allow", "always"], check=True
+                )
+            # The threat: plain git follows the rewrite to the local repository.
+            plain = subprocess.run(
+                ["git", "ls-remote", url], env=child_env(), capture_output=True, text=True
+            )
+            assert "refs/heads/main" in plain.stdout
+            # Layer 2 (ensure_tls_verification) would refuse the rewrite first;
+            # bypass it to prove the protocol layer holds on its own.
+            monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
+            env = build_auth_env(None, child_env(), url=url)
+            with pytest.raises(GitOperationError, match="transport 'file' not allowed"):
+                git_ops.ls_remote(url, env=env, timeout=30)
+            subprocess.run(["git", "config", "--global", "--remove-section", f"url.{target}"])
 
     def test_ext_transport_runs_a_command_in_plain_git(self, tmp_path: Path) -> None:
         """The threat: once a config file allows ext, git runs the URL's command."""

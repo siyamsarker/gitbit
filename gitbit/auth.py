@@ -37,10 +37,15 @@ On top of that:
 
 Transport allowlist
 -------------------
-build_auth_env() lets git use only the transports in ALLOWED_PROTOCOLS:
-https, http, ssh (also git+ssh://, ssh+git:// and scp-like [user@]host:path)
-and file (local paths and file:// URLs: local mirrors and tests). Everything
-else — git://, ext:: (runs a command), fd:: and any other remote helper
+build_auth_env() lets git use only the transports in NETWORK_PROTOCOLS:
+https, http and ssh (also git+ssh://, ssh+git:// and scp-like
+[user@]host:path). file (local paths and file:// URLs) is added only when
+the command's own remote URL is local — a local mirror or test repository
+(allowed_protocols()). For an https or ssh remote, file gets no policy at
+all, so protocol.allow=never covers it: a url.<base>.insteadOf rule that
+rewrites the remote to a local path cannot make git read local
+repositories (proven with the TLS guard bypassed). Everything else —
+git://, ext:: (runs a command), fd:: and any other remote helper
 ('<name>::...') — fails with "transport '<name>' not allowed" (git-config(1),
 protocol.allow / protocol.<name>.allow). Two layers, both env-scoped:
 
@@ -48,11 +53,12 @@ protocol.allow / protocol.<name>.allow). Two layers, both env-scoped:
     for each allowed transport. Alone they are not enough: a per-protocol
     key in any config file (protocol.ext.allow=always in ~/.gitconfig)
     beats the generic protocol.allow (proven in tests/test_git_injection.py).
-  - GIT_ALLOW_PROTOCOL=https:http:ssh:file, which git documents as "behave
-    as if protocol.allow is set to never, and each of the listed protocols
-    has protocol.<name>.allow set to always (overriding any existing
-    configuration)". GIT_ALLOW_PROTOCOL is never copied from gitbit's own
-    environment (child_env), so it always has this value.
+  - GIT_ALLOW_PROTOCOL=https:http:ssh (':file' for a local remote), which
+    git documents as "behave as if protocol.allow is set to never, and each
+    of the listed protocols has protocol.<name>.allow set to always
+    (overriding any existing configuration)". GIT_ALLOW_PROTOCOL is never
+    copied from gitbit's own environment (child_env), so it always has this
+    value.
 
 http is allowed as a transport: config validation decides where http:// may
 be used (never with token auth unless allow_insecure_http), and the
@@ -212,10 +218,11 @@ def child_env(exclude: Iterable[Optional[str]] = ()) -> dict[str, str]:
 # Environment variable naming the only host[:port] the helper answers for.
 HOST_ENV_VAR = "GITBIT_GIT_HOST"
 
-# The only git transports gitbit lets git use (see "Transport allowlist" in
-# the module docstring). 'file' covers local paths as well as file:// URLs;
-# 'ssh' covers ssh://, git+ssh://, ssh+git:// and scp-like remotes.
-ALLOWED_PROTOCOLS = ("https", "http", "ssh", "file")
+# The git transports gitbit lets git use for any remote (see "Transport
+# allowlist" in the module docstring); 'ssh' covers ssh://, git+ssh://,
+# ssh+git:// and scp-like remotes. 'file' (local paths and file:// URLs) is
+# added only for a remote that is itself local (allowed_protocols()).
+NETWORK_PROTOCOLS = ("https", "http", "ssh")
 
 # Inline git credential helper. git runs it via the shell with the action
 # ("get", "store" or "erase") as $1 and the request ("key=value" lines ending
@@ -466,7 +473,7 @@ def build_auth_env(
     add_git_config(env, "http.followRedirects", redirects)
     for scope in scopes:
         add_git_config(env, f"http.{scope}.followRedirects", redirects)
-    _allow_protocols(env)
+    _allow_protocols(env, url)
 
     # Quoting (shlex.join) is required because git interprets GIT_SSH_COMMAND
     # as a shell string: a key path with spaces or metacharacters would
@@ -499,14 +506,49 @@ def build_auth_env(
     return env
 
 
-def _allow_protocols(env: dict[str, str]) -> None:
-    """Restrict git to ALLOWED_PROTOCOLS (see "Transport allowlist" in the module docstring)."""
+def _is_local_remote(url: str) -> bool:
+    """True for a file:// URL or a local path — what git's 'file' transport serves.
+
+    git-config(1), protocol.<name>.allow: "file: any local file-based path
+    (including file:// URLs, or local paths)". Anything with a scheme other
+    than file://, and scp-like [user@]host:path (ssh), is not local.
+    """
+    if "://" in url:
+        return urlsplit(url).scheme.lower() == "file"
+    return not _is_ssh_remote(url)
+
+
+def allowed_protocols(url: Optional[str]) -> tuple[str, ...]:
+    """The transports git may use for a command talking to `url`.
+
+    NETWORK_PROTOCOLS, plus 'file' only when `url` itself is local (a local
+    mirror or test repository). For an https or ssh remote 'file' gets no
+    policy at all, so protocol.allow=never applies: a rewrite of that remote
+    to a local path (url.<base>.insteadOf) cannot read local repositories.
+    """
+    if url is not None and _is_local_remote(url):
+        return (*NETWORK_PROTOCOLS, "file")
+    return NETWORK_PROTOCOLS
+
+
+def _allow_protocols(env: dict[str, str], url: Optional[str]) -> None:
+    """Restrict git to allowed_protocols(url) (see "Transport allowlist" in the module docstring).
+
+    git-config(1): protocol.allow is the default policy "for all protocols
+    which don't explicitly have a policy (protocol.<name>.allow)"; 'always'
+    and 'never' are unconditional ('user' would depend on
+    GIT_PROTOCOL_FROM_USER, so it is never used). git(1), GIT_ALLOW_PROTOCOL:
+    "behave as if protocol.allow is set to never, and each of the listed
+    protocols has protocol.<name>.allow set to always (overriding any
+    existing configuration)".
+    """
+    protocols = allowed_protocols(url)
     add_git_config(env, "protocol.allow", "never")
-    for name in ALLOWED_PROTOCOLS:
+    for name in protocols:
         add_git_config(env, f"protocol.{name}.allow", "always")
     # A per-protocol key in any config file (protocol.ext.allow=always) beats
     # the generic protocol.allow above; GIT_ALLOW_PROTOCOL overrides all of it.
-    env["GIT_ALLOW_PROTOCOL"] = ":".join(ALLOWED_PROTOCOLS)
+    env["GIT_ALLOW_PROTOCOL"] = ":".join(protocols)
 
 
 def _https_host(url: str) -> Optional[str]:

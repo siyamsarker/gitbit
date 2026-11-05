@@ -120,8 +120,8 @@ def remote_url_problem(url: str) -> Optional[str]:
     option ('--upload-pack=<cmd>', '-oProxyCommand=<cmd>'), and git's ext::
     transport runs an arbitrary command ('ext::sh -c ...'; fd:: is refused
     with it). Both are refused here; git_ops also passes URLs after '--' and
-    auth.build_auth_env() allows only the https, http, ssh and file
-    transports, so each layer holds on its own.
+    auth.build_auth_env() allows only the https, http and ssh transports
+    (plus file for a local remote), so each layer holds on its own.
 
     Credentials: everything between 'scheme://' and the first '/' is treated
     as the authority, and an '@' in it means userinfo. git and curl end the

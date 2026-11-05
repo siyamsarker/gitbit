@@ -27,7 +27,8 @@ Security guarantees
       tests/test_git_injection.py; config.remote_url_problem() refuses such
       values earlier). `git config --file <path>` needs no '--': --file
       always consumes the next argument. auth.build_auth_env() allows only
-      the https, http, ssh and file transports (ext:: would run a command).
+      the https, http and ssh transports, plus file for a local remote
+      (ext:: would run a command).
 
   No interactive prompts
       stdin is /dev/null, and auth.build_auth_env() sets GIT_TERMINAL_PROMPT=0
