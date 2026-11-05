@@ -4,7 +4,7 @@ version = "0.4.0"
 description = "Mirror Git repositories with full ref fidelity and migrate GitLab projects between servers."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 authors = [{ name = "Siyam Sarker" }]
 keywords = ["git", "mirror", "backup", "devops", "lfs", "gitlab", "migration"]
 classifiers = [
@@ -14,8 +14,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -52,16 +50,14 @@ build-backend = "setuptools.build_meta"
 
 [tool.black]
 line-length = 100
-target-version = ["py39"]
+target-version = ["py311"]
 
 [tool.isort]
 profile = "black"
 line_length = 100
 
 [tool.mypy]
-# mypy only type-checks for Python 3.10+; runtime support for 3.9 is covered
-# by running the test suite on 3.9.
-python_version = "3.10"
+python_version = "3.11"
 strict = true
 
 [[tool.mypy.overrides]]

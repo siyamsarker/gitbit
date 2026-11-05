@@ -5,7 +5,7 @@
 **Mirror Git repositories with full ref fidelity — and migrate GitLab projects between servers.**  
 Branches, tags, notes, and LFS objects — all of it, exactly as-is, verified SHA by SHA.
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square)](https://www.python.org/downloads/)
 [![MIT License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000?style=flat-square)](https://github.com/psf/black)
 [![Version](https://img.shields.io/badge/version-0.4.0-informational?style=flat-square)](https://github.com/siyamsarker/gitbit)
@@ -77,7 +77,7 @@ On the first run Gitbit clones the source as a bare mirror. Every run after that
 
 ## Requirements
 
-- **Python** 3.9 or later (3.10+ with OpenSSL recommended for production; the macOS system Python 3.9 uses LibreSSL)
+- **Python** 3.11 or later (3.9 and 3.10 are end-of-life and no longer receive security fixes)
 - **Git** 2.31 or later — needed for negative refspecs (`^refs/...`, 2.29+) and for passing credentials through the environment (`GIT_CONFIG_COUNT`, 2.31+). Gitbit checks this before every run.
 - **git-lfs** — required for every repository configured with `"lfs": true` ([installation guide](https://git-lfs.com/)). Gitbit fails such a repository if git-lfs is missing.
 - A POSIX system (Linux or macOS) for production use: the run lock uses `flock`.
