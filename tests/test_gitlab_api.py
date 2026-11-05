@@ -134,6 +134,127 @@ class TestTransport:
         assert client.app_settings() == {"import_sources": []}
 
 
+class TestRedirects:
+    """Redirects are followed by gitbit itself so PRIVATE-TOKEN never leaves the server."""
+
+    FOREIGN = "https://objects.example.net/bucket/export.tar.gz?signature=abc"
+
+    @responses.activate
+    def test_cross_origin_redirect_drops_token_and_streams(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        responses.get(
+            f"{API}/projects/7/export/download", status=302, headers={"Location": self.FOREIGN}
+        )
+        responses.get(self.FOREIGN, body=b"archive-bytes")
+        dest = tmp_path / "a.tar.gz"
+        assert client.download_export(7, str(dest)) == len(b"archive-bytes")
+        assert dest.read_bytes() == b"archive-bytes"
+        assert responses.calls[0].request.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+        assert responses.calls[1].request.url == self.FOREIGN
+
+    @responses.activate
+    def test_other_port_on_same_host_is_another_origin(self, client: GitLabClient) -> None:
+        other = "https://gl.example.com:8443/api/v4/user"
+        responses.get(f"{API}/user", status=302, headers={"Location": other})
+        responses.get(other, json={"username": "u"})
+        client.current_user()
+        assert "PRIVATE-TOKEN" not in responses.calls[1].request.headers
+
+    @responses.activate
+    def test_same_origin_redirect_keeps_token(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=301, headers={"Location": "/api/v4/users/1"})
+        responses.get(f"{API}/users/1", json={"username": "root"})
+        assert client.current_user() == {"username": "root"}
+        assert responses.calls[1].request.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
+
+    @responses.activate
+    def test_query_comes_from_location_after_redirect(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/users", status=302, headers={"Location": f"{API}/users2?page=1&per_page=100"}
+        )
+        responses.get(f"{API}/users2", json=[{"id": 1}])
+        assert client.users() == [{"id": 1}]
+        assert responses.calls[1].request.url == f"{API}/users2?page=1&per_page=100"
+
+    @responses.activate
+    def test_https_to_http_redirect_refused(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/user", status=302, headers={"Location": "http://gl.example.com/api/v4/user"}
+        )
+        with pytest.raises(GitLabAPIError, match="insecure redirect"):
+            client.current_user()
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_non_http_redirect_refused(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": "file:///etc/passwd"})
+        with pytest.raises(GitLabAPIError, match="unsupported redirect"):
+            client.current_user()
+
+    @responses.activate
+    def test_invalid_redirect_location_refused(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": "https://h:notaport/x"})
+        with pytest.raises(GitLabAPIError, match="invalid redirect"):
+            client.current_user()
+
+    @responses.activate
+    def test_too_many_redirects(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302, headers={"Location": f"{API}/user"})
+        with pytest.raises(GitLabAPIError, match="too many redirects"):
+            client.current_user()
+        assert len(responses.calls) == 6  # the request plus 5 followed redirects
+
+    @responses.activate
+    def test_redirect_without_location_is_an_error(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/user", status=302)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert exc.value.status == 302
+
+    @responses.activate
+    def test_post_cross_origin_redirect_refused(self, client: GitLabClient) -> None:
+        responses.post(f"{API}/projects/5/export", status=307, headers={"Location": self.FOREIGN})
+        with pytest.raises(GitLabAPIError, match="another server"):
+            client.schedule_export(5)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_post_same_origin_307_resends_fresh_body(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        archive = tmp_path / "export.tar.gz"
+        archive.write_bytes(b"archive-bytes")
+        responses.post(
+            f"{API}/projects/import", status=307, headers={"Location": f"{API}/projects/import2"}
+        )
+        responses.post(f"{API}/projects/import2", status=201, json={"id": 9})
+        result = client.import_project(
+            str(archive),
+            namespace="g",
+            path="a",
+            name="a",
+            overwrite=False,
+            server_version=Version(16, 0),
+        )
+        assert result == {"id": 9}
+        req = responses.calls[1].request
+        assert req.method == "POST"
+        assert req.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
+        body = req.body.read() if hasattr(req.body, "read") else req.body
+        assert b"archive-bytes" in (body if isinstance(body, bytes) else body.to_string())
+
+    @responses.activate
+    def test_post_redirect_that_would_become_get_refused(self, client: GitLabClient) -> None:
+        responses.post(
+            f"{API}/projects/5/export", status=302, headers={"Location": f"{API}/elsewhere"}
+        )
+        with pytest.raises(GitLabAPIError, match="would turn POST into GET"):
+            client.schedule_export(5)
+        assert len(responses.calls) == 1
+
+
 class TestPagination:
     @responses.activate
     def test_paginate_follows_next_page(self, client: GitLabClient) -> None:
