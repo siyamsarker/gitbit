@@ -11,8 +11,13 @@ through redact() first.
   redact(text)            — replace every registered secret, and the
                             credentials (userinfo) of any scheme:// URL,
                             with '***'.
-  RedactingFilter         — logging.Filter that applies redact() to every
-                            record a handler emits, including its arguments.
+  sanitize(text)          — remove terminal control sequences (CSI, OSC, ...)
+                            and control characters except '\\n' and '\\t'.
+                            Applied to text from servers or git before it
+                            reaches the console, log, state file or reports.
+  RedactingFilter         — logging.Filter that applies redact() and
+                            sanitize() to every record a handler emits,
+                            including its arguments and traceback.
 """
 
 from __future__ import annotations
@@ -33,6 +38,22 @@ _secrets: set[str] = set()
 # or fragment after a '/' is never touched; plain-text e-mail addresses have
 # no '://' and are never touched either.
 _URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]*@")
+
+# Terminal control in text from servers or git (see sanitize()). Alternatives
+# are tried in order at each position, so a whole sequence is matched before
+# its lone introducer would be:
+#   CSI    ESC [ (or 8-bit 0x9B) params intermediates final   colours, cursor, erase
+#   OSC, DCS, SOS, PM, APC  ESC ] P X ^ _ (or 0x9D 0x90 0x98 0x9E 0x9F) ... up to
+#          BEL or ST (ESC \ or 0x9C) — or to the end of the line when unterminated
+#          (window title, OSC 8 hyperlinks, clipboard writes, ...)
+#   other  ESC intermediates final                          ESC c (reset), ESC ( B
+#   single any other C0 control except \t and \n, DEL, any other C1 control
+_CONTROL_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]"
+    r"|(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?"
+    r"|\x1b[\x20-\x2f]*[\x30-\x7e]"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+)
 
 # Secrets shorter than this are not registered: replacing very short strings
 # would mangle unrelated text, and no real access token is this short.
@@ -67,18 +88,40 @@ def redact(text: str) -> str:
     return _URL_CREDENTIALS_RE.sub(r"\g<scheme>***@", text)
 
 
+def sanitize(text: str) -> str:
+    """Return text without terminal control sequences or control characters.
+
+    Text from a server (GitLab error bodies, import errors) or relayed by git
+    ('remote: ...' lines, URLs, paths) could otherwise rewrite the user's
+    terminal: change the window title, plant OSC 8 hyperlinks, clear or
+    overwrite lines ('\\r'), write the clipboard. Removed: every C0 control
+    except '\\n' and '\\t' (including '\\r'), DEL, every C1 control, and the
+    whole ESC/C1-introduced sequence (CSI, OSC, DCS, SOS, PM, APC and other
+    escape sequences), not just its introducer. Printable non-ASCII text is
+    kept.
+
+    Args:
+        text: Any string that may contain terminal control sequences.
+
+    Returns:
+        The string with them removed.
+    """
+    return _CONTROL_RE.sub("", text)
+
+
 class RedactingFilter(logging.Filter):
-    """Logging filter that redacts secrets from each record before it is emitted.
+    """Logging filter that redacts secrets and strips terminal control from each record.
 
     Attach it to handlers (not loggers) so it also applies to records that
-    propagate from child loggers and worker threads.
+    propagate from child loggers and worker threads. Both the console and
+    the log file get the cleaned text (redact(), then sanitize()).
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact(record.getMessage())
+        record.msg = sanitize(redact(record.getMessage()))
         record.args = None
         # Pre-format the traceback so Formatter.format() uses the redacted copy
         # (it only calls formatException() when exc_text is not already set).
         if record.exc_info and not record.exc_text:
-            record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
+            record.exc_text = sanitize(redact(logging.Formatter().formatException(record.exc_info)))
         return True

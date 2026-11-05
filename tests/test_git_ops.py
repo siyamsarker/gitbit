@@ -894,6 +894,57 @@ class TestRunCommandHardening:
             _run_command(["git", "push", "https://oauth2:glpat-never-leak-42@h/g.git"])
         assert "glpat-never-leak-42" not in str(exc.value)
 
+    def test_terminal_sequences_in_stderr_are_stripped(self, mocker) -> None:
+        """S10(b): git relays server text ('remote: ...') on stderr verbatim."""
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", f"remote: {PAYLOAD}\nfatal: x"),
+        )
+        with pytest.raises(GitOperationError) as exc:
+            _run_command(["git", "fetch", "origin"])
+        assert_clean(str(exc.value))
+        assert "remote: linkred\nfatal: x" in str(exc.value)
+
+    def test_terminal_sequences_from_real_git_are_stripped(self, tmp_path: Path) -> None:
+        """A server hook's output, relayed verbatim by real git as 'remote: ...'."""
+        from gitbit.auth import build_auth_env, child_env
+        from gitbit.exceptions import RemoteRejectedError
+        from tests.test_redact import assert_clean
+
+        env = dict(child_env(), GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x")
+        env.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x")
+        src, dest = tmp_path / "src.git", tmp_path / "dest.git"
+        subprocess.run(["git", "init", "-q", str(tmp_path / "w")], check=True, env=env)
+        subprocess.run(
+            ["git", "commit", "-q", "--allow-empty", "-m", "c"],
+            cwd=tmp_path / "w",
+            check=True,
+            env=env,
+        )
+        subprocess.run(
+            ["git", "clone", "-q", "--mirror", str(tmp_path / "w"), str(src)], check=True
+        )
+        subprocess.run(["git", "init", "-q", "--bare", str(dest)], check=True)
+        hook = dest / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nprintf 'deny \\033]0;pwned\\007 \\033[2J\\rx\\n' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        plain = subprocess.run(
+            ["git", "push", str(dest), "+refs/*:refs/*"], cwd=src, capture_output=True, text=True
+        )
+        assert "remote: deny \x1b]0;pwned\x07" in plain.stderr  # relayed verbatim
+        with pytest.raises(RemoteRejectedError) as exc:
+            push_mirror(
+                str(src),
+                str(dest),
+                env=build_auth_env(None, child_env(), url=str(dest)),
+                timeout=60,
+                dry_run=False,
+            )
+        assert_clean(str(exc.value))
+        assert "remote: deny" in str(exc.value)
+
     def test_check_false_returns_nonzero_result(self, mocker) -> None:
         mocker.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", ""))
         assert _run_command(["git", "grep"], check=False).returncode == 1

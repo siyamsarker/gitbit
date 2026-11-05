@@ -232,6 +232,17 @@ class TestRecordResults:
         assert entry["last_error"] == "clone failed"
         assert entry["last_command"] == "import-all"
 
+    def test_error_message_is_sanitised(self, tmp_path: Path) -> None:
+        """S10(b): stored errors (and old ones read back) carry no terminal sequences."""
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        state: dict = {"repos": {}}
+        record_results(state, [RepoResult("R", False, f"fail {PAYLOAD}")], "sync-all")
+        assert state["repos"]["R"]["last_error"] == "fail linkred"
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps({"repos": {"Old": {"last_error": PAYLOAD}}}))
+        assert_clean(load_state(path)["repos"]["Old"]["last_error"])
+
     def test_overwrites_existing_entry(self) -> None:
         state: dict = {
             "repos": {

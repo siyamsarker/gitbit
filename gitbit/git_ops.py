@@ -18,6 +18,12 @@ Security guarantees
       .git/config. As a backstop every message is passed through
       redact.redact(), and redact_args masks given argument positions.
 
+  No terminal control from servers
+      git relays server text ('remote: ...') and echoes URLs and paths on
+      stderr. Every message built from git output, a URL or a command line
+      also goes through redact.sanitize() (_clean), which removes terminal
+      control sequences (CSI, OSC, ...) and control characters.
+
   No option injection
       Every URL or path that comes from configuration or a server is passed
       after '--' (clone's init, remote set-url, push, ls-remote, the guard's
@@ -158,7 +164,7 @@ from .exceptions import (
     UnsafeLfsConfigError,
 )
 from .fsutil import secure_mkdir
-from .redact import redact
+from .redact import redact, sanitize
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +268,11 @@ _RETRY_POLICY: dict[str, Any] = dict(
 _T = TypeVar("_T")
 
 
+def _clean(text: str) -> str:
+    """Make git output or a URL safe for messages: secrets masked, terminal control removed."""
+    return sanitize(redact(text))
+
+
 def _with_retry(fn: Callable[[], _T]) -> _T:
     """Call fn under _RETRY_POLICY (retries GitOperationError only)."""
     return Retrying(**_RETRY_POLICY)(fn)
@@ -320,7 +331,7 @@ def _run_command(
         for i in redact_args:
             if i < len(display_cmd):
                 display_cmd[i] = "***"
-    display = redact(" ".join(display_cmd))
+    display = _clean(" ".join(display_cmd))
     logger.debug("Running: %s (cwd=%s)", display, cwd)
 
     if dry_run:
@@ -344,7 +355,7 @@ def _run_command(
         raise GitOperationError(f"Executable not found: {cmd[0]}") from e
 
     if result.returncode != 0 and check:
-        stderr = redact(result.stderr.strip())
+        stderr = _clean(result.stderr.strip())
         stderr_lower = stderr.lower()
         detail = f"(exit {result.returncode}): {display}\nstderr: {stderr}"
         # AuthError and RemoteRejectedError are siblings of GitOperationError
@@ -738,7 +749,7 @@ def check_lfsconfig(local_dir: str, remote_url: str) -> None:
     )
     if listed.returncode != 0:
         raise UnsafeLfsConfigError(
-            f"cannot read the repository's .lfsconfig: {redact(listed.stderr.strip())}"
+            f"cannot read the repository's .lfsconfig: {_clean(listed.stderr.strip())}"
         )
     endpoints = {lfs_endpoint(remote_url), _discovery_endpoint(remote_url)}
     for entry in filter(None, listed.stdout.split("\0")):
@@ -896,7 +907,7 @@ def ensure_tls_verification(
     effective = git_config("ls-remote", "--get-url", "--", url).strip()
     if effective != url:
         raise GitUrlRewriteError(
-            f"a git url.<base>.insteadOf rule rewrites {redact(url)} to {redact(effective)}; "
+            f"a git url.<base>.insteadOf rule rewrites {_clean(url)} to {_clean(effective)}; "
             "gitbit refuses to talk to a different URL than configured — remove the rule "
             "from ~/.gitconfig, the system git config or the mirror's config, or configure "
             "the rewritten URL directly"
@@ -905,8 +916,8 @@ def ensure_tls_verification(
         for prefix in _push_insteadof_prefixes(git_config):
             if url.startswith(prefix):
                 raise GitUrlRewriteError(
-                    f"a git url.<base>.pushInsteadOf rule ({redact(prefix)}) rewrites pushes "
-                    f"to {redact(url)}; gitbit refuses to push to a different URL than "
+                    f"a git url.<base>.pushInsteadOf rule ({_clean(prefix)}) rewrites pushes "
+                    f"to {_clean(url)}; gitbit refuses to push to a different URL than "
                     "configured — remove the rule or configure the rewritten URL directly"
                 )
     for candidate in dict.fromkeys((url, url.rstrip("/") + "/")):
@@ -915,7 +926,7 @@ def ensure_tls_verification(
         ).strip()
         if verify != "true":
             raise TLSVerificationDisabledError(
-                f"git configuration disables TLS verification for {redact(candidate)} "
+                f"git configuration disables TLS verification for {_clean(candidate)} "
                 f"(http.sslVerify resolves to {verify or 'nothing'!r}); "
                 "remove the http.<url>.sslVerify=false setting from ~/.gitconfig, the system "
                 "git config or the mirror's config — gitbit never talks to a server over "
@@ -927,7 +938,7 @@ def ensure_tls_verification(
         if follow != redirects:
             raise TLSTrustOverrideError(
                 f"git configuration sets http.followRedirects to {follow or 'nothing'!r} for "
-                f"{redact(candidate)}, but gitbit uses {redirects!r} for this run "
+                f"{_clean(candidate)}, but gitbit uses {redirects!r} for this run "
                 "(git_follow_redirects) — remove the http.<url>.followRedirects setting from "
                 "~/.gitconfig, the system git config or the mirror's config"
             )
@@ -939,7 +950,7 @@ def ensure_tls_verification(
             if key == "http.followredirects" and sep and value.strip() == redirects:
                 continue  # checked above: exactly gitbit's own value for this run
             raise TLSTrustOverrideError(
-                f"git configuration sets {key} for {redact(candidate)}, which is not on "
+                f"git configuration sets {key} for {_clean(candidate)}, which is not on "
                 "gitbit's allowlist of http settings that cannot weaken TLS or identity — "
                 "remove it from ~/.gitconfig, the system git config or the mirror's config "
                 "(use ca_bundle in gitbit's config for an internal CA)"
@@ -1140,7 +1151,7 @@ def uses_lfs(local_dir: str) -> bool:
             return True
         if result.returncode != 1:  # 1 = no match; anything else is an error
             raise GitOperationError(
-                f"git grep failed (exit {result.returncode}): {redact(result.stderr.strip())}"
+                f"git grep failed (exit {result.returncode}): {_clean(result.stderr.strip())}"
             )
     return False
 

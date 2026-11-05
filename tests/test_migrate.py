@@ -315,6 +315,28 @@ class TestImportFailures:
         assert not result.success
         assert "1 failed relation" in result.message and "merge_requests" in result.message
 
+    def test_import_error_is_sanitised(self, world: World) -> None:
+        """S10(b): import_error comes from the server."""
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": PAYLOAD}]
+        result = world.run()
+        assert not result.success and "linkred" in result.message
+        assert_clean(result.message)
+
+    def test_failed_relations_are_sanitised(self, world: World) -> None:
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        relation = {
+            "relation_name": f"issues{PAYLOAD}",
+            "exception_class": PAYLOAD,
+            "exception_message": f"bad {PAYLOAD}",
+        }
+        world.dst.import_statuses = [{"import_status": "finished", "failed_relations": [relation]}]
+        result = world.run()
+        assert not result.success and "bad linkred" in result.message
+        assert_clean(result.message)
+
 
 class TestGitFollowRedirects:
     @pytest.mark.parametrize("follow", [False, True])

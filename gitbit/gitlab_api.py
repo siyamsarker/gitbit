@@ -18,7 +18,9 @@ Only the endpoints the migration needs are implemented. Every request:
     wait fails the request instead of stalling the run,
   - retries non-idempotent requests (POST) only on HTTP 429, where GitLab
     guarantees the request was not processed,
-  - raises GitLabAPIError with a redacted message on failure.
+  - raises GitLabAPIError with a redacted message on failure; server text
+    in it (an error body) is also passed through redact.sanitize(), so
+    terminal control sequences never reach the console or the log.
 
 Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
@@ -84,7 +86,7 @@ from urllib3.util import parse_url
 
 from .exceptions import GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file
-from .redact import redact, register_secret
+from .redact import redact, register_secret, sanitize
 
 logger = logging.getLogger(__name__)
 
@@ -307,7 +309,7 @@ class GitLabClient:
                 if idempotent and attempt < _MAX_ATTEMPTS:
                     self._backoff(attempt, None, f"{method} {path}: {e}")
                     continue
-                raise GitLabAPIError(redact(f"{method} {path} failed: {e}")) from e
+                raise GitLabAPIError(sanitize(redact(f"{method} {path} failed: {e}"))) from e
 
             if resp.status_code in ok:
                 return resp
@@ -324,8 +326,10 @@ class GitLabClient:
                     status=resp.status_code,
                 )
                 continue
+            # The body is server text: secrets masked, terminal control removed.
+            body = sanitize(redact(resp.text[:500]))
             raise GitLabAPIError(
-                redact(f"{method} {path} returned HTTP {resp.status_code}: {resp.text[:500]}"),
+                f"{method} {path} returned HTTP {resp.status_code}: {body}",
                 status=resp.status_code,
             )
         raise AssertionError("unreachable")  # pragma: no cover
@@ -392,7 +396,7 @@ class GitLabClient:
                 # Even with allow_redirects=False, Session.send pre-parses the
                 # next redirect with urllib, which raises on e.g. 'http://[x]/'.
                 raise GitLabAPIError(
-                    redact(f"{label}: invalid redirect location or URL: {e}")
+                    sanitize(redact(f"{label}: invalid redirect location or URL: {e}"))
                 ) from e
             location = resp.headers.get("Location")
             if resp.status_code not in _REDIRECT_STATUSES or not location:
@@ -690,7 +694,7 @@ class GitLabClient:
                         fh.write(chunk)
                         written += len(chunk)
             except (OSError, requests.RequestException) as e:
-                raise GitLabAPIError(redact(f"Export download failed: {e}")) from e
+                raise GitLabAPIError(sanitize(redact(f"Export download failed: {e}"))) from e
             finally:
                 resp.close()
             if expected.isdigit() and int(expected) != written:

@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from gitbit.redact import RedactingFilter, redact, register_secret
+from gitbit.redact import RedactingFilter, redact, register_secret, sanitize
 
 
 class TestRedact:
@@ -101,3 +101,57 @@ class TestRedactingFilter:
         assert "glpat-in-traceback" not in record.exc_text
         formatted = logging.Formatter().format(record)
         assert "glpat-in-traceback" not in formatted
+
+
+# A server-controlled payload: OSC 0 (set window title), OSC 8 (hyperlink),
+# CSI (clear screen, cursor home, colour), 8-bit CSI, BEL, a carriage return
+# that would overwrite the line, NUL, DEL and NEL.
+PAYLOAD = (
+    "\x1b]0;pwned title\x07\x1b]8;;https://evil.example/\x1b\\link\x1b]8;;\x1b\\"
+    "\x1b[2J\x1b[H\x1b[31mred\x1b[0m\x9b31m\r\x07\x00\x7f\x85"
+)
+
+
+def assert_clean(text: str) -> None:
+    """No C0 (except tab and newline), DEL or C1 character remains."""
+    bad = [c for c in text if (ord(c) < 0x20 and c not in "\t\n") or 0x7F <= ord(c) <= 0x9F]
+    assert bad == [], repr(text)
+
+
+class TestSanitize:
+    def test_whole_sequences_are_removed(self) -> None:
+        assert sanitize(f"error: {PAYLOAD} end") == "error: linkred end"
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("a\x1b[1;31mb", "ab"),  # CSI with parameters
+            ("a\x1b[?25lb", "ab"),  # private CSI (hide cursor)
+            ("a\x1b]2;title\x1b\\b", "ab"),  # OSC ended by ST
+            ("a\x1b]2;title\x07b", "ab"),  # OSC ended by BEL
+            ("a\x1bPdcs data\x1b\\b", "ab"),  # DCS
+            ("a\x1b_apc\x1b\\b", "ab"),  # APC
+            ("a\x9d0;title\x9cb", "ab"),  # 8-bit OSC ... 8-bit ST
+            ("a\x1bcb", "ab"),  # ESC c (reset terminal)
+            ("a\x1b(Bb", "ab"),  # charset designation
+            ("a\x1b]0;unterminated\nnext", "a\nnext"),  # stops at the line end
+            ("a\x1b", "a"),  # lone ESC at the end
+            ("tab\tand\nnewline", "tab\tand\nnewline"),  # kept
+            ("ünïcödé ✓ 漢字", "ünïcödé ✓ 漢字"),  # printable non-ASCII kept
+        ],
+    )
+    def test_cases(self, text: str, expected: str) -> None:
+        assert sanitize(text) == expected
+        assert_clean(sanitize(text))
+
+    def test_filter_sanitises_message_and_traceback(self) -> None:
+        record = logging.LogRecord("t", logging.ERROR, __file__, 1, "git: %s", (PAYLOAD,), None)
+        try:
+            raise RuntimeError(PAYLOAD)
+        except RuntimeError:
+            record.exc_info = sys.exc_info()
+        RedactingFilter().filter(record)
+        assert_clean(record.getMessage())
+        assert record.exc_text is not None
+        assert_clean(record.exc_text)
+        assert "RuntimeError" in record.exc_text

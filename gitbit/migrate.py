@@ -60,6 +60,7 @@ from .config import (
 from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
 from .fsutil import restrict_file, secure_mkdir
 from .gitlab_api import GitLabClient, Version
+from .redact import redact, sanitize
 from .sync import RepoResult, sync_repo
 from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
 
@@ -142,6 +143,12 @@ class ProjectPlan:
     path: str
     dest_is_empty: Optional[bool] = None
     notes: list[str] = field(default_factory=list)
+
+
+def _server_text(value: object) -> str:
+    """Text a GitLab server sent (statuses, import_error, failed_relations), made safe
+    for messages: secrets masked and terminal control sequences removed."""
+    return sanitize(redact(str(value)))
 
 
 def _heads_and_tags(refs: dict[str, str]) -> dict[str, str]:
@@ -262,13 +269,13 @@ def _wait(
         elapsed = ctx.clock() - start
         reason = failed(status, elapsed)
         if reason:
-            raise MigrationError(f"{label} failed: {reason}")
+            raise MigrationError(f"{label} failed: {_server_text(reason)}")
         if done(status, elapsed):
             return
         if elapsed > ctx.cfg.global_config.stage_timeout:
             raise MigrationError(
                 f"{label} did not finish within {ctx.cfg.global_config.stage_timeout}s "
-                f"(last status: {status})"
+                f"(last status: {_server_text(status)})"
             )
         ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else interval)
 
@@ -394,9 +401,12 @@ def import_project(
     )
     relations = last.get("failed_relations") or []
     if relations:
-        detail = "; ".join(
-            f"{r.get('relation_name')}: {r.get('exception_class')}: {r.get('exception_message')}"
-            for r in relations[:20]
+        detail = _server_text(
+            "; ".join(
+                f"{r.get('relation_name')}: {r.get('exception_class')}: "
+                f"{r.get('exception_message')}"
+                for r in relations[:20]
+            )
         )
         raise MigrationError(
             f"import finished with {len(relations)} failed relation(s) — data was NOT fully "

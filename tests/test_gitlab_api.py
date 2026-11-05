@@ -180,6 +180,17 @@ class TestTransport:
         assert exc.value.status == 401
 
     @responses.activate
+    def test_error_body_terminal_sequences_are_stripped(self, client: GitLabClient) -> None:
+        """S10(b): an OSC/CSI payload in an error body never reaches a terminal or log."""
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        responses.get(f"{API}/user", status=403, body=f"forbidden {PAYLOAD} by policy")
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert_clean(str(exc.value))
+        assert "forbidden linkred by policy" in str(exc.value)
+
+    @responses.activate
     def test_not_found_returns_none(self, client: GitLabClient) -> None:
         responses.get(f"{API}/projects/g%2Fsub%2Fapp", status=404)
         assert client.project("g/sub/app") is None

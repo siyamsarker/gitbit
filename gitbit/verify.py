@@ -34,16 +34,26 @@ from . import git_ops
 from .exceptions import GitMirrorError
 from .fsutil import atomic_write, resolve_trusted, secure_mkdir
 from .gitlab_api import GitLabClient
+from .redact import sanitize
 
 
 @dataclass
 class Check:
-    """One verification result."""
+    """One verification result.
+
+    name and detail embed server data (titles, descriptions, ref names, git
+    output); they are passed through redact.sanitize() when the Check is
+    created, so no terminal control sequence reaches the console or a report.
+    """
 
     name: str
     ok: bool
     detail: str = ""
     severity: str = "error"  # "error" | "warning"
+
+    def __post_init__(self) -> None:
+        self.name = sanitize(self.name)
+        self.detail = sanitize(self.detail)
 
 
 @dataclass
