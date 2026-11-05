@@ -77,6 +77,10 @@ def _check_exclude_refs(patterns: list[str]) -> list[str]:
     return patterns
 
 
+# A bare ASCII hostname or IPv4 address (allowed_redirect_hosts entries).
+_BARE_HOST_RE = re.compile(r"[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?")
+
+
 def _is_http(url: str) -> bool:
     """True for a plain-text http:// URL (scheme compared case-insensitively)."""
     return urlparse(url).scheme.lower() == "http"
@@ -671,14 +675,18 @@ class GitLabServerConfig(BaseModel):
     @field_validator("allowed_redirect_hosts")
     @classmethod
     def check_redirect_hosts(cls, v: list[str]) -> list[str]:
-        """Require bare hostnames or IP addresses; store them lowercased."""
+        """Require bare ASCII hostnames or IPv4 addresses; store them lowercased.
+
+        Letters, digits, '.', '-' and '_' only: no scheme, port, brackets
+        (IPv6 literals are not supported), path, query or userinfo.
+        """
         hosts = []
         for entry in v:
             host = entry.strip().lower()
-            if not host or any(c in host for c in "/@ \t"):
+            if not _BARE_HOST_RE.fullmatch(host):
                 raise ValueError(
                     f"allowed_redirect_hosts entry {entry!r} must be a bare hostname "
-                    "(no scheme, user, path or spaces)"
+                    "(letters, digits, '.', '-', '_'; no scheme, port, brackets, user or path)"
                 )
             hosts.append(host)
         return hosts

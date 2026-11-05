@@ -282,7 +282,19 @@ class TestRedirects:
 
     @pytest.mark.parametrize(
         "address",
-        ["169.254.169.254", "127.0.0.1", "::1", "fe80::1%en0", "::ffff:127.0.0.1", "0.0.0.0"],
+        [
+            "169.254.169.254",
+            "127.0.0.1",
+            "::1",
+            "fe80::1%en0",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::127.0.0.1",  # IPv4-compatible
+            "64:ff9b::7f00:1",  # NAT64 well-known prefix -> 127.0.0.1
+            "64:ff9b::a9fe:a9fe",  # NAT64 -> 169.254.169.254
+            "2002:7f00:1::1",  # 6to4 -> 127.0.0.1
+            "2002:a9fe:a9fe::",  # 6to4 -> 169.254.169.254
+        ],
     )
     @responses.activate
     def test_allowlisted_host_resolving_to_internal_address_refused(
@@ -323,6 +335,14 @@ class TestRedirects:
         with pytest.raises(GitLabAPIError, match="loopback or link-local"):
             c.current_user()
         assert len(responses.calls) == 1
+
+    @pytest.mark.parametrize(
+        "address", ["64:ff9b::5db8:d822", "2002:5db8:d822::1", "::5db8:d822", "10.1.2.3"]
+    )
+    def test_embedded_public_or_private_ipv4_is_not_internal(self, address: str) -> None:
+        from gitbit.gitlab_api import _is_internal_address
+
+        assert _is_internal_address(address) is False
 
     @responses.activate
     def test_private_network_object_store_allowed(self, sleeps: list) -> None:

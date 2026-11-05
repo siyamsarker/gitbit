@@ -157,11 +157,25 @@ def _resolve(host: str) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _is_internal_address(address: str) -> bool:
-    """True for loopback, link-local and unspecified addresses (incl. IPv4-mapped IPv6)."""
-    ip = ipaddress.ip_address(address)
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    """True for loopback, link-local and unspecified addresses.
+
+    IPv6 addresses that embed an IPv4 address are judged by that IPv4
+    address: IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), the
+    NAT64 well-known prefix (64:ff9b::/96) and 6to4 (2002::/16).
+    """
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address):
+        value = int(ip)
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif ip in _NAT64_WELL_KNOWN or (value >> 32 == 0 and value > 1):
+            ip = ipaddress.IPv4Address(value & 0xFFFFFFFF)  # :: and ::1 judged as IPv6
     return ip.is_loopback or ip.is_link_local or ip.is_unspecified
 
 

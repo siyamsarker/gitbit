@@ -591,7 +591,20 @@ class TestMigrationConfig:
         assert cfg.gitlab.source.allowed_redirect_hosts == ["minio.internal", "10.0.0.5"]
 
     @pytest.mark.parametrize(
-        "entry", ["", "https://minio.internal", "minio.internal/x", "u@minio", "a b"]
+        "entry",
+        [
+            "",
+            "https://minio.internal",
+            "minio.internal/x",
+            "u@minio",
+            "a b",
+            "minio.internal:9000",
+            "[::1]",
+            "::1",
+            "minio.internal?x",
+            "minio.internal#x",
+            "min\u00edo.internal",
+        ],
     )
     def test_bad_allowed_redirect_host(self, tmp_path: Path, entry: str) -> None:
         from gitbit.config import load_migration_config
