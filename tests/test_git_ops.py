@@ -18,6 +18,7 @@ from gitbit.exceptions import (
 )
 from gitbit.git_ops import (
     PARTIAL_SUFFIX,
+    _remote_host,
     _run_command,
     check_disk_space,
     clone_mirror,
@@ -31,6 +32,16 @@ from gitbit.git_ops import (
     push_mirror,
 )
 from gitbit.redact import register_secret
+
+SRC = "https://gitlab.example.com/g/p.git"
+
+
+def _git_config(env: dict[str, str]) -> list[tuple[str, str]]:
+    return [
+        (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+        for i in range(int(env.get("GIT_CONFIG_COUNT", "0")))
+    ]
+
 
 # ---------------------------------------------------------------------------
 # _run_command
@@ -345,7 +356,7 @@ class TestLfs:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=False)
         mock_run = mocker.patch("subprocess.run")
         with pytest.raises(PrerequisiteError, match="git-lfs"):
-            lfs_fetch_all(str(tmp_path), env={}, timeout=120, dry_run=False)
+            lfs_fetch_all(str(tmp_path), SRC, env={}, timeout=120, dry_run=False)
         mock_run.assert_not_called()
 
     def test_push_raises_when_lfs_not_available(self, mocker, tmp_path: Path) -> None:
@@ -356,14 +367,44 @@ class TestLfs:
     def test_fetch_all_from_origin(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
         mock_run = mocker.patch("subprocess.run", return_value=_ok())
-        lfs_fetch_all(str(tmp_path), env={}, timeout=120, dry_run=False)
+        lfs_fetch_all(str(tmp_path), SRC, env={"A": "1"}, timeout=120, dry_run=False)
         assert mock_run.call_args[0][0] == ["git", "lfs", "fetch", "--all", "origin"]
+        env = mock_run.call_args.kwargs["env"]
+        assert env["A"] == "1"
+        assert _git_config(env) == [
+            ("lfs.allowincompletepush", "false"),
+            ("lfs.skipdownloaderrors", "false"),
+        ]
+
+    def test_dry_run_skips_lfsconfig_check(self, mocker, tmp_path: Path) -> None:
+        mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
+        check = mocker.patch("gitbit.git_ops.check_lfsconfig")
+        lfs_fetch_all(str(tmp_path), SRC, env={}, timeout=120, dry_run=True)
+        lfs_push_all(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=True)
+        check.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "url, host",
+        [
+            ("https://User@GitLab.Example.com:8443/g/p.git", "gitlab.example.com"),
+            ("ssh://git@gitlab.example.com:2222/g/p.git", "gitlab.example.com"),
+            ("git@GitLab.example.com:g/p.git", "gitlab.example.com"),
+            ("gitlab.example.com:g/p.git", "gitlab.example.com"),
+            ("/srv/git/p.git", None),
+            ("./relative/p.git", None),
+            ("file:///srv/git/p.git", None),
+            ("C:/repos/p.git", "c"),  # scp-like by git's rules too; never matches a real host
+        ],
+    )
+    def test_remote_host(self, url: str, host) -> None:
+        assert _remote_host(url) == host
 
     def test_push_all_to_dest(self, mocker, tmp_path: Path) -> None:
         mocker.patch("gitbit.git_ops.lfs_available", return_value=True)
         mock_run = mocker.patch("subprocess.run", return_value=_ok())
         lfs_push_all(str(tmp_path), "git@b:m/r.git", env={}, timeout=120, dry_run=False)
         assert mock_run.call_args[0][0] == ["git", "lfs", "push", "--all", "git@b:m/r.git"]
+        assert ("lfs.allowincompletepush", "false") in _git_config(mock_run.call_args.kwargs["env"])
 
     def test_lfs_available_timeout_is_false(self, mocker) -> None:
         mocker.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 10))

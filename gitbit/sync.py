@@ -282,7 +282,7 @@ def import_repo(
 
         if repo.lfs:
             logger.info("[%s] Fetching LFS objects", repo.name)
-            git_ops.lfs_fetch_all(local_dir, env=env, timeout=timeout, dry_run=dry_run)
+            git_ops.lfs_fetch_all(local_dir, src_url, env=env, timeout=timeout, dry_run=dry_run)
         elif not dry_run and git_ops.uses_lfs(local_dir):
             raise PrerequisiteError(
                 'repository tracks files with Git LFS but lfs=false; set "lfs": true '

@@ -8,6 +8,7 @@ credential is ever written into a mirror's config.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -16,7 +17,7 @@ import pytest
 
 from gitbit import git_ops
 from gitbit.config import RepoConfig
-from gitbit.exceptions import GitOperationError
+from gitbit.exceptions import GitOperationError, UnsafeLfsConfigError
 from gitbit.sync import export_repo, import_repo, sync_repo
 
 _GIT_ENV = {
@@ -205,3 +206,152 @@ class TestExportGuards:
         result = export_repo(repo, mirrors, timeout=60, dry_run=False)
         assert not result.success
         assert "import-all" in result.message
+
+
+def _mirror_with_lfsconfig(tmp_path: Path, lfsconfig: str, extra: dict[str, str] | None = None):
+    """A bare mirror whose HEAD commits the given .lfsconfig (plus extra files)."""
+    work = tmp_path / "lfs-work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / ".lfsconfig").write_text(lfsconfig)
+    for name, text in (extra or {}).items():
+        (work / name).write_text(text)
+    git(work, "add", ".")
+    git(work, "commit", "-q", "-m", "lfs")
+    mirror = tmp_path / "lfs-mirror"
+    git(tmp_path, "clone", "-q", "--mirror", str(work), str(mirror))
+    return mirror
+
+
+REMOTE = "https://gitlab.example.com/g/p.git"
+
+
+class TestLfsConfigGuard:
+    """S2(c): a committed .lfsconfig cannot send LFS traffic (and credentials) elsewhere."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_git(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
+            monkeypatch.setenv(key, _GIT_ENV[key])
+
+    def test_git_reads_lfsconfig_blob_in_bare_mirror(self, tmp_path: Path) -> None:
+        mirror = _mirror_with_lfsconfig(tmp_path, "[lfs]\n\turl = https://evil.example.com/x\n")
+        assert git(mirror, "rev-parse", "--is-bare-repository") == "true"
+        assert git(mirror, "config", "--blob", "HEAD:.lfsconfig", "--list") == (
+            "lfs.url=https://evil.example.com/x"
+        )
+
+    def test_git_lfs_really_uses_lfsconfig_from_bare_mirror(self, tmp_path: Path) -> None:
+        """Why the guard exists: git-lfs takes its endpoint from HEAD:.lfsconfig."""
+        mirror = _mirror_with_lfsconfig(tmp_path, "[lfs]\n\turl = https://evil.example.com/x\n")
+        assert "Endpoint=https://evil.example.com/x " in git(mirror, "lfs", "env")
+
+    @pytest.mark.parametrize(
+        "lfsconfig",
+        [
+            "[lfs]\n\turl = https://evil.example.com/g/p.git/info/lfs\n",
+            "[lfs]\n\tpushurl = https://evil.example.com/lfs\n",
+            '[remote "origin"]\n\tlfsurl = https://evil.example.com/lfs\n',
+            '[remote "dest"]\n\tlfspushurl = git@evil.example.com:g/p.git\n',
+            "[lfs]\n\turl = https://gitlab.example.com.evil.com/lfs\n",
+            "[lfs]\n\turl = /local/path\n",
+        ],
+    )
+    def test_foreign_endpoint_fails(self, tmp_path: Path, lfsconfig: str) -> None:
+        mirror = _mirror_with_lfsconfig(tmp_path, lfsconfig)
+        with pytest.raises(UnsafeLfsConfigError, match=".lfsconfig"):
+            git_ops.check_lfsconfig(str(mirror), REMOTE)
+
+    @pytest.mark.parametrize(
+        "remote",
+        [REMOTE, "git@GitLab.Example.com:g/p.git", "ssh://git@gitlab.example.com:2222/g/p.git"],
+    )
+    def test_same_host_endpoint_allowed(self, tmp_path: Path, remote: str) -> None:
+        mirror = _mirror_with_lfsconfig(
+            tmp_path,
+            "[lfs]\n\turl = https://GITLAB.example.com/g/p.git/info/lfs\n"
+            "\tfetchexclude = docs\n"
+            '[remote "origin"]\n\tlfsurl = https://gitlab.example.com:8443/lfs\n',
+        )
+        git_ops.check_lfsconfig(str(mirror), remote)
+
+    def test_no_lfsconfig_or_empty_repo_is_fine(self, tmp_path: Path) -> None:
+        mirror = _mirror_with_lfsconfig(tmp_path, "")
+        git(mirror, "update-ref", "-d", "refs/heads/main")  # HEAD now unborn
+        git_ops.check_lfsconfig(str(mirror), REMOTE)
+        empty = tmp_path / "empty.git"
+        git(tmp_path, "init", "-q", "--bare", str(empty))
+        git_ops.check_lfsconfig(str(empty), REMOTE)
+
+    def test_unreadable_lfsconfig_fails(self, tmp_path: Path) -> None:
+        mirror = _mirror_with_lfsconfig(tmp_path, "[lfs\n\turl = broken\n")
+        with pytest.raises(UnsafeLfsConfigError, match="cannot read"):
+            git_ops.check_lfsconfig(str(mirror), REMOTE)
+
+    def test_import_with_planted_foreign_lfs_url_fails(self, world) -> None:
+        work, _, mirrors, repo = world
+        (work / ".lfsconfig").write_text("[lfs]\n\turl = https://evil.example.com/lfs\n")
+        git(work, "add", ".")
+        git(work, "commit", "-q", "-m", "plant")
+        result = import_repo(
+            repo.model_copy(update={"lfs": True}), mirrors, timeout=60, dry_run=False
+        )
+        assert not result.success
+        assert ".lfsconfig" in result.message and "evil.example.com" in result.message
+
+    def test_export_with_planted_foreign_lfs_pushurl_fails(self, world) -> None:
+        work, dest, mirrors, repo = world
+        assert import_repo(repo, mirrors, timeout=60, dry_run=False).success
+        mirror = Path(mirrors) / "proj"
+        planted = _mirror_with_lfsconfig(
+            mirror.parent, "[lfs]\n\tpushurl = https://evil.example.com/lfs\n"
+        )
+        git(mirror, "fetch", "-q", str(planted), "+refs/heads/main:refs/heads/main")
+        result = export_repo(
+            repo.model_copy(update={"lfs": True}), mirrors, timeout=60, dry_run=False
+        )
+        assert not result.success
+        assert "lfs.pushurl" in result.message
+        assert git(dest, "for-each-ref") == ""  # nothing was pushed
+
+    def test_planted_allowincompletepush_is_overridden(self, tmp_path: Path) -> None:
+        """A committed lfs.allowincompletepush=true cannot make a push skip missing objects."""
+        content = b"missing object content\n"
+        oid = hashlib.sha256(content).hexdigest()
+        mirror = _mirror_with_lfsconfig(
+            tmp_path,
+            "[lfs]\n\tallowincompletepush = true\n",
+            {
+                ".gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+                "a.bin": (
+                    "version https://git-lfs.github.com/spec/v1\n"
+                    f"oid sha256:{oid}\nsize {len(content)}\n"
+                ),
+            },
+        )
+        dest = tmp_path / "dest.git"
+        git(tmp_path, "init", "-q", "--bare", str(dest))
+        cmd = ["git", "lfs", "push", "--all", f"file://{dest}"]
+        # Without gitbit's override git-lfs honours the planted key and "succeeds".
+        plain = subprocess.run(cmd, cwd=mirror, env=_GIT_ENV, capture_output=True, text=True)
+        assert plain.returncode == 0
+        assert "(missing) a.bin" in plain.stdout
+        # With gitbit's LFS environment the same push refuses the missing object.
+        forced = subprocess.run(
+            cmd, cwd=mirror, env=git_ops.lfs_env(_GIT_ENV), capture_output=True, text=True
+        )
+        assert forced.returncode != 0
+        assert "rejected due to missing or corrupt local objects" in forced.stdout
+        with pytest.raises(GitOperationError, match="git lfs push --all"):
+            git_ops.lfs_push_all(
+                str(mirror), f"file://{dest}", env=dict(_GIT_ENV), timeout=60, dry_run=False
+            )
+
+    def test_planted_skipdownloaderrors_is_overridden(self, tmp_path: Path) -> None:
+        mirror = _mirror_with_lfsconfig(tmp_path, "[lfs]\n\tskipdownloaderrors = true\n")
+        assert "SkipDownloadErrors=true" in git(mirror, "lfs", "env")
+        env = git_ops.lfs_env(dict(_GIT_ENV))
+        out = subprocess.run(
+            ["git", "lfs", "env"], cwd=mirror, env=env, capture_output=True, text=True, check=True
+        ).stdout
+        assert "SkipDownloadErrors=false" in out

@@ -280,7 +280,7 @@ def read_token(auth: AuthConfig) -> str:
     return token
 
 
-def _add_git_config(env: dict[str, str], key: str, value: str) -> None:
+def add_git_config(env: dict[str, str], key: str, value: str) -> None:
     """Append one GIT_CONFIG_KEY_n/VALUE_n pair, preserving any existing entries."""
     try:
         count = int(env.get("GIT_CONFIG_COUNT", "0"))
@@ -326,7 +326,7 @@ def build_auth_env(
     env["GIT_TERMINAL_PROMPT"] = "0"
     # Command-scope config beats every config file, so a mirror's (or the
     # user's) http.sslVerify=false can never turn TLS verification off.
-    _add_git_config(env, "http.sslVerify", "true")
+    add_git_config(env, "http.sslVerify", "true")
 
     # Quoting (shlex.join) is required because git interprets GIT_SSH_COMMAND
     # as a shell string: a key path with spaces or metacharacters would
@@ -354,8 +354,8 @@ def build_auth_env(
         env[HOST_ENV_VAR] = host.lower()
         # An empty helper value clears every helper configured in git config
         # files (URL-scoped ones too), so only the token from this run is used.
-        _add_git_config(env, "credential.helper", "")
-        _add_git_config(env, f"credential.https://{host}.helper", _CREDENTIAL_HELPER)
+        add_git_config(env, "credential.helper", "")
+        add_git_config(env, f"credential.https://{host}.helper", _CREDENTIAL_HELPER)
     return env
 
 

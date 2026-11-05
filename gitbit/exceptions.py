@@ -17,6 +17,8 @@ Each subclass represents a distinct failure category with different handling:
   DiskSpaceError    — Pre-flight guard triggered. Free up disk before retrying.
   PrerequisiteError — A required tool or capability is missing (git too old,
                       git-lfs not installed). NOT retried.
+  UnsafeLfsConfigError — A repository's committed .lfsconfig points Git LFS
+                      at another host. NOT retried.
   LockError         — Another gitbit run holds the mirrors directory lock.
   GitLabAPIError    — A GitLab REST API call failed or returned bad data.
   MigrationError    — A GitLab project migration step failed a safety check.
@@ -29,6 +31,7 @@ Exception hierarchy:
     ├── DiskSpaceError
     ├── PrerequisiteError
     ├── RemoteRejectedError
+    ├── UnsafeLfsConfigError
     ├── LockError
     ├── GitLabAPIError
     └── MigrationError
@@ -126,6 +129,19 @@ class RemoteRejectedError(GitMirrorError):
 
     Never retried: the server's answer does not change between attempts.
     The message lists every rejected ref with the reason git reported.
+    """
+
+
+class UnsafeLfsConfigError(GitMirrorError):
+    """Raised when a repository's .lfsconfig would send Git LFS traffic to another host.
+
+    git-lfs reads lfs.url, lfs.pushurl and remote.<name>.lfsurl from the
+    .lfsconfig file committed at HEAD (also in a bare mirror), so anyone who
+    can push to the source could redirect LFS downloads/uploads — and the
+    credentials sent with them — to a server of their choice. gitbit refuses
+    to run LFS commands until the file is fixed or removed.
+
+    Never retried: the committed file does not change between attempts.
     """
 
 

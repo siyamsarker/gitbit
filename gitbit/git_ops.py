@@ -41,6 +41,19 @@ Reliability guarantees
   Disk space pre-flight
       check_disk_space() is called before git clone --mirror.
 
+Git LFS safety
+--------------
+  git-lfs reads part of its configuration from the .lfsconfig file committed
+  at HEAD — also in a bare mirror (proven in tests/test_git_integration.py).
+  Anyone able to push to the source could therefore point lfs.url,
+  lfs.pushurl or remote.<name>.lfsurl at their own server, and LFS objects
+  plus the credentials sent with them would go there. Before every LFS
+  command, check_lfsconfig() fails with UnsafeLfsConfigError if one of those
+  keys names a host other than the remote's. Every LFS command also runs with
+  lfs.allowincompletepush=false and lfs.skipdownloaderrors=false forced via
+  GIT_CONFIG_* (command scope beats .lfsconfig), so a committed file cannot
+  make a push or fetch silently skip missing objects.
+
 Public API (called by sync.py / verify.py)
 -------------------------------------------
   ensure_git_version() — require git >= MIN_GIT_VERSION
@@ -48,6 +61,8 @@ Public API (called by sync.py / verify.py)
   fetch_mirror()       — git fetch --prune origin '+refs/*:refs/*'
   push_mirror()        — git push --prune '+refs/*:refs/*' minus excluded refs
   ensure_lfs()         — require git-lfs
+  check_lfsconfig()    — refuse a committed .lfsconfig pointing at another host
+  lfs_env()            — environment with LFS safety settings forced
   lfs_fetch_all()      — git lfs fetch --all origin
   lfs_push_all()       — git lfs push --all <dest>
   uses_lfs()           — detect LFS filters at branch/tag tips
@@ -67,7 +82,8 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Sequence, TypeVar
+from typing import Any, Callable, Optional, Sequence, TypeVar
+from urllib.parse import urlsplit
 
 from tenacity import (
     Retrying,
@@ -78,6 +94,7 @@ from tenacity import (
     wait_random,
 )
 
+from .auth import add_git_config
 from .config import DEFAULT_EXCLUDED_REFS
 from .exceptions import (
     AuthError,
@@ -85,6 +102,7 @@ from .exceptions import (
     GitOperationError,
     PrerequisiteError,
     RemoteRejectedError,
+    UnsafeLfsConfigError,
 )
 from .redact import redact
 
@@ -130,6 +148,19 @@ _REJECTION_PATTERNS = (
     "protected branch",
     "lfs objects are missing",
 )
+
+# .lfsconfig keys that choose where git-lfs sends LFS traffic (git-lfs-config(5)).
+# `git config --list` prints section and variable names lowercased.
+_LFS_ENDPOINT_KEY_RE = re.compile(r"^(lfs\.(url|pushurl)|remote\..+\.(lfsurl|lfspushurl))$")
+
+# Forced for every LFS command (see "Git LFS safety" above).
+_LFS_SAFETY_CONFIG = (
+    ("lfs.allowincompletepush", "false"),
+    ("lfs.skipdownloaderrors", "false"),
+)
+
+# scp-like git remote: [user@]host:path, with no slash before the colon.
+_SCP_LIKE_RE = re.compile(r"^(?:[^@/]+@)?([^/:]+):")
 
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
 
@@ -483,8 +514,86 @@ def push_mirror(
     )
 
 
+def _remote_host(url: str) -> Optional[str]:
+    """Return the lowercased hostname of a git remote URL, or None for a local path.
+
+    Handles scheme URLs (https://, ssh://, file://) and scp-like
+    '[user@]host:path' remotes, using git's rule that a colon before the first
+    slash means scp-like.
+    """
+    if "://" in url:
+        return urlsplit(url).hostname or None
+    m = _SCP_LIKE_RE.match(url)
+    return m.group(1).lower() if m else None
+
+
+def check_lfsconfig(local_dir: str, remote_url: str) -> None:
+    """Refuse a committed .lfsconfig that sends LFS traffic to another host.
+
+    Reads HEAD:.lfsconfig (git config --blob, works in a bare mirror) and
+    compares the host of lfs.url, lfs.pushurl and remote.*.lfsurl /
+    remote.*.lfspushurl with the remote's host. Only the hostname is compared
+    (case-insensitively): an SSH remote legitimately uses an https:// LFS
+    endpoint on the same host, possibly on another port.
+
+    Args:
+        local_dir:  The local bare mirror.
+        remote_url: URL of the remote the LFS command talks to.
+
+    Raises:
+        UnsafeLfsConfigError: If an endpoint names another host (or none,
+                              e.g. a local path, for a remote that has one),
+                              or the file cannot be parsed.
+    """
+    found = _run_command(
+        ["git", "rev-parse", "--verify", "--quiet", "HEAD:.lfsconfig"],
+        cwd=local_dir,
+        timeout=60,
+        check=False,
+    )
+    if found.returncode != 0:
+        return  # no .lfsconfig at HEAD (or HEAD is unborn): git-lfs reads nothing
+    listed = _run_command(
+        ["git", "config", "--blob", "HEAD:.lfsconfig", "--list", "-z"],
+        cwd=local_dir,
+        timeout=60,
+        check=False,
+    )
+    if listed.returncode != 0:
+        raise UnsafeLfsConfigError(
+            f"cannot read the repository's .lfsconfig: {redact(listed.stderr.strip())}"
+        )
+    expected = _remote_host(remote_url)
+    for entry in listed.stdout.split("\0"):
+        key, _, value = entry.partition("\n")
+        if not _LFS_ENDPOINT_KEY_RE.match(key):
+            continue
+        host = _remote_host(value.strip())
+        if host != expected:
+            # Only the key and host are shown: the value may embed credentials.
+            raise UnsafeLfsConfigError(
+                f"the repository's .lfsconfig (at HEAD) sets {key} to host "
+                f"'{host or 'none (local path)'}', but the remote's host is "
+                f"'{expected or 'none (local path)'}'; Git LFS objects and credentials would "
+                "go to another server. Fix or remove .lfsconfig in the source repository"
+            )
+
+
+def lfs_env(env: dict[str, str]) -> dict[str, str]:
+    """Return a copy of env with the LFS safety settings forced via GIT_CONFIG_*.
+
+    lfs.allowincompletepush=false and lfs.skipdownloaderrors=false take
+    precedence over a committed .lfsconfig (and every git config file).
+    """
+    forced = dict(env)
+    for key, value in _LFS_SAFETY_CONFIG:
+        add_git_config(forced, key, value)
+    return forced
+
+
 def lfs_fetch_all(
     local_dir: str,
+    src_url: str,
     *,
     env: dict[str, str],
     timeout: int,
@@ -492,19 +601,30 @@ def lfs_fetch_all(
 ) -> None:
     """Download every Git LFS object referenced by any ref from the source.
 
-    Runs from within the mirror directory:
+    Runs from within the mirror directory, after check_lfsconfig():
         git lfs fetch --all origin
 
+    Args:
+        local_dir: The local bare mirror.
+        src_url:   The source URL (remote 'origin'); .lfsconfig endpoints must
+                   be on its host.
+        env:       Environment for git (LFS safety settings are added).
+        timeout:   Seconds allowed for the command.
+        dry_run:   Log instead of running (the .lfsconfig check is skipped).
+
     Raises:
-        PrerequisiteError: If git-lfs is not installed.
-        AuthError:         If git reports an authentication failure.
-        GitOperationError: If the LFS fetch fails after all retry attempts.
+        PrerequisiteError:    If git-lfs is not installed.
+        UnsafeLfsConfigError: If .lfsconfig points LFS at another host.
+        AuthError:            If git reports an authentication failure.
+        GitOperationError:    If the LFS fetch fails after all retry attempts.
     """
     ensure_lfs()
+    if not dry_run:
+        check_lfsconfig(local_dir, src_url)
     _retryable_run(
         ["git", "lfs", "fetch", "--all", "origin"],
         cwd=local_dir,
-        env=env,
+        env=lfs_env(env),
         timeout=timeout,
         dry_run=dry_run,
     )
@@ -520,22 +640,26 @@ def lfs_push_all(
 ) -> None:
     """Upload every Git LFS object in the local mirror to the destination.
 
-    Runs from within the mirror directory:
+    Runs from within the mirror directory, after check_lfsconfig():
         git lfs push --all <dest_url>
 
     Must run BEFORE push_mirror(): GitLab rejects a ref push that references
     LFS objects the server does not have yet ("LFS objects are missing").
 
     Raises:
-        PrerequisiteError: If git-lfs is not installed.
-        AuthError:         If git reports an authentication failure.
-        GitOperationError: If the LFS push fails after all retry attempts.
+        PrerequisiteError:    If git-lfs is not installed.
+        UnsafeLfsConfigError: If .lfsconfig points LFS at another host.
+        AuthError:            If git reports an authentication failure.
+        GitOperationError:    If the LFS push fails after all retry attempts
+                              (including objects missing locally).
     """
     ensure_lfs()
+    if not dry_run:
+        check_lfsconfig(local_dir, dest_url)
     _retryable_run(
         ["git", "lfs", "push", "--all", dest_url],
         cwd=local_dir,
-        env=env,
+        env=lfs_env(env),
         timeout=timeout,
         dry_run=dry_run,
     )
