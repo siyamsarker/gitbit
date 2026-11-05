@@ -67,10 +67,11 @@ from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterable, Iterator, Optional
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urljoin
 
 import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder
+from urllib3.util import parse_url
 
 from .exceptions import GitLabAPIError
 from .redact import redact, register_secret
@@ -91,15 +92,56 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _Origin = tuple[str, str, int]
 
 
+# A Location that contains any of these is refused before parsing: parsers
+# disagree about backslashes (urllib.parse treats '\\' as part of userinfo,
+# urllib3 as a path separator), and whitespace, control and non-ASCII
+# characters are not valid in a URL (RFC 3986) and are normalised differently.
+_UNSAFE_LOCATION_RE = re.compile(r"[\\\x00-\x20\x7f-\U0010ffff]")
+
+
 def _origin(url: str) -> _Origin:
-    """Return the (scheme, lowercase host, port) origin of a URL; default ports filled in.
+    """Return the (scheme, lowercase host, port) origin of a PREPARED URL.
+
+    Uses urllib3's parser — the one that decides where requests connects — so
+    the origin can never differ from the host the request actually goes to.
+    IPv6 brackets are removed and default ports filled in.
 
     Raises:
-        ValueError: If the URL's port is not a valid number.
+        ValueError: If urllib3 cannot parse the URL (LocationParseError is a
+                    ValueError).
     """
-    parts = urlsplit(url)
-    scheme = parts.scheme.lower()
-    return scheme, (parts.hostname or ""), parts.port or _DEFAULT_PORTS.get(scheme, 0)
+    u = parse_url(url)
+    scheme = (u.scheme or "").lower()
+    host = (u.host or "").strip("[]").lower()
+    return scheme, host, u.port or _DEFAULT_PORTS.get(scheme, 0)
+
+
+def _prepared(url: str) -> str:
+    """Return the URL exactly as requests will send it (requests' own normalisation)."""
+    return str(requests.Request("GET", url).prepare().url)
+
+
+def _redirect_target(current_url: str, location: str) -> tuple[str, _Origin]:
+    """Resolve a redirect Location to (URL to send, its origin).
+
+    The Location is joined to the current URL, prepared by requests, and the
+    origin is derived from urllib3's parse of that prepared URL, which is then
+    sent unchanged — origin checks and the connection use the same parser.
+
+    Raises:
+        GitLabAPIError: If the Location contains a backslash, whitespace,
+                        control or non-ASCII characters, or cannot be parsed.
+    """
+    if _UNSAFE_LOCATION_RE.search(location):
+        raise GitLabAPIError(
+            "refusing unsafe redirect location (backslash, whitespace, control or non-ASCII "
+            "characters)"
+        )
+    try:
+        prepared = _prepared(urljoin(current_url, location))
+        return prepared, _origin(prepared)
+    except (ValueError, requests.RequestException) as e:
+        raise GitLabAPIError(f"invalid redirect location: {e}") from e
 
 
 def _resolve(host: str) -> list[str]:
@@ -186,7 +228,7 @@ class GitLabClient:
         register_secret(token)
         self.base_url = base_url.rstrip("/")
         self.api = f"{self.base_url}/api/v4"
-        self._origin = _origin(self.base_url)
+        self._origin = _origin(_prepared(self.base_url))
         self._redirect_hosts = frozenset(h.lower() for h in allowed_redirect_hosts)
         self._resolver = resolver
         self.timeout = timeout
@@ -301,41 +343,49 @@ class GitLabClient:
             requests.RequestException: On network errors (retried by the caller).
         """
         left_origin = False  # becomes True for good once a hop leaves the server
+        current = self._origin  # url is always under self.api on the first hop
         for hop in range(_MAX_REDIRECTS + 1):
-            current = _origin(url)
             send_headers: dict[str, Optional[str]] = dict(headers or {})
             if left_origin:
                 # requests drops headers whose merged value is None, which
                 # removes the session-level PRIVATE-TOKEN for this request.
                 send_headers["PRIVATE-TOKEN"] = None
-            resp = self._session.request(
-                method,
-                url,
-                params=params,
-                data=data,
-                headers=send_headers,
-                stream=stream,
-                timeout=self.timeout,
-                verify=self._verify,
-                allow_redirects=False,
-            )
+            try:
+                resp = self._session.request(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    headers=send_headers,
+                    stream=stream,
+                    timeout=self.timeout,
+                    verify=self._verify,
+                    allow_redirects=False,
+                )
+            except requests.RequestException:
+                raise  # network errors: retried by the caller
+            except ValueError as e:
+                # Even with allow_redirects=False, Session.send pre-parses the
+                # next redirect with urllib, which raises on e.g. 'http://[x]/'.
+                raise GitLabAPIError(
+                    redact(f"{label}: invalid redirect location or URL: {e}")
+                ) from e
             location = resp.headers.get("Location")
             if resp.status_code not in _REDIRECT_STATUSES or not location:
                 return resp
             resp.close()  # release the connection of a streamed redirect response
             if hop == _MAX_REDIRECTS:
                 raise GitLabAPIError(f"{label}: too many redirects (more than {_MAX_REDIRECTS})")
-            target_url = urljoin(resp.url or url, location)
             try:
-                target = _origin(target_url)
-            except ValueError as e:
-                raise GitLabAPIError(f"{label}: invalid redirect location") from e
+                target_url, target = _redirect_target(resp.url or url, location)
+            except GitLabAPIError as e:
+                raise GitLabAPIError(f"{label}: {e}") from e
             self._check_redirect(label, method, resp.status_code, current, target, left_origin)
             logger.debug("%s: following HTTP %s redirect to %s", label, resp.status_code, target)
             left_origin = left_origin or target != self._origin
             if method != "GET" and body_factory is not None:
                 data, headers = body_factory()
-            url, params = target_url, None
+            url, params, current = target_url, None, target
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _check_redirect(
@@ -451,15 +501,17 @@ class GitLabClient:
         if not value:
             return None
         value = value.strip()
-        if value.isdigit():
-            return int(value)
         try:
+            # isascii(): str.isdigit() also accepts e.g. '²', which int() rejects.
+            if value.isascii() and value.isdigit():
+                # A huge number is just "longer than the cap"; never int() it.
+                return int(value) if len(value) <= 9 else _MAX_RETRY_AFTER + 1
             when = parsedate_to_datetime(value)
-        except (TypeError, ValueError):
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)  # HTTP-dates are always GMT
+            return max(0, math.ceil(when.timestamp() - self._clock()))
+        except (TypeError, ValueError, OverflowError):
             return None
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)  # HTTP-dates are always GMT
-        return max(0, math.ceil(when.timestamp() - self._clock()))
 
     def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         """GET a JSON resource."""

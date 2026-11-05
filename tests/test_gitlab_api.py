@@ -1,9 +1,13 @@
-"""Tests for gitbit.gitlab_api (HTTP mocked with `responses`)."""
+"""Tests for gitbit.gitlab_api (HTTP mocked with `responses`, plus real local servers)."""
 
 from __future__ import annotations
 
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable, Iterator
 
 import pytest
 import requests
@@ -107,6 +111,8 @@ class TestTransport:
             ("Thu, 01 Jan 1970 00:00:10 GMT", 0),  # already in the past
             ("300", 300),  # exactly the cap
             ("soon", 2),  # unparseable: exponential backoff
+            ("\u00b2", 2),  # superscript two: str.isdigit() but not an ASCII number
+            ("\u0661\u0662", 2),  # Arabic-Indic digits
         ],
     )
     @responses.activate
@@ -117,7 +123,7 @@ class TestTransport:
         c.current_user()
         assert sleeps == [expected]
 
-    @pytest.mark.parametrize("retry_after", ["301", "Thu, 01 Jan 1970 00:06:01 GMT"])
+    @pytest.mark.parametrize("retry_after", ["301", "Thu, 01 Jan 1970 00:06:01 GMT", "9" * 4000])
     @responses.activate
     def test_retry_after_above_cap_fails_instead_of_sleeping(
         self, sleeps: list, retry_after: str
@@ -461,6 +467,148 @@ class TestRedirects:
         with pytest.raises(GitLabAPIError, match="would turn POST into GET"):
             client.schedule_export(5)
         assert len(responses.calls) == 1
+
+
+@contextmanager
+def http_server(respond: Callable[[BaseHTTPRequestHandler], None]) -> Iterator[tuple[int, list]]:
+    """Run a real HTTP server on 127.0.0.1; yield (port, [(path, PRIVATE-TOKEN), ...])."""
+    seen: list = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, self.headers.get("PRIVATE-TOKEN")))
+            respond(self)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_port, seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _json_ok(h: BaseHTTPRequestHandler) -> None:
+    h.send_response(200)
+    h.send_header("Content-Type", "application/json")
+    h.send_header("Content-Length", "2")
+    h.end_headers()
+    h.wfile.write(b"{}")
+
+
+class TestRedirectParserConsistency:
+    """D1: origin decisions use the parser that decides where requests connects."""
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "http://127.0.0.1:{evil}\\@localhost:{origin}/x",
+            "//127.0.0.1:{evil}\\@localhost:{origin}/x",
+        ],
+    )
+    def test_backslash_userinfo_never_reaches_second_server(self, location: str) -> None:
+        """Real servers: python's urlsplit sees 'localhost', urllib3 connects to the other."""
+        with http_server(_json_ok) as (evil, evil_seen):
+            target = location.format(evil=evil, origin="{origin}")
+
+            def redirect(h: BaseHTTPRequestHandler) -> None:
+                h.send_response(302)
+                h.send_header("Location", target.format(origin=h.server.server_port))
+                h.send_header("Content-Length", "0")
+                h.end_headers()
+
+            with http_server(redirect) as (origin, origin_seen):
+                client = GitLabClient(f"http://localhost:{origin}", "glpat-real-secret")
+                with pytest.raises(GitLabAPIError, match="unsafe redirect location"):
+                    client.get("/projects")
+        assert origin_seen and origin_seen[0][1] == "glpat-real-secret"
+        assert evil_seen == []  # the second server was never contacted at all
+
+    def test_real_same_origin_redirect_still_works(self) -> None:
+        def respond(h: BaseHTTPRequestHandler) -> None:
+            if h.path.startswith("/api/v4/projects"):
+                h.send_response(301)
+                h.send_header("Location", "/api/v4/moved")
+                h.send_header("Content-Length", "0")
+                h.end_headers()
+            else:
+                _json_ok(h)
+
+        with http_server(respond) as (port, seen):
+            assert (
+                GitLabClient(f"http://localhost:{port}", "glpat-real-secret").get("/projects") == {}
+            )
+        assert seen == [
+            ("/api/v4/projects", "glpat-real-secret"),
+            ("/api/v4/moved", "glpat-real-secret"),
+        ]
+
+    # Candidates from the review (exp_diff.py), relative to the API URL.
+    CANDIDATES = [
+        "https://evil.com\\@gl.example.com/",
+        "https://evil.com\t@gl.example.com/",
+        "https://evil.com%5C@gl.example.com/",
+        "https:evil.com",
+        "https:/evil.com",
+        "//evil.com\\@gl.example.com/",
+        "\\\\evil.com",
+        "/\\evil.com",
+        "https://evil.com#@gl.example.com/",
+        "https://evil.com?@gl.example.com/",
+        "https://gl.example.com\\.evil.com/",
+        "https://evil.com;@gl.example.com/",
+        " https://evil.com/",
+        "https://evil.com\r@gl.example.com/",
+        "HTTPS://GL.EXAMPLE.COM:443/x",
+        "https://gl.example.com./x",
+        "https://evil.com\u3002@gl.example.com/",
+        "https://evil.com\uff3c@gl.example.com/",
+        "https://[::1]\\@gl.example.com/",
+        "http://[not-an-ip]/x",
+    ]
+
+    @pytest.mark.parametrize("location", CANDIDATES)
+    def test_origin_matches_where_requests_connects(self, location: str) -> None:
+        from urllib3.util import parse_url
+
+        from gitbit.gitlab_api import _redirect_target
+
+        try:
+            prepared, origin = _redirect_target(f"{API}/projects", location)
+        except GitLabAPIError:
+            return  # refused: nothing is sent
+        u = parse_url(requests.Request("GET", prepared).prepare().url)
+        assert requests.Request("GET", prepared).prepare().url == prepared  # sent as-is
+        assert origin[1] == (u.host or "").strip("[]").lower()
+        assert origin[2] == (u.port or {"http": 80, "https": 443}[u.scheme])
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "https://evil.com\\@gl.example.com/",
+            "/\\evil.com",
+            "https://evil.com\t@x/",
+            "https://evil.com\u3002@gl.example.com/",
+            " https://evil.com/",
+            "/x\x7f",
+        ],
+    )
+    def test_backslash_control_and_non_ascii_locations_refused(self, location: str) -> None:
+        from gitbit.gitlab_api import _redirect_target
+
+        with pytest.raises(GitLabAPIError, match="unsafe redirect location"):
+            _redirect_target(f"{API}/projects", location)
+
+    @responses.activate
+    def test_unparseable_location_is_api_error(self, client: GitLabClient) -> None:
+        """D3: a malformed Location surfaces as GitLabAPIError, never a raw ValueError."""
+        responses.get(f"{API}/user", status=302, headers={"Location": "http://[not-an-ip]/x"})
+        with pytest.raises(GitLabAPIError, match="invalid redirect location"):
+            client.current_user()
 
 
 class TestPagination:
