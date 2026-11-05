@@ -56,11 +56,24 @@ No writing through symbolic links
   The *at() calls (Python's dir_fd= arguments) exist on Linux and macOS
   (POSIX.1-2008). Where Python reports them missing (_DIR_FD_SUPPORTED),
   secure_mkdir and atomic_write refuse to run instead of falling back to
-  path-based calls. Components ABOVE the deepest existing directory are
-  resolved by the kernel as usual, so a link there (a data disk mounted via
-  a link) keeps working; but the deepest existing component itself must not
-  be a link: on macOS, /tmp/new is refused (/tmp is a link) — use
-  /private/tmp/new, or create the directory first.
+  path-based calls. Both refuse '..' components: after a link, '..' means
+  something else to the kernel than to a lexical normalisation.
+
+Trusted symbolic links in configured paths (resolve_trusted)
+------------------------------------------------------------
+  Users legitimately reach their data through links ($HOME -> /data/home,
+  /tmp -> /private/tmp on macOS, a mirrors disk mounted via a link). Every
+  configured or user-supplied path is therefore canonicalised ONCE, when it
+  is loaded, by resolve_trusted(), and only the resulting link-free path is
+  used from then on (secure_mkdir, git, rename), so the path that was
+  checked is the path that is used. A link is followed only when
+    - it is owned by the current user or root, and
+    - the directory containing it is not group/world-writable, or has the
+      sticky bit (modelled on Linux fs.protected_symlinks: in a sticky
+      directory others cannot replace a link they do not own).
+  Anything else raises UnsafePathError. '..' is applied to the physical
+  directory reached so far (after following links), never lexically.
+  Components that do not exist yet are allowed: they are created later.
 """
 
 from __future__ import annotations
@@ -82,6 +95,9 @@ StrPath = Union[str, "os.PathLike[str]"]
 # errno values open(2) reports for O_NOFOLLOW on a symbolic link.
 _NOFOLLOW_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK})
 
+# Maximum number of links resolve_trusted follows (Linux MAXSYMLINKS is 40).
+_MAX_LINKS = 40
+
 # Flags for opening a directory gitbit is about to use.
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -102,6 +118,100 @@ def _require_dir_fd() -> None:
         raise UnsafePathError(
             "This platform's Python lacks dir_fd support (openat/mkdirat/renameat); "
             "gitbit cannot create its files without following symbolic links here"
+        )
+
+
+def _lstat_path(path: str) -> os.stat_result:
+    """os.lstat, kept separate so tests can simulate files owned by other users."""
+    return os.lstat(path)
+
+
+def _shared(mode: int) -> bool:
+    """Group/world-writable without the sticky bit: others can replace entries."""
+    return bool(mode & 0o022) and not mode & stat.S_ISVTX
+
+
+def resolve_trusted(path: StrPath) -> str:
+    """Canonicalise a configured path, following only trusted symbolic links.
+
+    Walks `path` from the root one component at a time (see the module
+    docstring for the rule a link must satisfy). '..' goes to the physical
+    parent of the directory reached so far. Missing trailing components are
+    kept as given.
+
+    Args:
+        path: Absolute, or relative to the current directory. '~' and $VARS
+              must already be expanded.
+
+    Returns:
+        An absolute path without symbolic links, '.' or '..' components in
+        its existing part.
+
+    Raises:
+        UnsafePathError: If a link is untrusted, links loop (more than 40),
+                         or an existing component is not a directory.
+        OSError:         If a component cannot be examined (permission denied).
+    """
+    pending = os.fspath(path).split("/")
+    if not os.path.isabs(os.fspath(path)):
+        pending = os.getcwd().split("/") + pending
+    pending.reverse()  # a stack: the next component is pending[-1]
+    resolved = "/"
+    missing = False
+    links = 0
+    while pending:
+        name = pending.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            resolved = os.path.dirname(resolved)  # physical: `resolved` has no links
+            missing = False  # look again: the parent may exist (and hold links)
+            continue
+        candidate = os.path.join(resolved, name)
+        if missing:
+            resolved = candidate
+            continue
+        try:
+            st = _lstat_path(candidate)
+        except FileNotFoundError:
+            missing = True  # everything from here on is created by gitbit later
+            resolved = candidate
+            continue
+        # (A non-directory is refused below before anything is looked up in it.)
+        if stat.S_ISLNK(st.st_mode):
+            links += 1
+            if links > _MAX_LINKS:
+                raise UnsafePathError(
+                    f"Refusing to use {os.fspath(path)}: too many symbolic links (loop?)"
+                )
+            if st.st_uid not in (os.geteuid(), 0):
+                raise UnsafePathError(
+                    f"Refusing to follow symbolic link {candidate}: it is owned by uid "
+                    f"{st.st_uid}, neither the current user nor root; configure the real path"
+                )
+            parent_mode = _lstat_path(resolved).st_mode
+            if _shared(parent_mode):
+                raise UnsafePathError(
+                    f"Refusing to follow symbolic link {candidate}: {resolved} is writable by "
+                    "other users and has no sticky bit, so the link may have been replaced; "
+                    "configure the real path"
+                )
+            target = os.readlink(candidate)
+            if os.path.isabs(target):
+                resolved = "/"
+            pending.extend(reversed(target.split("/")))
+            continue
+        if not stat.S_ISDIR(st.st_mode) and pending:
+            raise UnsafePathError(f"Refusing to use {candidate}: it is not a directory")
+        resolved = candidate
+    return resolved
+
+
+def _reject_dot_dot(path: str) -> None:
+    if ".." in path.split("/"):
+        raise UnsafePathError(
+            f"Refusing to use {path}: it contains '..'; pass a path resolved with "
+            "resolve_trusted()"
         )
 
 
@@ -155,9 +265,10 @@ def _check_dir(fd: int, shown: str, *, ours: bool, private: bool = False) -> Non
         ours:    gitbit stores data in it (the final directory, a directory it
                  created, the parent of a file it writes): it must be owned by
                  the current user and not group/world-writable. Otherwise it
-                 is an existing ancestor and must be owned by the user or root.
-        private: Tighten an owned directory to 0700 first (gitbit's own
-                 directories, never user-configured ones).
+                 is the existing ancestor gitbit creates into: owned by the
+                 user or root, and not writable by others unless sticky.
+        private: Remove group/other permissions of an owned directory first
+                 (directories gitbit owns, never user-configured ones).
 
     Raises:
         UnsafePathError: If a check fails.
@@ -170,6 +281,11 @@ def _check_dir(fd: int, shown: str, *, ours: bool, private: bool = False) -> Non
                 f"Refusing to use {shown}: it is owned neither by the current user nor by "
                 f"root (owner uid {st.st_uid}), so its owner could replace what gitbit creates"
             )
+        if _shared(st.st_mode):
+            raise UnsafePathError(
+                f"Refusing to create a directory in {shown}: it is writable by other users "
+                "and has no sticky bit, so they could replace what gitbit creates there"
+            )
         return
     if st.st_uid != uid:
         raise UnsafePathError(
@@ -178,7 +294,7 @@ def _check_dir(fd: int, shown: str, *, ours: bool, private: bool = False) -> Non
         )
     mode = stat.S_IMODE(st.st_mode)
     if private and mode & 0o077:
-        os.fchmod(fd, 0o700)
+        os.fchmod(fd, mode & ~0o077)  # chmod go-rwx; ownership was checked above
     elif mode & 0o022:
         raise UnsafePathError(
             f"Refusing to use {shown}: it is group/world-writable (mode {mode:o}), so other "
@@ -211,6 +327,7 @@ def secure_mkdir(path: StrPath, *, private: bool = False) -> str:
                          the platform lacks dir_fd support.
     """
     _require_dir_fd()
+    _reject_dot_dot(os.fspath(path))
     target = os.path.abspath(path)
     base, missing = target, []
     while not os.path.lexists(base):  # lexists: a dangling link counts as present
@@ -293,6 +410,9 @@ def atomic_write(path: StrPath, data: Union[bytes, str]) -> None:
         OSError:         If writing fails; the temporary file is removed.
     """
     _require_dir_fd()
+    _reject_dot_dot(os.fspath(path))
+    if os.fspath(path).endswith("/"):
+        raise UnsafePathError(f"Refusing to write {os.fspath(path)}: not a file path")
     target = os.path.abspath(path)
     parent, name = os.path.split(target)
     payload = data.encode("utf-8") if isinstance(data, str) else data
@@ -303,6 +423,9 @@ def atomic_write(path: StrPath, data: Union[bytes, str]) -> None:
             raise UnsafePathError(
                 f"Refusing to write {target}: it is a symbolic link; remove it and re-run"
             )
+        with contextlib.suppress(FileNotFoundError):
+            if stat.S_ISDIR(_lstat(name, pfd).st_mode):
+                raise UnsafePathError(f"Refusing to write {target}: it is a directory")
         tmp = f".{name}.{secrets.token_hex(8)}"
         fd = os.open(
             tmp,

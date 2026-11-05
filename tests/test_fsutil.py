@@ -68,13 +68,42 @@ class TestSecureMkdir:
         assert _mode(d) == mode  # reported, never changed
         assert list(d.iterdir()) == []
 
-    def test_writable_ancestor_not_created_by_gitbit_is_accepted(self, tmp_path: Path) -> None:
-        # Like /tmp (sticky, world-writable): only the part gitbit creates must be private.
+    def test_sticky_writable_ancestor_not_created_by_gitbit_is_accepted(
+        self, tmp_path: Path
+    ) -> None:
+        # Like /tmp (sticky, world-writable): others cannot rename or delete
+        # what gitbit creates there; only the part gitbit creates must be private.
         shared = tmp_path / "shared"
         shared.mkdir()
         shared.chmod(0o1777)
         fsutil.secure_mkdir(shared / "mine" / "mirrors")
         assert _mode(shared / "mine") == _mode(shared / "mine" / "mirrors") == 0o700
+
+    @pytest.mark.parametrize("mode", [0o777, 0o775, 0o757])
+    def test_new_directory_in_shared_non_sticky_ancestor_refused(
+        self, tmp_path: Path, mode: int
+    ) -> None:
+        # Without the sticky bit other users could rename gitbit's new
+        # directory away and put their own in its place.
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        shared.chmod(mode)
+        with pytest.raises(UnsafePathError, match=r"writable by other users.*sticky"):
+            fsutil.secure_mkdir(shared / "mine")
+        assert list(shared.iterdir()) == []
+
+    @pytest.mark.parametrize("path", ["a/../b", "a/b/..", "../x"])
+    def test_dot_dot_components_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        # '..' after a link means something else to the kernel than to a
+        # lexical normalisation; callers pass resolve_trusted() output.
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(UnsafePathError, match=r"'\.\.'"):
+            fsutil.secure_mkdir(path)
+        with pytest.raises(UnsafePathError, match=r"'\.\.'"):
+            fsutil.atomic_write(path + "/f", "x")
+        assert list(tmp_path.iterdir()) == []
 
     def test_private_tightens_existing_directory(self, tmp_path: Path) -> None:
         d = tmp_path / "home-gitbit"
@@ -417,6 +446,14 @@ class TestAtomicWrite:
             fsutil.atomic_write(tmp_path / "r.json", "x")
         assert list(tmp_path.iterdir()) == []
 
+    def test_directory_path_refused(self, tmp_path: Path) -> None:
+        (tmp_path / "adir").mkdir()
+        with pytest.raises(UnsafePathError, match="is a directory"):
+            fsutil.atomic_write(tmp_path / "adir", "x")
+        with pytest.raises(UnsafePathError, match="not a file path"):
+            fsutil.atomic_write(str(tmp_path / "real") + "/", "x")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["adir"]
+
     def test_failed_replace_removes_temp_file(self, tmp_path: Path, mocker) -> None:
         mocker.patch("gitbit.fsutil.os.replace", side_effect=OSError("disk full"))
         with pytest.raises(OSError, match="disk full"):
@@ -443,6 +480,158 @@ class TestAtomicWrite:
             fsutil.atomic_write(tmp_path / "f", "x")
         assert victim.read_text() == "original"
         assert not (tmp_path / "f").exists()
+
+
+def _fake_lstat(mocker, overrides: dict[str, dict[int, int]]) -> None:
+    """Make fsutil see other owners/modes for some paths (creating them needs root)."""
+    real = fsutil._lstat_path
+
+    def lstat(path: str) -> os.stat_result:
+        st = real(path)
+        fields = overrides.get(str(path))
+        if not fields:
+            return st
+        values = list(st)
+        for index, value in fields.items():
+            values[index] = value
+        return os.stat_result(values)
+
+    mocker.patch("gitbit.fsutil._lstat_path", side_effect=lstat)
+
+
+class TestResolveTrusted:
+    def test_plain_path_unchanged(self, tmp_path: Path) -> None:
+        assert fsutil.resolve_trusted(tmp_path) == str(tmp_path)
+
+    def test_missing_trailing_components_allowed(self, tmp_path: Path) -> None:
+        assert fsutil.resolve_trusted(tmp_path / "a" / "b") == str(tmp_path / "a" / "b")
+        assert fsutil.resolve_trusted(str(tmp_path / "a" / "b") + "/") == str(tmp_path / "a" / "b")
+
+    def test_relative_path_and_dot(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        assert fsutil.resolve_trusted("./x/./y") == str(tmp_path / "x" / "y")
+
+    def test_own_link_in_private_directory_is_followed(self, tmp_path: Path) -> None:
+        (tmp_path / "real").mkdir()
+        (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+        (tmp_path / "rel").symlink_to("real", target_is_directory=True)
+        assert fsutil.resolve_trusted(tmp_path / "link" / "new") == str(tmp_path / "real" / "new")
+        assert fsutil.resolve_trusted(tmp_path / "rel" / "new") == str(tmp_path / "real" / "new")
+
+    def test_symlinked_home_first_run(self, tmp_path: Path) -> None:
+        # Reviewer D1: $HOME is a link; ~/.gitbit/logs does not exist yet.
+        (tmp_path / "real-home").mkdir()
+        (tmp_path / "home").symlink_to(tmp_path / "real-home", target_is_directory=True)
+        resolved = fsutil.resolve_trusted(tmp_path / "home" / ".gitbit" / "logs")
+        assert resolved == str(tmp_path / "real-home" / ".gitbit" / "logs")
+        fsutil.secure_mkdir(resolved, private=True)
+        assert _mode(tmp_path / "real-home" / ".gitbit" / "logs") == 0o700
+
+    def test_dot_dot_after_link_is_physical(self, tmp_path: Path) -> None:
+        # real/existing/lk -> other/deep; 'lk/..' is 'other', not 'real/existing'.
+        (tmp_path / "real" / "existing").mkdir(parents=True)
+        (tmp_path / "other" / "deep").mkdir(parents=True)
+        (tmp_path / "real" / "existing" / "lk").symlink_to(tmp_path / "other" / "deep")
+        given = tmp_path / "real" / "existing" / "lk" / ".." / "mirrors"
+        resolved = fsutil.resolve_trusted(given)
+        assert resolved == str(tmp_path / "other" / "mirrors")
+        assert resolved == os.path.join(
+            os.path.realpath(given.parent), "mirrors"
+        )  # the kernel's view
+        fsutil.secure_mkdir(resolved)
+        assert (tmp_path / "other" / "mirrors").is_dir()
+        assert not (tmp_path / "real" / "existing" / "mirrors").exists()
+
+    def test_dot_dot_above_root_stays_at_root(self) -> None:
+        assert fsutil.resolve_trusted("/../..") == "/"
+
+    def test_dangling_own_link_resolves_to_its_target(self, tmp_path: Path) -> None:
+        (tmp_path / "data").symlink_to(tmp_path / "disk" / "gitbit")
+        assert fsutil.resolve_trusted(tmp_path / "data" / "m") == str(
+            tmp_path / "disk" / "gitbit" / "m"
+        )
+
+    def test_tmp_on_this_system(self) -> None:
+        # macOS: /tmp -> private/tmp, a root-owned link in root-owned '/'.
+        # Linux: /tmp is a directory. Either way the result has no links.
+        name = f"gitbit-test-{os.getpid()}-{id(self)}"
+        resolved = fsutil.resolve_trusted(f"/tmp/{name}")
+        assert resolved == os.path.join(os.path.realpath("/tmp"), name)
+        try:
+            fsutil.secure_mkdir(resolved)  # sticky /tmp: accepted as an ancestor
+            assert _mode(Path(resolved)) == 0o700
+        finally:
+            if os.path.isdir(resolved):
+                os.rmdir(resolved)
+
+    def test_link_owned_by_another_user_refused(self, tmp_path: Path, mocker) -> None:
+        (tmp_path / "real").mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(tmp_path / "real", target_is_directory=True)
+        _fake_lstat(mocker, {str(link): {stat.ST_UID: os.geteuid() + 1}})
+        with pytest.raises(UnsafePathError, match="owned by uid"):
+            fsutil.resolve_trusted(link / "mirrors")
+
+    def test_root_owned_link_followed(self, tmp_path: Path, mocker) -> None:
+        (tmp_path / "real").mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(tmp_path / "real", target_is_directory=True)
+        _fake_lstat(mocker, {str(link): {stat.ST_UID: 0}})
+        assert fsutil.resolve_trusted(link / "m") == str(tmp_path / "real" / "m")
+
+    @pytest.mark.parametrize("mode", [0o777, 0o770, 0o707])
+    def test_link_in_shared_non_sticky_directory_refused(
+        self, tmp_path: Path, outside: Path, mode: int
+    ) -> None:
+        # Even a link of our own: another user could have replaced it.
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / "link").symlink_to(outside, target_is_directory=True)
+        shared.chmod(mode)
+        with pytest.raises(UnsafePathError, match="writable by other users"):
+            fsutil.resolve_trusted(shared / "link" / "mirrors")
+        assert sorted(os.listdir(outside)) == ["victim.txt"]
+
+    def test_link_of_another_user_in_sticky_directory_refused(
+        self, tmp_path: Path, outside: Path, mocker
+    ) -> None:
+        sticky = tmp_path / "sticky"
+        sticky.mkdir()
+        link = sticky / "link"
+        link.symlink_to(outside, target_is_directory=True)
+        sticky.chmod(0o1777)
+        _fake_lstat(mocker, {str(link): {stat.ST_UID: os.geteuid() + 1}})
+        with pytest.raises(UnsafePathError, match="owned by uid"):
+            fsutil.resolve_trusted(link / "mirrors")
+
+    def test_own_link_in_sticky_directory_followed(self, tmp_path: Path) -> None:
+        sticky = tmp_path / "sticky"
+        sticky.mkdir()
+        (tmp_path / "real").mkdir()
+        (sticky / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+        sticky.chmod(0o1777)
+        assert fsutil.resolve_trusted(sticky / "link" / "m") == str(tmp_path / "real" / "m")
+
+    def test_link_loop_refused(self, tmp_path: Path) -> None:
+        (tmp_path / "a").symlink_to(tmp_path / "b")
+        (tmp_path / "b").symlink_to(tmp_path / "a")
+        with pytest.raises(UnsafePathError, match="too many symbolic links"):
+            fsutil.resolve_trusted(tmp_path / "a" / "x")
+
+    def test_file_in_the_middle_refused(self, tmp_path: Path) -> None:
+        (tmp_path / "f").write_text("x")
+        with pytest.raises(UnsafePathError, match="not a directory"):
+            fsutil.resolve_trusted(tmp_path / "f" / "x")
+
+    def test_unreadable_component_propagates(self, tmp_path: Path) -> None:
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                fsutil.resolve_trusted(locked / "x" / "y")
+        finally:
+            locked.chmod(0o700)
 
 
 class TestRemoveStaleFile:
