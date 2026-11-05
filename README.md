@@ -679,11 +679,11 @@ To pin host keys, pre-seed a known_hosts file and point Gitbit at it:
 
 | Field | Default | Description |
 | :--- | :--- | :--- |
-| `private_key` | — | SSH private key to use (exclusively) |
+| `private_key` | — | SSH private key to use (exclusively). Symlinks are resolved and ssh is given the resolved path, which must be a regular file and may only contain letters, digits and `_./+@:,-` (OpenSSH expands `%` tokens and `${VAR}` in key paths when it loads them). ssh itself refuses a key readable by group or others |
 | `known_hosts_file` | — | known_hosts file used instead of `~/.ssh/known_hosts`. It must be a regular file owned by you or root, not group/world-writable, in directories nobody else can write to (sticky directories like `/tmp` are fine); otherwise `validate` reports an error and the run fails. Symlinks are resolved and ssh is given the checked path, which may only contain letters, digits and `_./+@:,-` (ssh splits, unquotes and expands `%`, `${VAR}` and `~` in this value, so other characters would make it read different files) |
 | `ssh_host_key_policy` | `accept-new`, or `yes` when `known_hosts_file` is set | `accept-new` trusts a host the first time it is seen and rejects changed keys; `yes` accepts only keys already in the known_hosts file. Setting `accept-new` together with `known_hosts_file` weakens pinning (`validate` warns) |
 
-Gitbit's `StrictHostKeyChecking`, `UserKnownHostsFile` and `BatchMode` options are placed first in the ssh command, so they win over the same options in an inherited `GIT_SSH_COMMAND` (ssh uses the first value it sees; Gitbit logs a warning when it overrides one). An inherited `GIT_SSH_COMMAND` must start with the ssh program (basename `ssh` or `ssh.exe`; a wrapper such as `sshpass … ssh` is an error, because Gitbit's options would reach the wrapper instead); it is re-quoted, so shell syntax in it is not interpreted.
+Gitbit's `StrictHostKeyChecking`, `UserKnownHostsFile` and `BatchMode` options are placed first in the ssh command, so they win over the same options in an inherited `GIT_SSH_COMMAND` (ssh uses the first value it sees; Gitbit logs a warning when it overrides one). An inherited `GIT_SSH_COMMAND` must start with the ssh program (exactly `ssh`/`ssh.exe` or a path ending in that component, no backslashes; a wrapper such as `sshpass … ssh` is an error, because Gitbit's options would reach the wrapper instead); it is re-quoted, so shell syntax in it is not interpreted.
 
 If no `auth` block is provided, Gitbit inherits the SSH agent and default keys from the calling environment, still with `StrictHostKeyChecking=accept-new` and in `BatchMode` so nothing can hang on a prompt.
 
@@ -734,6 +734,12 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **Fail-fast on permanent errors** — authentication failures, refused pushes (protected branch, declined hook, hidden ref, missing LFS objects) and missing prerequisites are not retried.
 - **Config hygiene** — `repos.json` and `migrate.json` are in `.gitignore` by default. Do not commit them to version control.
 
+### Known limitations
+
+- **LFS over SSH remotes:** for an SSH remote, `git-lfs-authenticate` may send LFS traffic to an HTTPS host that cannot be known in advance. Gitbit forces `http.sslVerify=true` (generic and for the remote's own HTTPS endpoint), but a URL-scoped `http.<that host>.sslVerify=false` in your own git config would still apply to that unknown host.
+- **git-lfs and redirects:** `git_follow_redirects` controls git only; git-lfs uses its own HTTP client.
+- **DNS rebinding:** the API client checks the addresses a redirect host resolves to before requests connects; an answer that changes between the two lookups is not detected. `allowed_redirect_hosts` is the primary control.
+
 ---
 
 ## Upgrading from 0.3.x
@@ -751,7 +757,7 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **`http://` remotes with token auth are rejected** unless `allow_insecure_http: true` is set; the token is never sent over `http://` either way.
 - **git no longer follows HTTP redirects** by default; set `"git_follow_redirects": true` in `global` if your server or proxy redirects legitimately.
 - **API redirects to other hosts need `allowed_redirect_hosts`** (e.g. object storage for export downloads).
-- **SSH:** `GIT_SSH_COMMAND` must start with `ssh`; a `known_hosts_file` implies `StrictHostKeyChecking=yes` and must live at a path of plain characters (no spaces, e.g. not under `Work Dir`).
+- **SSH:** `GIT_SSH_COMMAND` must start with `ssh`; a `known_hosts_file` implies `StrictHostKeyChecking=yes`; `known_hosts_file` and `private_key` must live at paths of plain characters (no spaces, e.g. not under `Work Dir`, no `%`, `$`, quotes or backslashes).
 - **`.lfsconfig`:** repositories whose committed `.lfsconfig` sets keys outside the allowlist (see [Security](#security)) now fail until the file is fixed.
 
 ---
