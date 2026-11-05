@@ -156,6 +156,36 @@ class TestImportRepo:
         assert result.success is True
         assert result.name == "TestRepo"
 
+    def test_new_mirrors_dir_is_owner_only(self, mocker, tmp_path: Path) -> None:
+        mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        mirrors = tmp_path / "a" / "mirrors"
+        old = os.umask(0o022)
+        try:
+            assert import_repo(_make_repo(), str(mirrors), timeout=60, dry_run=False).success
+        finally:
+            os.umask(old)
+        assert oct(mirrors.stat().st_mode & 0o777) == "0o700"
+        assert oct(mirrors.parent.stat().st_mode & 0o777) == "0o700"
+
+    @pytest.mark.parametrize("problem", ["symlink", "world-writable"])
+    def test_unsafe_mirrors_dir_fails_before_any_git(
+        self, mocker, tmp_path: Path, problem: str
+    ) -> None:
+        clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        mirrors = tmp_path / "mirrors"
+        if problem == "symlink":
+            mirrors.symlink_to(outside, target_is_directory=True)
+        else:
+            mirrors.mkdir()
+            mirrors.chmod(0o777)
+        result = import_repo(_make_repo(), str(mirrors), timeout=60, dry_run=False)
+        assert not result.success
+        assert ("symbolic link" if problem == "symlink" else "chmod go-w") in result.message
+        clone.assert_not_called()
+        assert list(outside.iterdir()) == []
+
     def test_fetches_when_local_dir_exists(self, mocker, tmp_path: Path) -> None:
         mock_clone = mocker.patch("gitbit.sync.git_ops.clone_mirror")
         mock_fetch = mocker.patch("gitbit.sync.git_ops.fetch_mirror")

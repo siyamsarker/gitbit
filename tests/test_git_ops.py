@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -19,9 +21,10 @@ from gitbit.exceptions import (
     RemoteRejectedError,
     TLSTrustOverrideError,
     TLSVerificationDisabledError,
+    UnsafePathError,
 )
 from gitbit.git_ops import (
-    PARTIAL_SUFFIX,
+    PARTIAL_DIR,
     _discovery_endpoint,
     _run_command,
     check_disk_space,
@@ -37,6 +40,7 @@ from gitbit.git_ops import (
     lfs_fetch_all,
     lfs_push_all,
     ls_remote,
+    partial_path,
     push_mirror,
 )
 from gitbit.redact import register_secret
@@ -264,7 +268,8 @@ class TestCloneMirror:
     def test_builds_mirror_in_partial_then_renames(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
         local_dir = str(tmp_path / "repo")
-        partial = local_dir + PARTIAL_SUFFIX
+        partial = str(tmp_path / ".partial" / "repo")
+        assert partial_path(local_dir) == partial
         run, calls = self.fake_git()
         mocker.patch("subprocess.run", side_effect=run)
         clone_mirror("https://h/o/r.git", local_dir, env={}, timeout=120, dry_run=False)
@@ -284,6 +289,7 @@ class TestCloneMirror:
         assert all(cwd == partial for _, cwd in calls[1:])  # everything inside the new repo
         assert Path(local_dir).is_dir()
         assert not Path(partial).exists()
+        assert oct((tmp_path / PARTIAL_DIR).stat().st_mode & 0o777) == "0o700"
 
     def test_no_symref_leaves_head_alone(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
@@ -295,8 +301,8 @@ class TestCloneMirror:
     def test_leftover_partial_removed_before_attempt(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
         local_dir = str(tmp_path / "repo")
-        leftover = Path(local_dir + PARTIAL_SUFFIX)
-        leftover.mkdir()
+        leftover = Path(partial_path(local_dir))
+        leftover.mkdir(parents=True)
         (leftover / "junk").write_text("x")
         run, _ = self.fake_git()
         mocker.patch("subprocess.run", side_effect=run)  # init would fail if it still existed
@@ -314,7 +320,53 @@ class TestCloneMirror:
         assert sum(c[1] == "fetch" for c, _ in calls) == 5  # retried
         assert sum(c[1] == "init" for c, _ in calls) == 5  # from a fresh repository each time
         assert not Path(local_dir).exists()
-        assert not Path(local_dir + PARTIAL_SUFFIX).exists()
+        assert not Path(partial_path(local_dir)).exists()
+
+    def test_repo_named_like_a_legacy_partial_is_never_touched(
+        self, mocker, tmp_path: Path, caplog
+    ) -> None:
+        # Before 0.5 cloning 'x' staged in 'x.partial' and deleted it first,
+        # destroying the mirror of a repository literally named 'x.partial'.
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
+        other = tmp_path / "x.partial"
+        other.mkdir()
+        (other / "HEAD").write_text("ref: refs/heads/main\n")
+        run, _ = self.fake_git()
+        mocker.patch("subprocess.run", side_effect=run)
+        with caplog.at_level(logging.WARNING, logger="gitbit.git_ops"):
+            clone_mirror("git@h:o/r.git", str(tmp_path / "x"), env={}, timeout=120, dry_run=False)
+        assert (other / "HEAD").read_text() == "ref: refs/heads/main\n"
+        assert (tmp_path / "x").is_dir()
+        assert "x.partial" in caplog.text and "no longer used" in caplog.text
+
+    def test_symlinked_partial_directory_refused(self, mocker, tmp_path: Path) -> None:
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        mirrors = tmp_path / "mirrors"
+        mirrors.mkdir()
+        (mirrors / PARTIAL_DIR).symlink_to(outside, target_is_directory=True)
+        run, calls = self.fake_git()
+        mocker.patch("subprocess.run", side_effect=run)
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            clone_mirror("git@h:o/r.git", str(mirrors / "r"), env={}, timeout=120, dry_run=False)
+        assert calls == [] and list(outside.iterdir()) == []
+
+    def test_link_left_in_partial_area_is_removed_not_followed(
+        self, mocker, tmp_path: Path
+    ) -> None:
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("x")
+        local_dir = str(tmp_path / "repo")
+        Path(partial_path(local_dir)).parent.mkdir(mode=0o700)
+        Path(partial_path(local_dir)).symlink_to(outside, target_is_directory=True)
+        run, _ = self.fake_git()
+        mocker.patch("subprocess.run", side_effect=run)
+        clone_mirror("git@h:o/r.git", local_dir, env={}, timeout=120, dry_run=False)
+        assert sorted(os.listdir(outside)) == ["keep"]
+        assert Path(local_dir).is_dir() and not Path(local_dir).is_symlink()
 
     def test_dry_run_does_not_call_subprocess(self, mocker, tmp_path: Path) -> None:
         mocker.patch("shutil.disk_usage", return_value=MagicMock(free=5 * 1024**3))

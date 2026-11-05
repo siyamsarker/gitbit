@@ -234,15 +234,19 @@ def api_checks(
     return checks
 
 
-def fsck_check(mirror_dir: str, *, timeout: int) -> Optional[Check]:
-    """Run git fsck on a local mirror if it exists."""
+def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) -> Optional[Check]:
+    """Run git fsck on a local mirror if it exists.
+
+    The check is named 'fsck <label>' (default: the directory name).
+    """
     if not os.path.isdir(mirror_dir):
         return None
+    name = f"fsck {label or os.path.basename(mirror_dir)}"
     try:
         git_ops.fsck_mirror(mirror_dir, timeout=timeout)
-        return Check(f"fsck {os.path.basename(mirror_dir)}", True, "no corruption")
+        return Check(name, True, "no corruption")
     except GitMirrorError as e:
-        return Check(f"fsck {os.path.basename(mirror_dir)}", False, str(e).splitlines()[0])
+        return Check(name, False, str(e).splitlines()[0])
 
 
 def write_report(reports: list[VerifyReport], path: str) -> None:

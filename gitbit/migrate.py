@@ -22,6 +22,18 @@ failure (the failure is recorded; nothing is assumed to have worked):
   7. Verify    — verify.api_checks() plus SHA-by-SHA ref comparison.
   8. Freeze    — take the snapshot again; any new ref change or new event on
                  the source fails the project ("source modified during migration").
+
+Local layout (work_dir, every directory 0700 via fsutil.secure_mkdir):
+
+  exports/<name>-<time>.tar.gz   export archives (0600), kept as a backup
+  reports/<name>.json            verification reports (0600)
+  mirrors/<name>                 repository mirror used by the parity step
+  mirrors/.wikis/<name>          wiki mirror; gitbit < 0.5 used
+                                 mirrors/<name>__wiki, which is also the
+                                 mirror directory of a project named
+                                 '<path>__wiki'. Names never start with '.',
+                                 so '.wikis' cannot collide. A legacy wiki
+                                 mirror is moved once (_adopt_legacy_wiki).
 """
 
 from __future__ import annotations
@@ -62,6 +74,12 @@ _EXPORT_RUNNING = ("queued", "started", "regeneration_in_progress")
 
 # Download attempts for a finished export archive.
 _DOWNLOAD_ATTEMPTS = 3
+
+# Directory inside mirrors_dir that holds wiki mirrors ('<mirrors>/.wikis/<name>').
+WIKI_DIR = ".wikis"
+
+# Suffix gitbit < 0.5 used for wiki mirrors ('<mirrors>/<name>__wiki').
+_LEGACY_WIKI_SUFFIX = "__wiki"
 
 
 @dataclass
@@ -385,17 +403,50 @@ def import_project(
     return dest
 
 
+def _adopt_legacy_wiki(ctx: MigrationContext, project: MigrationProject) -> None:
+    """Move a wiki mirror from '<mirrors>/<name>__wiki' (gitbit < 0.5) to '.wikis/<name>'.
+
+    Only when the legacy entry is a real directory (not a symlink), the new
+    location does not exist, and no configured project uses '<name>__wiki'
+    as its own name (then the directory is that project's repository
+    mirror). os.rename stays on one filesystem, so nothing is copied.
+    """
+    mirrors = ctx.cfg.global_config.mirrors_dir
+    legacy_name = project.name + _LEGACY_WIKI_SUFFIX
+    legacy = os.path.join(mirrors, legacy_name)
+    new = os.path.join(mirrors, WIKI_DIR, project.name)
+    if os.path.islink(legacy) or not os.path.isdir(legacy) or os.path.lexists(new):
+        return
+    if any(p.name == legacy_name for p in ctx.cfg.projects):
+        logger.warning(
+            "[%s] %s not moved to %s: project '%s' uses that directory for its repository",
+            project.name,
+            legacy,
+            new,
+            legacy_name,
+        )
+        return
+    secure_mkdir(os.path.dirname(new))
+    os.rename(legacy, new)
+    logger.info("[%s] Moved legacy wiki mirror %s to %s", project.name, legacy, new)
+
+
 def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot) -> None:
-    """Mirror repo (and wiki) from source to destination with the git engine."""
+    """Mirror repo (and wiki) from source to destination with the git engine.
+
+    The repository mirror is '<mirrors>/<name>', the wiki mirror
+    '<mirrors>/.wikis/<name>' (see the module docstring).
+    """
     g = ctx.cfg.global_config
     src, dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
-    targets = [(project.name, False)]
+    targets = [(project.name, False, g.mirrors_dir)]
     if snap.wiki_refs:
-        targets.append((f"{project.name}__wiki", True))
-    for name, wiki in targets:
+        _adopt_legacy_wiki(ctx, project)
+        targets.append((f"{project.name} (wiki)", True, os.path.join(g.mirrors_dir, WIKI_DIR)))
+    for label, wiki, mirrors_dir in targets:
         try:
             repo = RepoConfig(
-                name=name,
+                name=project.name,
                 source=src.git_url(project.source_path, wiki=wiki),
                 dest=dst.git_url(project.target_path, wiki=wiki),
                 source_auth=src.auth(),
@@ -407,17 +458,17 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
                 allow_insecure_http=src.allow_insecure_http or dst.allow_insecure_http,
             )
         except ValidationError as e:
-            raise MigrationError(f"cannot build the git parity config for {name}: {e}") from e
+            raise MigrationError(f"cannot build the git parity config for {label}: {e}") from e
         result = sync_repo(
             repo,
-            g.mirrors_dir,
+            mirrors_dir,
             timeout=g.timeout,
             dry_run=False,
             exclude_refs=g.exclude_refs,
             git_follow_redirects=g.git_follow_redirects,
         )
         if not result.success:
-            raise MigrationError(f"git parity sync of {name} failed: {result.message}")
+            raise MigrationError(f"git parity sync of {label} failed: {result.message}")
 
 
 def verify_project(
@@ -469,8 +520,11 @@ def verify_project(
         report.checks.append(compare_refs(label, src_refs, dst_refs, g.exclude_refs))
 
     report.checks.extend(api_checks(ctx.src, ctx.dst, source, dest))
-    for suffix in ("", "__wiki"):
-        check = fsck_check(os.path.join(g.mirrors_dir, project.name + suffix), timeout=g.timeout)
+    for mirror, label in (
+        (os.path.join(g.mirrors_dir, project.name), project.name),
+        (os.path.join(g.mirrors_dir, WIKI_DIR, project.name), f"{project.name} (wiki)"),
+    ):
+        check = fsck_check(mirror, timeout=g.timeout, label=label)
         if check:
             report.checks.append(check)
     return report

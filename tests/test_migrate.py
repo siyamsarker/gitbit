@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import stat
 from pathlib import Path
@@ -14,7 +15,12 @@ import pytest
 from gitbit import migrate
 from gitbit.archive import ArchiveInfo
 from gitbit.config import MigrationConfig
-from gitbit.exceptions import GitLabAPIError, GitOperationError, MigrationError
+from gitbit.exceptions import (
+    GitLabAPIError,
+    GitOperationError,
+    MigrationError,
+    UnsafePathError,
+)
 from gitbit.gitlab_api import Version
 from gitbit.migrate import MigrationContext, build_context, migrate_project
 from gitbit.sync import RepoResult
@@ -184,9 +190,21 @@ class TestHappyPath:
         world.src_wiki = {"refs/heads/main": "d" * 40}
         world.archive.wiki_refs = dict(world.src_wiki)
         assert world.run().success
-        names = [c[0][0].name for c in world.sync.call_args_list]
-        assert names == ["g__app", "g__app__wiki"]
+        mirrors = world.cfg.global_config.mirrors_dir
+        calls = [(c[0][0].name, c[0][1]) for c in world.sync.call_args_list]
+        # The wiki mirror lives in '<mirrors>/.wikis/<name>': a project named
+        # 'g/app__wiki' would collide with the old '<mirrors>/g__app__wiki'.
+        assert calls == [("g__app", mirrors), ("g__app", os.path.join(mirrors, ".wikis"))]
         assert world.sync.call_args_list[1][0][0].source.endswith("/g/app.wiki.git")
+
+    def test_wiki_failure_names_the_wiki(self, world: World) -> None:
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.sync.side_effect = lambda repo, mirrors, **k: RepoResult(
+            repo.name, not mirrors.endswith(".wikis"), "rejected"
+        )
+        result = world.run()
+        assert not result.success and "git parity sync of g__app (wiki) failed" in result.message
 
     def test_overwrites_existing_empty_project(self, world: World) -> None:
         world.dst.add_project("g/app", empty_repo=True)
@@ -355,6 +373,78 @@ class TestParitySyncConfig:
         result = world.run()
         assert not result.success
         assert "cannot build the git parity config" in result.message
+
+
+class TestLegacyWikiMirror:
+    """gitbit < 0.5 kept wiki mirrors at '<mirrors>/<name>__wiki'; they move once."""
+
+    def _snap(self) -> migrate.Snapshot:
+        return migrate.Snapshot(dict(REFS), {"refs/heads/main": "d" * 40}, None)
+
+    def _legacy(self, world: World) -> Path:
+        legacy = Path(world.cfg.global_config.mirrors_dir) / "g__app__wiki"
+        legacy.mkdir(parents=True)
+        (legacy / "HEAD").write_text("ref: refs/heads/main\n")
+        return legacy
+
+    def test_legacy_wiki_mirror_is_moved_once(self, world: World, caplog) -> None:
+        legacy = self._legacy(world)
+        new = Path(world.cfg.global_config.mirrors_dir) / ".wikis" / "g__app"
+        with caplog.at_level(logging.INFO, logger="gitbit.migrate"):
+            migrate.parity_sync(world.ctx, world.project, self._snap())
+        assert not legacy.exists()
+        assert (new / "HEAD").read_text() == "ref: refs/heads/main\n"
+        assert oct(new.parent.stat().st_mode & 0o777) == "0o700"
+        assert "Moved legacy wiki mirror" in caplog.text
+        migrate.parity_sync(world.ctx, world.project, self._snap())  # nothing left to move
+        assert (new / "HEAD").exists()
+
+    def test_not_moved_when_new_location_exists(self, world: World) -> None:
+        legacy = self._legacy(world)
+        new = Path(world.cfg.global_config.mirrors_dir) / ".wikis" / "g__app"
+        new.mkdir(parents=True)
+        migrate.parity_sync(world.ctx, world.project, self._snap())
+        assert (legacy / "HEAD").exists() and list(new.iterdir()) == []
+
+    def test_not_moved_without_a_wiki_to_sync(self, world: World) -> None:
+        legacy = self._legacy(world)
+        migrate.parity_sync(world.ctx, world.project, migrate.Snapshot(dict(REFS), {}, None))
+        assert (legacy / "HEAD").exists()
+
+    def test_not_moved_when_a_project_has_that_name(self, world: World, caplog) -> None:
+        # 'g/app__wiki' is a project whose repository mirror is exactly 'g__app__wiki'.
+        from gitbit.config import MigrationProject
+
+        world.cfg.projects.append(MigrationProject(source_path="g/app__wiki"))
+        legacy = self._legacy(world)
+        with caplog.at_level(logging.WARNING, logger="gitbit.migrate"):
+            migrate.parity_sync(world.ctx, world.project, self._snap())
+        assert (legacy / "HEAD").exists()
+        assert "g__app__wiki" in caplog.text and "not moved" in caplog.text
+
+    def test_symlinked_legacy_wiki_mirror_is_left_alone(self, world: World, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        mirrors = Path(world.cfg.global_config.mirrors_dir)
+        mirrors.mkdir(parents=True)
+        (mirrors / "g__app__wiki").symlink_to(outside, target_is_directory=True)
+        migrate.parity_sync(world.ctx, world.project, self._snap())
+        assert (mirrors / "g__app__wiki").is_symlink()
+        assert not (mirrors / ".wikis" / "g__app").exists()
+        assert list(outside.iterdir()) == []
+
+    def test_symlinked_wikis_directory_fails_the_project(
+        self, world: World, tmp_path: Path
+    ) -> None:
+        self._legacy(world)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (Path(world.cfg.global_config.mirrors_dir) / ".wikis").symlink_to(
+            outside, target_is_directory=True
+        )
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            migrate.parity_sync(world.ctx, world.project, self._snap())
+        assert list(outside.iterdir()) == []
 
 
 class TestAfterImport:
@@ -581,8 +671,14 @@ class TestLsAndVerifyBranches:
 
     def test_verify_includes_fsck_of_local_mirrors(self, world: World, mocker: Any) -> None:
         assert world.run().success
-        mirror = Path(world.cfg.global_config.mirrors_dir) / "g__app"
-        mirror.mkdir(parents=True)
-        mocker.patch("gitbit.verify.git_ops.fsck_mirror")
+        mirrors = Path(world.cfg.global_config.mirrors_dir)
+        (mirrors / "g__app").mkdir(parents=True)
+        (mirrors / ".wikis" / "g__app").mkdir(parents=True)
+        fsck = mocker.patch("gitbit.verify.git_ops.fsck_mirror")
         report = migrate.verify_project(world.ctx, world.project)
-        assert any(c.name == "fsck g__app" and c.ok for c in report.checks)
+        names = [c.name for c in report.checks if c.name.startswith("fsck")]
+        assert names == ["fsck g__app", "fsck g__app (wiki)"]
+        assert [c[0][0] for c in fsck.call_args_list] == [
+            str(mirrors / "g__app"),
+            str(mirrors / ".wikis" / "g__app"),
+        ]

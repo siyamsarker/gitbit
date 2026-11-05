@@ -57,6 +57,7 @@ from . import git_ops
 from .auth import build_auth_env, child_env, safe_url
 from .config import DEFAULT_EXCLUDED_REFS, AuthConfig, RepoConfig
 from .exceptions import GitMirrorError, PrerequisiteError
+from .fsutil import secure_mkdir
 
 logger = logging.getLogger(__name__)
 
@@ -242,8 +243,10 @@ def import_repo(
 
     Implements the clone-or-fetch decision:
       - If the local mirror directory does NOT exist: runs git clone --mirror
-        to create a fresh bare mirror. The parent mirrors_dir is created if
-        it does not yet exist (first-run case).
+        to create a fresh bare mirror.
+      Either way mirrors_dir is first created (0700) or checked with
+      fsutil.secure_mkdir: a symlinked, shared or foreign directory fails
+      the import before any git command runs.
       - If the local mirror directory DOES exist: runs git remote update --prune
         to fetch all new refs and remove deleted ones. No re-clone is needed.
 
@@ -272,6 +275,9 @@ def import_repo(
     src_url = repo.source
 
     try:
+        # mirrors_dir must be a private directory of this user (created 0700 if
+        # missing): others able to write there could change what gets pushed.
+        secure_mkdir(mirrors_dir)
         # Each thread gets its own copy of the environment to avoid race
         # conditions when build_auth_env() adds credentials.
         env = _git_env(repo, repo.get_source_auth(), src_url, git_follow_redirects)
@@ -281,9 +287,6 @@ def import_repo(
             git_ops.fetch_mirror(local_dir, src_url, env=env, timeout=timeout, dry_run=dry_run)
         else:
             logger.info("[%s] Cloning mirror from %s", repo.name, safe_url(src_url))
-            # Create the mirrors_dir parent if this is the first-ever import.
-            # parents=True handles nested paths; exist_ok=True is safe for concurrent runs.
-            Path(local_dir).parent.mkdir(parents=True, exist_ok=True)
             git_ops.clone_mirror(src_url, local_dir, env=env, timeout=timeout, dry_run=dry_run)
 
         if repo.lfs:
