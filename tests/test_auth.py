@@ -59,7 +59,7 @@ class TestBuildAuthEnv:
             assert "UserKnownHostsFile" not in cmd
 
     def test_strict_host_key_policy_and_known_hosts_file(self, tmp_path) -> None:
-        known = tmp_path / "known hosts"
+        known = tmp_path / "known_hosts"
         known.write_text("")
         auth = AuthConfig(
             type="ssh",
@@ -127,7 +127,7 @@ class TestBuildAuthEnv:
         ssh keeps the FIRST value it sees for an option, so this proves the
         inherited StrictHostKeyChecking=no / UserKnownHostsFile=/dev/null lose.
         """
-        known = tmp_path / "known hosts"
+        known = tmp_path / "known_hosts"
         known.write_text("")
         auth = AuthConfig(type="ssh", known_hosts_file=str(known))
         inherited = "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222"
@@ -144,7 +144,7 @@ class TestBuildAuthEnv:
         assert f"userknownhostsfile {known}" in out
 
     def test_real_ssh_parses_key_command(self, tmp_path) -> None:
-        known = tmp_path / "known hosts"
+        known = tmp_path / "known_hosts"
         known.write_text("")
         auth = AuthConfig(
             type="ssh",
@@ -401,6 +401,59 @@ class TestKnownHostsFileTrust:
     def test_regular_owned_file_accepted(self, tmp_path) -> None:
         known = self._known(tmp_path)
         assert "UserKnownHostsFile" in build_auth_env(self._auth(known), {})["GIT_SSH_COMMAND"]
+
+    @pytest.mark.parametrize(
+        "value, ssh_sees",
+        [
+            ("/kh/a  b", "/kh/a b"),  # whitespace separates a LIST of files
+            ("/kh/a\tb", "/kh/a b"),
+            ('/kh/"a b"', "/kh/a b"),  # quotes are parsed away
+            ("/kh/'a'", "/kh/a"),
+            ("/kh/%h", "/kh/example.invalid"),  # %-tokens are expanded
+        ],
+    )
+    def test_real_ssh_reinterprets_such_paths(self, value: str, ssh_sees: str) -> None:
+        """Why the characters are refused: ssh would read other files than the one checked."""
+        out = subprocess.run(
+            [
+                "ssh",
+                "-F",
+                "/dev/null",
+                "-o",
+                f"UserKnownHostsFile={value}",
+                "-G",
+                "example.invalid",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert f"userknownhostsfile {ssh_sees}" in out
+
+    @pytest.mark.parametrize(
+        "name",
+        ["known hosts", "known\thosts", 'known"hosts', "known'hosts", "known\\hosts", "kh%h"],
+    )
+    def test_path_characters_ssh_would_misparse_rejected(self, tmp_path, name: str) -> None:
+        d = tmp_path / "ssh"
+        d.mkdir(mode=0o700)
+        known = d / name
+        known.write_text("")
+        known.chmod(0o600)
+        with pytest.raises(AuthError, match="must not contain whitespace"):
+            build_auth_env(self._auth(known), {})
+
+    def test_symlink_into_directory_with_space_rejected(self, tmp_path) -> None:
+        """The RESOLVED path is checked: a clean symlink name does not help."""
+        d = tmp_path / "Work Dir"
+        d.mkdir(mode=0o700)
+        target = d / "known_hosts"
+        target.write_text("")
+        target.chmod(0o600)
+        link = tmp_path / "known_hosts_link"
+        link.symlink_to(target)
+        with pytest.raises(AuthError, match="must not contain whitespace"):
+            build_auth_env(self._auth(link), {})
 
     def test_symlink_is_resolved_for_ssh(self, tmp_path) -> None:
         """ssh is given the validated target, not the symlink (which could be re-pointed)."""

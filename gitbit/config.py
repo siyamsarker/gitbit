@@ -552,6 +552,11 @@ def _check_auth(
     return []
 
 
+# Characters ssh would reinterpret in a UserKnownHostsFile value (list
+# separator, quoting, escaping, %-token expansion).
+_SSH_PATH_UNSAFE_RE = re.compile(r"[\s\"'\\%]")
+
+
 def trusted_known_hosts_path(path: str) -> str:
     """Resolve a known_hosts_file and check that nobody else can change it.
 
@@ -562,7 +567,10 @@ def trusted_known_hosts_path(path: str) -> str:
     current user or root and must not be writable by group or others unless
     it has the sticky bit (like /tmp, where others cannot rename or delete
     entries they do not own). Finally the file must be a regular file owned by
-    the current user or root and not writable by group or others.
+    the current user or root and not writable by group or others. The
+    resolved path must not contain whitespace, quotes, backslashes or '%':
+    ssh parses the UserKnownHostsFile value as a whitespace-separated list
+    with quoting and %-token expansion, so it would open other files.
 
     Args:
         path: The configured (already ~/$VAR-expanded) known_hosts_file.
@@ -579,6 +587,15 @@ def trusted_known_hosts_path(path: str) -> str:
         st = real.stat()
     except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
         raise ValueError(f"SSH known_hosts file not found: {path}")
+    if _SSH_PATH_UNSAFE_RE.search(str(real)):
+        # ssh parses UserKnownHostsFile itself: whitespace separates a list of
+        # files, quotes and backslashes are interpreted and %-tokens expanded,
+        # so it would read different files than the one checked here.
+        raise ValueError(
+            f"SSH known_hosts file path {str(real)!r} must not contain whitespace, quotes, "
+            "backslashes or '%' because ssh would parse it as different files; move the "
+            "file to a path without them"
+        )
     for directory in reversed(real.parents):  # "/" first
         dst = directory.stat()
         if dst.st_uid not in (uid, 0):

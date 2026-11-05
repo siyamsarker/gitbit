@@ -678,7 +678,7 @@ To pin host keys, pre-seed a known_hosts file and point Gitbit at it:
 | Field | Default | Description |
 | :--- | :--- | :--- |
 | `private_key` | — | SSH private key to use (exclusively) |
-| `known_hosts_file` | — | known_hosts file used instead of `~/.ssh/known_hosts`. It must be a regular file owned by you or root, not group/world-writable, in directories nobody else can write to (sticky directories like `/tmp` are fine); otherwise `validate` reports an error and the run fails. Symlinks are resolved and ssh is given the checked path |
+| `known_hosts_file` | — | known_hosts file used instead of `~/.ssh/known_hosts`. It must be a regular file owned by you or root, not group/world-writable, in directories nobody else can write to (sticky directories like `/tmp` are fine); otherwise `validate` reports an error and the run fails. Symlinks are resolved and ssh is given the checked path, which must not contain whitespace, quotes, backslashes or `%` (ssh would read it as different files) |
 | `ssh_host_key_policy` | `accept-new`, or `yes` when `known_hosts_file` is set | `accept-new` trusts a host the first time it is seen and rejects changed keys; `yes` accepts only keys already in the known_hosts file. Setting `accept-new` together with `known_hosts_file` weakens pinning (`validate` warns) |
 
 Gitbit's `StrictHostKeyChecking`, `UserKnownHostsFile` and `BatchMode` options are placed first in the ssh command, so they win over the same options in an inherited `GIT_SSH_COMMAND` (ssh uses the first value it sees; Gitbit logs a warning when it overrides one). An inherited `GIT_SSH_COMMAND` must start with the ssh program; it is re-quoted, so shell syntax in it is not interpreted.
