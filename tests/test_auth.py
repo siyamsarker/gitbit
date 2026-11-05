@@ -645,6 +645,52 @@ class TestChildEnv:
         ).stdout.strip()
         assert out == "true"
 
+    @pytest.mark.parametrize(
+        "planted",
+        [
+            "https://gitlab.example.com",
+            "https://gitlab.example.com/g/p.git",
+            "https://*.example.com",
+        ],
+    )
+    def test_ssl_verify_beats_url_scoped_false(self, tmp_path, planted: str) -> None:
+        """Real git urlmatch: a URL-scoped sslVerify=false would beat http.sslVerify=true."""
+        import os
+        from pathlib import Path
+
+        repo = tmp_path / "r.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+        (Path(os.environ["HOME"]) / ".gitconfig").write_text(
+            f'[http "{planted}"]\n\tsslVerify = false\n'
+        )
+        subprocess.run(
+            ["git", "config", f"http.{planted}.sslVerify", "false"], cwd=repo, check=True
+        )
+
+        def effective(env: dict[str, str]) -> str:
+            return subprocess.run(
+                ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", URL],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            ).stdout.strip()
+
+        generic_only = child_env()
+        generic_only.update(GIT_CONFIG_COUNT="1")
+        generic_only.update(GIT_CONFIG_KEY_0="http.sslVerify", GIT_CONFIG_VALUE_0="true")
+        assert effective(generic_only) == "false"  # the threat
+        assert effective(build_auth_env(None, child_env(), url=URL)) == "true"
+        assert ("http.https://gitlab.example.com/g/p.git.sslVerify", "true") in git_config(
+            build_auth_env(None, {}, url=URL)
+        )
+
+    def test_no_url_scoped_ssl_verify_for_non_http_remotes(self) -> None:
+        for url in ("git@gitlab.example.com:g/p.git", "/srv/p.git", None):
+            keys = [k for k, _ in git_config(build_auth_env(None, {}, url=url))]
+            assert keys == ["http.sslVerify"]
+
 
 class TestReadToken:
     def test_returns_and_registers_token(self, monkeypatch: pytest.MonkeyPatch) -> None:

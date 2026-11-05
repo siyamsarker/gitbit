@@ -331,6 +331,12 @@ def build_auth_env(
     # Command-scope config beats every config file, so a mirror's (or the
     # user's) http.sslVerify=false can never turn TLS verification off.
     add_git_config(env, "http.sslVerify", "true")
+    if url is not None and urlsplit(url).scheme.lower() in ("http", "https"):
+        # git's urlmatch prefers the most specific http.<url>.* key, so a
+        # URL-scoped sslVerify=false would beat the generic key above. The
+        # exact remote URL is the most specific key that can match it, and
+        # among equally specific keys the command-scope one is read last.
+        add_git_config(env, f"http.{url}.sslVerify", "true")
 
     # Quoting (shlex.join) is required because git interprets GIT_SSH_COMMAND
     # as a shell string: a key path with spaces or metacharacters would
