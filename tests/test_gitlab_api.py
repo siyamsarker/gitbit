@@ -60,6 +60,31 @@ class TestTransport:
         assert GitLabClient(BASE, "tok-1234", ca_bundle="/ca.pem")._session.verify == "/ca.pem"
 
     @responses.activate
+    def test_configured_ca_bundle_beats_env_ca_bundle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # requests replaces a verify of None/True with $REQUESTS_CA_BUNDLE, so the
+        # configured CA must be passed explicitly on every request to win.
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/env/requests-ca.pem")
+        monkeypatch.setenv("CURL_CA_BUNDLE", "/env/curl-ca.pem")
+        c = GitLabClient(BASE, "tok-1234", ca_bundle="/cfg/ca.pem")
+        merged = c._session.merge_environment_settings(API, {}, None, c._verify, None)
+        assert merged["verify"] == "/cfg/ca.pem"
+        responses.get(f"{API}/user", json={})
+        c.current_user()
+        assert responses.calls[0].request.req_kwargs["verify"] == "/cfg/ca.pem"
+
+    @responses.activate
+    def test_env_cannot_disable_tls_verification(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Without a configured CA, requests' own environment handling applies:
+        # an env bundle may replace the trust store, but never turn verification off.
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "")
+        monkeypatch.setenv("CURL_CA_BUNDLE", "")
+        responses.get(f"{API}/user", json={})
+        GitLabClient(BASE, "tok-1234").current_user()
+        assert responses.calls[0].request.req_kwargs["verify"] is True
+
+    @responses.activate
     def test_get_retries_5xx_then_succeeds(self, client: GitLabClient, sleeps: list) -> None:
         responses.get(f"{API}/user", status=503)
         responses.get(f"{API}/user", status=502)
@@ -73,6 +98,37 @@ class TestTransport:
         responses.get(f"{API}/user", json={})
         client.current_user()
         assert sleeps == [17]
+
+    @pytest.mark.parametrize(
+        "retry_after, expected",
+        [
+            ("Thu, 01 Jan 1970 00:01:40 GMT", 40),  # 100 s after epoch, clock at 60 s
+            ("Thu, 01 Jan 1970 00:01:40 -0000", 40),  # no timezone: HTTP-dates are GMT
+            ("Thu, 01 Jan 1970 00:00:10 GMT", 0),  # already in the past
+            ("300", 300),  # exactly the cap
+            ("soon", 2),  # unparseable: exponential backoff
+        ],
+    )
+    @responses.activate
+    def test_retry_after_forms(self, sleeps: list, retry_after: str, expected: int) -> None:
+        c = GitLabClient(BASE, "tok-1234", sleep=sleeps.append, clock=lambda: 60.0)
+        responses.get(f"{API}/user", status=503, headers={"Retry-After": retry_after})
+        responses.get(f"{API}/user", json={})
+        c.current_user()
+        assert sleeps == [expected]
+
+    @pytest.mark.parametrize("retry_after", ["301", "Thu, 01 Jan 1970 00:06:01 GMT"])
+    @responses.activate
+    def test_retry_after_above_cap_fails_instead_of_sleeping(
+        self, sleeps: list, retry_after: str
+    ) -> None:
+        c = GitLabClient(BASE, "tok-1234", sleep=sleeps.append, clock=lambda: 0.0)
+        responses.get(f"{API}/user", status=429, headers={"Retry-After": retry_after})
+        with pytest.raises(GitLabAPIError, match="Retry-After .* more than the 300s") as exc:
+            c.current_user()
+        assert exc.value.status == 429
+        assert sleeps == []
+        assert len(responses.calls) == 1
 
     @responses.activate
     def test_get_gives_up_after_max_attempts(self, client: GitLabClient, sleeps: list) -> None:

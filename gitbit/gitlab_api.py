@@ -5,10 +5,17 @@ Only the endpoints the migration needs are implemented. Every request:
 
   - sends the token in the PRIVATE-TOKEN header (never in a URL), and only to
     the configured server's origin (scheme, host, port),
-  - verifies TLS (optionally against a custom CA bundle; never disabled),
+  - verifies TLS (optionally against a custom CA bundle; never disabled).
+    verify= is passed explicitly on every request: requests would otherwise
+    let $REQUESTS_CA_BUNDLE / $CURL_CA_BUNDLE replace the configured CA
+    bundle. Without a configured bundle requests' default applies (an env
+    bundle may replace the trust store but cannot disable verification);
+    proxy variables keep working because trust_env stays enabled,
   - follows redirects itself (see "Redirects" below),
   - retries idempotent requests (GET) on connection errors, HTTP 429 and
-    HTTP 5xx with exponential backoff, honouring Retry-After,
+    HTTP 5xx with exponential backoff, honouring Retry-After (seconds or an
+    HTTP-date) up to _MAX_RETRY_AFTER seconds; a server asking for a longer
+    wait fails the request instead of stalling the run,
   - retries non-idempotent requests (POST) only on HTTP 429, where GitLab
     guarantees the request was not processed,
   - raises GitLabAPIError with a redacted message on failure.
@@ -36,10 +43,12 @@ _MAX_REDIRECTS redirects (301, 302, 303, 307, 308) are followed here:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import time
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit
@@ -54,6 +63,8 @@ logger = logging.getLogger(__name__)
 
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 _MAX_ATTEMPTS = 6
+# Longest server-requested Retry-After wait gitbit honours, in seconds.
+_MAX_RETRY_AFTER = 300
 _DOWNLOAD_CHUNK = 4 * 1024 * 1024
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -114,6 +125,8 @@ class GitLabClient:
         timeout:   Seconds allowed for connecting and for each read.
         session:   Optional requests.Session (tests inject one).
         sleep:     Sleep function used between retries (tests inject a no-op).
+        clock:     Current Unix time; used to turn an HTTP-date Retry-After
+                   into a delay (tests inject a fixed clock).
     """
 
     def __init__(
@@ -125,6 +138,7 @@ class GitLabClient:
         timeout: int = 120,
         session: Optional[requests.Session] = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         register_secret(token)
         self.base_url = base_url.rstrip("/")
@@ -132,9 +146,12 @@ class GitLabClient:
         self._origin = _origin(self.base_url)
         self.timeout = timeout
         self._sleep = sleep
+        self._clock = clock
         self._session = session or requests.Session()
         self._session.headers["PRIVATE-TOKEN"] = token
-        self._session.verify = ca_bundle if ca_bundle else True
+        # Passed as verify= on every request; see the module docstring.
+        self._verify: str | bool = ca_bundle if ca_bundle else True
+        self._session.verify = self._verify
 
     # ------------------------------------------------------------------
     # Transport
@@ -189,7 +206,12 @@ class GitLabClient:
                 idempotent and resp.status_code in _RETRY_STATUSES
             )
             if retryable and attempt < _MAX_ATTEMPTS:
-                self._backoff(attempt, resp.headers.get("Retry-After"), f"HTTP {resp.status_code}")
+                self._backoff(
+                    attempt,
+                    resp.headers.get("Retry-After"),
+                    f"{method} {path}: HTTP {resp.status_code}",
+                    status=resp.status_code,
+                )
                 continue
             raise GitLabAPIError(
                 redact(f"{method} {path} returned HTTP {resp.status_code}: {resp.text[:500]}"),
@@ -248,6 +270,7 @@ class GitLabClient:
                 headers=send_headers,
                 stream=stream,
                 timeout=self.timeout,
+                verify=self._verify,
                 allow_redirects=False,
             )
             location = resp.headers.get("Location")
@@ -290,13 +313,58 @@ class GitLabClient:
                     f"GET and drop the request body ({where})"
                 )
 
-    def _backoff(self, attempt: int, retry_after: Optional[str], reason: str) -> None:
-        """Sleep before the next attempt: Retry-After if given, else exponential."""
+    def _backoff(
+        self,
+        attempt: int,
+        retry_after: Optional[str],
+        reason: str,
+        status: Optional[int] = None,
+    ) -> None:
+        """Sleep before the next attempt: Retry-After if usable, else exponential.
+
+        Args:
+            attempt:     The attempt that just failed (1-based).
+            retry_after: The response's Retry-After header, if any: delay
+                         seconds or an HTTP-date. Unparseable values are ignored.
+            reason:      Why the attempt failed, for the log line.
+            status:      HTTP status of the failed attempt, for the error.
+
+        Raises:
+            GitLabAPIError: If the server asks to wait longer than
+                            _MAX_RETRY_AFTER seconds.
+        """
         delay = min(2**attempt, 60)
-        if retry_after and retry_after.isdigit():
-            delay = int(retry_after)
+        requested = self._retry_after_seconds(retry_after)
+        if requested is not None:
+            if requested > _MAX_RETRY_AFTER:
+                raise GitLabAPIError(
+                    f"{reason}: server asked to retry after {requested}s (Retry-After "
+                    f"{retry_after!r}), more than the {_MAX_RETRY_AFTER}s gitbit waits; "
+                    "try again later",
+                    status=status,
+                )
+            delay = requested
         logger.warning("GitLab API retry %d/%d in %ss (%s)", attempt, _MAX_ATTEMPTS, delay, reason)
         self._sleep(delay)
+
+    def _retry_after_seconds(self, value: Optional[str]) -> Optional[int]:
+        """Return the delay a Retry-After value asks for, or None if absent/unparseable.
+
+        Accepts both forms allowed by RFC 9110: delay-seconds and an HTTP-date
+        (a date in the past means "now").
+        """
+        if not value:
+            return None
+        value = value.strip()
+        if value.isdigit():
+            return int(value)
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)  # HTTP-dates are always GMT
+        return max(0, math.ceil(when.timestamp() - self._clock()))
 
     def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         """GET a JSON resource."""
