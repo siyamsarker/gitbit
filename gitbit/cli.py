@@ -342,33 +342,84 @@ def main() -> None:
     _install_excepthooks()
 
 
+# Printed instead when a hook itself fails: fixed text, so nothing secret.
+_HOOK_FAILURE = "gitbit: internal error (details suppressed)\n"
+
+
+def _write_stderr(text: str) -> None:
+    """Write to stderr in its own encoding; unencodable characters are backslash-escaped."""
+    stream = sys.stderr
+    if stream is None:  # e.g. pythonw: nowhere to print
+        return
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    stream.write(text.encode(encoding, "backslashreplace").decode(encoding, "replace"))
+    stream.flush()
+
+
+def _report(render: Callable[[], str]) -> None:
+    """Print render() through clean(); never raise, never show uncleaned text.
+
+    Any failure — formatting the traceback, repr() of an object, clean(),
+    encoding or writing — prints only _HOOK_FAILURE (or nothing, if even
+    that cannot be written). There is no fallback to Python's default
+    display, which would print the raw text.
+    """
+    try:
+        _write_stderr(clean(render()))
+    except BaseException:
+        try:
+            _write_stderr(_HOOK_FAILURE)
+        except BaseException:
+            pass
+
+
 def _redacting_excepthook(
     exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None
 ) -> None:
-    """sys.excepthook: print the traceback as Python would, redacted and sanitised."""
-    text = "".join(traceback.format_exception(exc_type, exc, tb))
-    sys.stderr.write(clean(text))
+    """sys.excepthook: print the traceback as Python would, through clean()."""
+    _report(lambda: "".join(traceback.format_exception(exc_type, exc, tb)))
 
 
 def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
-    """threading.excepthook: like the default (SystemExit is silent), redacted and sanitised."""
+    """threading.excepthook: like the default (SystemExit is silent), through clean()."""
     if args.exc_type is SystemExit:
         return
-    name = args.thread.name if args.thread is not None else threading.get_ident()
-    text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
-    sys.stderr.write(clean(f"Exception in thread {name}:\n{text}"))
+
+    def render() -> str:
+        name = args.thread.name if args.thread is not None else threading.get_ident()
+        lines = traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        return f"Exception in thread {name}:\n" + "".join(lines)
+
+    _report(render)
+
+
+def _redacting_unraisablehook(args: sys.UnraisableHookArgs) -> None:
+    """sys.unraisablehook (exceptions in __del__, finalizers, GC callbacks), through clean()."""
+
+    def render() -> str:
+        head = args.err_msg or "Exception ignored in"
+        if args.object is not None:
+            head = f"{head}: {args.object!r}"
+        lines = traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        return f"{head}\n" + "".join(lines)
+
+    _report(render)
 
 
 def _install_excepthooks() -> None:
-    """Route uncaught exceptions (main and worker threads) through redact() and sanitize().
+    """Route uncaught and unraisable exceptions through redact.clean().
 
     An unexpected exception (a bug) is printed by Python's default hooks
     with its full message, which may contain a token git or a server echoed,
     or terminal control sequences from a server. Logging already cleans
-    what it emits (RedactingFilter); these hooks clean the rest.
+    what it emits (RedactingFilter); these hooks clean the rest: the main
+    thread (sys.excepthook), worker threads (threading.excepthook) and
+    exceptions Python cannot raise, e.g. in __del__ (sys.unraisablehook).
+    Each hook is total: it never raises and never falls back to the default.
     """
     sys.excepthook = _redacting_excepthook
     threading.excepthook = _redacting_thread_excepthook
+    sys.unraisablehook = _redacting_unraisablehook
 
 
 # ---------------------------------------------------------------------------

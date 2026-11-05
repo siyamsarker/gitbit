@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -129,6 +130,112 @@ class TestMainGroup:
         assert "Exception in thread" in err
         assert_no_token(err)
 
+    def test_unraisable_exception_is_redacted(self, capsys):
+        """Exceptions in __del__ / finalizers go to sys.unraisablehook, cleaned too."""
+        import gc
+        import sys
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        CliRunner().invoke(main, ["logs"])
+        assert sys.unraisablehook is cli._redacting_unraisablehook
+
+        class Leaky:
+            def __del__(self) -> None:
+                raise RuntimeError(f"finalizer {' '.join(SPLITS)}")
+
+        obj = Leaky()
+        del obj
+        gc.collect()
+        err = capsys.readouterr().err
+        assert "Exception ignored in" in err and "Leaky.__del__" in err
+        assert "RuntimeError: finalizer" in err
+        assert_no_token(err)
+        # The hook also shows repr(args.object) (e.g. a weakref callback's owner).
+
+        class Shown:
+            def __repr__(self) -> str:
+                return f"<Leaky {SPLITS[0]}>"
+
+        args = SimpleNamespace(
+            exc_type=RuntimeError,
+            exc_value=RuntimeError("x"),
+            exc_traceback=None,
+            err_msg=None,
+            object=Shown(),
+        )
+        cli._redacting_unraisablehook(args)  # type: ignore[arg-type]
+        err = capsys.readouterr().err
+        assert err.startswith("Exception ignored in: <Leaky ***>\n")
+        assert_no_token(err)
+
+    def test_hooks_never_fall_back_to_the_default_display(self, capsys, monkeypatch):
+        """If cleaning or writing fails, only a fixed, secret-free line is printed."""
+        import threading
+
+        from gitbit import cli
+
+        token = "glpat-hook-failure-SECRET"
+
+        def broken(text: str) -> str:
+            raise ValueError(f"clean failed on {text}")
+
+        monkeypatch.setattr(cli, "clean", broken)
+        error = RuntimeError(token)
+        cli._redacting_excepthook(RuntimeError, error, None)
+        cli._redacting_thread_excepthook(
+            threading.ExceptHookArgs((RuntimeError, error, None, None))
+        )
+        cli._redacting_unraisablehook(
+            SimpleNamespace(  # type: ignore[arg-type]
+                exc_type=RuntimeError,
+                exc_value=error,
+                exc_traceback=None,
+                err_msg="msg",
+                object=object(),
+            )
+        )
+        err = capsys.readouterr().err
+        assert err == "gitbit: internal error (details suppressed)\n" * 3
+
+    def test_hooks_survive_a_missing_or_broken_stderr(self, monkeypatch):
+        import sys
+
+        from gitbit import cli
+
+        monkeypatch.setattr(sys, "stderr", None)  # e.g. pythonw
+        cli._redacting_excepthook(RuntimeError, RuntimeError("x"), None)
+
+        class Broken:
+            encoding = "utf-8"
+
+            def write(self, text: str) -> None:
+                raise OSError("stderr closed")
+
+        monkeypatch.setattr(sys, "stderr", Broken())
+        cli._redacting_excepthook(RuntimeError, RuntimeError("x"), None)  # does not raise
+
+    def test_hooks_write_to_an_ascii_only_stream(self, monkeypatch):
+        import io
+        import sys
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+
+        register_secret("glpat-ascii-SECRET-9")
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        monkeypatch.setattr(sys, "stderr", stream)
+        error = RuntimeError("café ✓ glpat-ascii-SECRET-9")
+        cli._redacting_excepthook(RuntimeError, error, None)
+        stream.flush()
+        out = raw.getvalue().decode("ascii")
+        assert "RuntimeError: caf\\xe9 \\u2713 ***" in out
+        assert "internal error" not in out and "glpat-ascii-SECRET-9" not in out
+
     def test_real_interpreter_uses_the_redacting_hook(self, tmp_path):
         """An uncaught exception in a real process goes through sys.excepthook."""
         import os
@@ -141,6 +248,11 @@ class TestMainGroup:
             "from gitbit.redact import register_secret\n"
             "cli._install_excepthooks()\n"
             "register_secret('glpat-process-SECRET-3')\n"
+            "class Leaky:\n"
+            "    def __del__(self):\n"
+            "        raise ValueError('finalizer glpat-process-SECRET-3')\n"
+            "x = Leaky()\n"
+            "del x\n"
             "raise RuntimeError('leak glpat-process-SECRET-3 \\x1b]0;title\\x07 end')\n"
         )
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
@@ -148,6 +260,7 @@ class TestMainGroup:
             [sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True
         )
         assert result.returncode == 1
+        assert "ValueError: finalizer ***" in result.stderr  # via sys.unraisablehook
         assert "RuntimeError: leak ***  end" in result.stderr
         assert "glpat-process-SECRET-3" not in result.stderr and "\x1b" not in result.stderr
 
