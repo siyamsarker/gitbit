@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from .exceptions import ConfigError
 
@@ -75,6 +75,11 @@ def _check_exclude_refs(patterns: list[str]) -> list[str]:
         if not pattern.startswith("refs/"):
             raise ValueError(f"exclude_refs entry {pattern!r} must start with 'refs/'")
     return patterns
+
+
+def _is_http(url: str) -> bool:
+    """True for a plain-text http:// URL (scheme compared case-insensitively)."""
+    return urlparse(url).scheme.lower() == "http"
 
 
 # Repo names become directory names under mirrors_dir. Disallowing path
@@ -187,6 +192,11 @@ class RepoConfig(BaseModel):
         lfs:    When True, fetch and push Git LFS objects in addition to
                 standard refs. Requires git-lfs to be installed on the system.
                 Defaults to False.
+        allow_insecure_http: Permit an http:// source or dest on a side that
+                uses HTTPS token auth (rejected otherwise). The token is
+                still never sent over http (the credential helper only
+                answers https://), so such a remote must allow anonymous
+                access. Defaults to False.
     """
 
     name: str
@@ -196,6 +206,7 @@ class RepoConfig(BaseModel):
     source_auth: Optional[AuthConfig] = None
     dest_auth: Optional[AuthConfig] = None
     lfs: bool = False
+    allow_insecure_http: bool = False
 
     @field_validator("name")
     @classmethod
@@ -207,6 +218,23 @@ class RepoConfig(BaseModel):
                 "only, and do not start with '.'"
             )
         return v
+
+    @model_validator(mode="after")
+    def check_insecure_http(self) -> "RepoConfig":
+        """Reject http:// on a side that uses HTTPS token auth unless explicitly allowed."""
+        if self.allow_insecure_http:
+            return self
+        for side, url, auth in (
+            ("source", self.source, self.get_source_auth()),
+            ("dest", self.dest, self.get_dest_auth()),
+        ):
+            if auth is not None and auth.type == "https" and _is_http(url):
+                raise ValueError(
+                    f"{side} URL uses http:// but the {side} uses HTTPS token auth; use "
+                    "https:// (or set allow_insecure_http: true for a remote that allows "
+                    "anonymous access — the token is never sent over http)"
+                )
+        return self
 
     def get_source_auth(self) -> Optional[AuthConfig]:
         """Return the auth used for the source remote (source_auth, else auth)."""
@@ -607,6 +635,11 @@ class GitLabServerConfig(BaseModel):
                    typically the object storage GitLab sends export downloads
                    to. Matched exactly, case-insensitively; the token is never
                    sent there. Default: none, so any cross-origin redirect fails.
+        allow_insecure_http: Permit an http:// url (rejected otherwise). The
+                   API token is then sent in cleartext in the PRIVATE-TOKEN
+                   header; git never receives a token over http (the
+                   credential helper only answers https://), so git steps
+                   work only for projects readable anonymously.
     """
 
     url: str
@@ -614,6 +647,7 @@ class GitLabServerConfig(BaseModel):
     username: str = "oauth2"
     ca_bundle: Optional[str] = None
     allowed_redirect_hosts: list[str] = []
+    allow_insecure_http: bool = False
 
     @field_validator("allowed_redirect_hosts")
     @classmethod
@@ -635,11 +669,25 @@ class GitLabServerConfig(BaseModel):
     def check_url(cls, v: str) -> str:
         """Require an http(s) base URL without credentials; strip trailing '/'."""
         parsed = urlparse(v)
+        try:
+            parsed.port  # raises ValueError for a non-numeric or out-of-range port
+        except ValueError:
+            raise ValueError(f"url {v!r} must be an http(s) URL with a valid port")
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"url {v!r} must be an http(s) URL")
         if parsed.username or parsed.password:
             raise ValueError("url must not contain credentials; use token_env")
         return v.rstrip("/")
+
+    @model_validator(mode="after")
+    def check_insecure_http(self) -> "GitLabServerConfig":
+        """Reject an http:// url unless allow_insecure_http is set."""
+        if _is_http(self.url) and not self.allow_insecure_http:
+            raise ValueError(
+                f"url {self.url!r} uses http://, which would send the admin API token in "
+                "cleartext; use https:// (or set allow_insecure_http: true)"
+            )
+        return self
 
     @field_validator("ca_bundle")
     @classmethod

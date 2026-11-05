@@ -309,6 +309,120 @@ class TestValidateConfig:
         assert issues == []
 
 
+class TestInsecureHttp:
+    """S3: http:// is refused where HTTPS token auth applies, unless explicitly allowed."""
+
+    HTTPS = {"type": "https", "token_env": "T"}
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"source": "http://old.example.com/g/p.git", "auth": HTTPS},
+            {"source": "HTTP://old.example.com/g/p.git", "source_auth": HTTPS},
+            {"dest": "http://new.example.com/g/p.git", "auth": HTTPS},
+            {"dest": "http://new.example.com/g/p.git", "dest_auth": HTTPS},
+        ],
+    )
+    def test_http_with_token_auth_rejected(self, fields: dict) -> None:
+        from gitbit.config import RepoConfig
+
+        data = {
+            "name": "R",
+            "source": "https://old.example.com/g/p.git",
+            "dest": "https://new.example.com/g/p.git",
+            **fields,
+        }
+        with pytest.raises(ValidationError, match="allow_insecure_http"):
+            RepoConfig.model_validate(data)
+        assert RepoConfig.model_validate({**data, "allow_insecure_http": True})
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"source": "http://old.example.com/g/p.git"},  # no auth at all
+            {"source": "http://old.example.com/g/p.git", "auth": {"type": "ssh"}},
+            # token auth only on the other side
+            {"source": "http://old.example.com/g/p.git", "dest_auth": HTTPS},
+        ],
+    )
+    def test_http_without_token_auth_on_that_side_allowed(self, fields: dict) -> None:
+        from gitbit.config import RepoConfig
+
+        data = {"name": "R", "source": "s", "dest": "https://new.example.com/g/p.git", **fields}
+        assert RepoConfig.model_validate(data).allow_insecure_http is False
+
+    def test_load_config_reports_http_error(self, tmp_path: Path) -> None:
+        p = tmp_path / "repos.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "repos": [
+                        {
+                            "name": "R",
+                            "source": "http://old.example.com/g/p.git",
+                            "dest": "https://new.example.com/g/p.git",
+                            "auth": self.HTTPS,
+                        }
+                    ]
+                }
+            )
+        )
+        with pytest.raises(ConfigError, match="source URL uses http://"):
+            load_config(str(p))
+
+    def test_gitlab_server_http_rejected_unless_allowed(self) -> None:
+        from gitbit.config import GitLabServerConfig
+
+        with pytest.raises(ValidationError, match="allow_insecure_http"):
+            GitLabServerConfig(url="http://gitlab.internal", token_env="T")
+        server = GitLabServerConfig(
+            url="http://gitlab.internal/", token_env="T", allow_insecure_http=True
+        )
+        assert server.url == "http://gitlab.internal"
+        assert GitLabServerConfig(url="https://gitlab.internal", token_env="T")
+
+    def test_gitlab_server_bad_port_rejected(self) -> None:
+        from gitbit.config import GitLabServerConfig
+
+        with pytest.raises(ValidationError, match="must be an http"):
+            GitLabServerConfig(url="https://gitlab.internal:notaport", token_env="T")
+
+    def test_token_never_sent_over_allowed_http(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Even with allow_insecure_http, git gets no token for an http:// remote."""
+        import subprocess
+
+        from gitbit.auth import child_env
+        from gitbit.config import RepoConfig
+        from gitbit.sync import _git_env
+
+        monkeypatch.setenv("T", "glpat-never-over-http")
+        repo = RepoConfig.model_validate(
+            {
+                "name": "R",
+                "source": "http://old.example.com/g/p.git",
+                "dest": "https://new.example.com/g/p.git",
+                "auth": self.HTTPS,
+                "allow_insecure_http": True,
+            }
+        )
+        env = _git_env(repo, repo.get_source_auth(), repo.source)
+        assert "glpat-never-over-http" not in env.values()
+        result = subprocess.run(
+            ["git", "credential", "fill"],
+            input=f"url={repo.source}\n\n",
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert result.returncode != 0
+        assert "password=" not in result.stdout
+        # The https side of the same repo still gets its token.
+        assert _git_env(repo, repo.get_dest_auth(), repo.dest)["GITBIT_GIT_TOKEN"] == (
+            "glpat-never-over-http"
+        )
+        assert child_env()  # allowlisted base is non-empty (PATH, HOME)
+
+
 class TestRepoAndGlobalValidation:
     @pytest.mark.parametrize("name", ["../escape", "a/b", ".hidden", "", "x\\y"])
     def test_unsafe_repo_names_rejected(self, name: str) -> None:
