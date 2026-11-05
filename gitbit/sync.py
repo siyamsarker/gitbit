@@ -61,8 +61,8 @@ from .exceptions import GitMirrorError, PrerequisiteError
 logger = logging.getLogger(__name__)
 
 
-def _git_env(repo: RepoConfig, auth: Optional[AuthConfig]) -> dict[str, str]:
-    """Build the environment for a git command talking to one of repo's remotes.
+def _git_env(repo: RepoConfig, auth: Optional[AuthConfig], url: str) -> dict[str, str]:
+    """Build the environment for a git command talking to `url`, one of repo's remotes.
 
     Starts from the allowlisted environment (auth.child_env) with the token
     variables of BOTH sides excluded, then adds the credentials of `auth`.
@@ -72,7 +72,7 @@ def _git_env(repo: RepoConfig, auth: Optional[AuthConfig]) -> dict[str, str]:
         AuthError: If auth is HTTPS and its token variable is unset or empty.
     """
     token_vars = [a.token_env for a in (repo.get_source_auth(), repo.get_dest_auth()) if a]
-    return build_auth_env(auth, child_env(exclude=token_vars))
+    return build_auth_env(auth, child_env(exclude=token_vars), url=url)
 
 
 class _Named(Protocol):
@@ -268,7 +268,7 @@ def import_repo(
     try:
         # Each thread gets its own copy of the environment to avoid race
         # conditions when build_auth_env() adds credentials.
-        env = _git_env(repo, repo.get_source_auth())
+        env = _git_env(repo, repo.get_source_auth(), src_url)
 
         if Path(local_dir).exists():
             logger.info("[%s] Fetching updates into existing mirror", repo.name)
@@ -348,7 +348,7 @@ def export_repo(
     dest_url = repo.dest
 
     try:
-        dest_env = _git_env(repo, repo.get_dest_auth())
+        dest_env = _git_env(repo, repo.get_dest_auth(), dest_url)
 
         if repo.lfs:
             logger.info("[%s] Pushing LFS objects", repo.name)

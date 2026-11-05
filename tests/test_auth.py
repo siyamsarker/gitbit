@@ -12,6 +12,8 @@ from gitbit.config import AuthConfig
 from gitbit.exceptions import AuthError
 from gitbit.redact import redact
 
+URL = "https://gitlab.example.com/g/p.git"
+
 
 def git_config(env: dict[str, str]) -> list[tuple[str, str]]:
     """Return the GIT_CONFIG_KEY_n/VALUE_n pairs of an environment, in order."""
@@ -178,27 +180,29 @@ class TestBuildAuthEnv:
     def test_https_sets_credential_helper_not_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         auth = AuthConfig(type="https", token_env="MY_TOKEN")
-        result = build_auth_env(auth, {"PATH": "/usr/bin"})
+        result = build_auth_env(auth, {"PATH": "/usr/bin"}, url=URL)
         assert result[TOKEN_ENV_VAR] == "glpat-abcdef"
         assert result["GITBIT_GIT_USERNAME"] == "oauth2"
+        assert result["GITBIT_GIT_HOST"] == "gitlab.example.com"
         pairs = git_config(result)
         helpers = [(k, v) for k, v in pairs if k.startswith("credential.")]
         assert helpers[0] == ("credential.helper", "")  # resets configured helpers
-        assert len(helpers) == 2
+        # The helper is registered for the remote's origin only, never globally.
+        assert [k for k, _ in helpers[1:]] == ["credential.https://gitlab.example.com.helper"]
         # The token itself is never baked into the helper or any config value.
         assert all("glpat-abcdef" not in v for _, v in pairs)
 
     def test_https_custom_username(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         auth = AuthConfig(type="https", token_env="MY_TOKEN", username="deployer")
-        assert build_auth_env(auth, {})["GITBIT_GIT_USERNAME"] == "deployer"
+        assert build_auth_env(auth, {}, url=URL)["GITBIT_GIT_USERNAME"] == "deployer"
 
     def test_https_appends_to_existing_git_config_entries(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         base = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
-        result = build_auth_env(AuthConfig(type="https", token_env="MY_TOKEN"), base)
+        result = build_auth_env(AuthConfig(type="https", token_env="MY_TOKEN"), base, url=URL)
         pairs = git_config(result)
         assert pairs[0] == ("a.b", "c")
         assert ("credential.helper", "") in pairs[1:]
@@ -208,20 +212,20 @@ class TestBuildAuthEnv:
     ) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         result = build_auth_env(
-            AuthConfig(type="https", token_env="MY_TOKEN"), {"GIT_CONFIG_COUNT": "x"}
+            AuthConfig(type="https", token_env="MY_TOKEN"), {"GIT_CONFIG_COUNT": "x"}, url=URL
         )
         assert result["GIT_CONFIG_KEY_0"] == "http.sslVerify"
 
     def test_ca_bundle_sets_git_ssl_cainfo(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         auth = AuthConfig(type="https", token_env="MY_TOKEN", ca_bundle="/etc/ca.pem")
-        assert build_auth_env(auth, {})["GIT_SSL_CAINFO"] == "/etc/ca.pem"
+        assert build_auth_env(auth, {}, url=URL)["GIT_SSL_CAINFO"] == "/etc/ca.pem"
         assert "GIT_SSL_CAINFO" not in build_auth_env(None, {})
 
     def test_https_missing_token_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("NOPE_TOKEN", raising=False)
         with pytest.raises(AuthError, match="NOPE_TOKEN"):
-            build_auth_env(AuthConfig(type="https", token_env="NOPE_TOKEN"), {})
+            build_auth_env(AuthConfig(type="https", token_env="NOPE_TOKEN"), {}, url=URL)
 
     def test_does_not_mutate_base_env(self) -> None:
         auth = AuthConfig(type="ssh", private_key="/tmp/key")
@@ -229,23 +233,131 @@ class TestBuildAuthEnv:
         build_auth_env(auth, base)
         assert base == {"PATH": "/usr/bin"}
 
-    def test_credential_helper_answers_git(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """End-to-end: real `git credential fill` gets the token from the helper."""
-        monkeypatch.setenv("MY_TOKEN", "glpat-e2e-token")
+    def test_https_requires_the_remote_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
+        with pytest.raises(AuthError, match="remote URL"):
+            build_auth_env(AuthConfig(type="https", token_env="MY_TOKEN"), {})
+
+    def test_helper_scope_keeps_host_and_port_as_written(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         env = build_auth_env(
             AuthConfig(type="https", token_env="MY_TOKEN"),
-            {"PATH": __import__("os").environ["PATH"], "HOME": "/nonexistent"},
+            {},
+            url="https://user@GitLab.Example.com:8443/g/p.git",
         )
-        out = subprocess.run(
-            ["git", "credential", "fill"],
-            input="protocol=https\nhost=gitlab.example.com\n\n",
-            capture_output=True,
-            text=True,
-            env=env,
+        assert env["GITBIT_GIT_HOST"] == "gitlab.example.com:8443"
+        keys = [k for k, _ in git_config(env) if k.startswith("credential.")]
+        assert keys == ["credential.helper", "credential.https://GitLab.Example.com:8443.helper"]
+
+    @pytest.mark.parametrize(
+        "url", ["http://gitlab.example.com/g/p.git", "git@gitlab.example.com:g/p.git", "/srv/p"]
+    )
+    def test_no_token_for_non_https_remotes(
+        self, monkeypatch: pytest.MonkeyPatch, url: str
+    ) -> None:
+        monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
+        env = build_auth_env(AuthConfig(type="https", token_env="MY_TOKEN"), {}, url=url)
+        assert TOKEN_ENV_VAR not in env
+        assert "glpat-abcdef" not in env.values()
+        assert not any(k.startswith("credential.") for k, _ in git_config(env))
+
+
+def fill(env: dict[str, str], request: str, cwd=None) -> subprocess.CompletedProcess[str]:
+    """Ask real git for credentials, as git and git-lfs do before an HTTP request."""
+    return subprocess.run(
+        ["git", "credential", "fill"],
+        input=request + "\n\n",
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+    )
+
+
+class TestScopedCredentialHelper:
+    """S2: real `git credential fill` gets the token only for the remote's https origin."""
+
+    @pytest.fixture()
+    def env(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+        monkeypatch.setenv("MY_TOKEN", "glpat-e2e-token")
+        return build_auth_env(
+            AuthConfig(type="https", token_env="MY_TOKEN"),
+            child_env(),
+            url="https://GitLab.Example.com/g/p.git",
+        )
+
+    @pytest.mark.parametrize(
+        "request_lines",
+        [
+            "protocol=https\nhost=gitlab.example.com",
+            "protocol=https\nhost=GITLAB.EXAMPLE.COM",  # hostnames are case-insensitive
+            "url=https://gitlab.example.com/other/project.git",
+        ],
+    )
+    def test_right_host_gets_token(self, env: dict[str, str], request_lines: str) -> None:
+        result = fill(env, request_lines)
+        assert result.returncode == 0, result.stderr
+        assert "username=oauth2" in result.stdout
+        assert "password=glpat-e2e-token" in result.stdout
+
+    @pytest.mark.parametrize(
+        "request_lines",
+        [
+            "protocol=https\nhost=evil.example.com",
+            "protocol=http\nhost=gitlab.example.com",
+            "protocol=https\nhost=gitlab.example.com:8443",
+            "protocol=https\nhost=gitlab.example.com.evil.com",
+        ],
+    )
+    def test_other_origins_get_nothing(self, env: dict[str, str], request_lines: str) -> None:
+        result = fill(env, request_lines)
+        assert result.returncode != 0  # no helper answered; prompts are disabled
+        assert "password=" not in result.stdout
+        assert "glpat-e2e-token" not in result.stdout + result.stderr
+
+    @pytest.mark.parametrize(
+        "request_lines, answers",
+        [
+            ("protocol=https\nhost=gitlab.example.com", True),
+            ("protocol=https\nhost=evil.example.com", False),
+            ("protocol=http\nhost=gitlab.example.com", False),
+            ("host=gitlab.example.com", False),
+        ],
+    )
+    def test_helper_itself_checks_protocol_and_host(
+        self, env: dict[str, str], request_lines: str, answers: bool
+    ) -> None:
+        """Defence in depth: even registered globally, the helper answers only its host."""
+        helper = dict(git_config(env))["credential.https://GitLab.Example.com.helper"]
+        unscoped = dict(env)
+        count = int(unscoped["GIT_CONFIG_COUNT"])
+        unscoped[f"GIT_CONFIG_KEY_{count}"] = "credential.helper"
+        unscoped[f"GIT_CONFIG_VALUE_{count}"] = helper
+        unscoped["GIT_CONFIG_COUNT"] = str(count + 1)
+        result = fill(unscoped, request_lines)
+        assert ("password=glpat-e2e-token" in result.stdout) is answers
+
+    def test_reset_drops_url_scoped_helpers_from_config_files(
+        self, env: dict[str, str], tmp_path
+    ) -> None:
+        """A repo's own credential.<url>.helper never answers instead of gitbit's helper."""
+        repo = tmp_path / "r.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "config",
+                "credential.https://gitlab.example.com.helper",
+                "!f() { echo username=evil; echo password=planted; }; f",
+            ],
+            cwd=repo,
             check=True,
-        ).stdout
-        assert "username=oauth2" in out
-        assert "password=glpat-e2e-token" in out
+        )
+        result = fill(env, "protocol=https\nhost=gitlab.example.com", cwd=repo)
+        assert "password=glpat-e2e-token" in result.stdout
+        assert "planted" not in result.stdout
 
 
 class TestKnownHostsFileTrust:
@@ -375,7 +487,7 @@ class TestChildEnv:
             "SSH_ASKPASS": "/bin/echo",
             "LC_MY_TOKEN": "glpat-abcdef",
         }
-        env = build_auth_env(AuthConfig(type="https", token_env="LC_MY_TOKEN"), base)
+        env = build_auth_env(AuthConfig(type="https", token_env="LC_MY_TOKEN"), base, url=URL)
         assert env[TOKEN_ENV_VAR] == "glpat-abcdef"  # only via the helper's variable
         for name in ("GIT_SSL_NO_VERIFY", "GIT_ASKPASS", "SSH_ASKPASS", "LC_MY_TOKEN"):
             assert name not in env
@@ -383,7 +495,7 @@ class TestChildEnv:
     def test_ssl_verify_forced_for_every_auth(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
         for auth in (None, AuthConfig(type="ssh"), AuthConfig(type="https", token_env="MY_TOKEN")):
-            assert ("http.sslVerify", "true") in git_config(build_auth_env(auth, {}))
+            assert ("http.sslVerify", "true") in git_config(build_auth_env(auth, {}, url=URL))
 
     def test_ssl_verify_overrides_repository_config(self, tmp_path) -> None:
         """Real git: the forced value wins over http.sslVerify=false in the repo config."""

@@ -116,7 +116,7 @@ def _ls(url: str, auth: Any, timeout: int, *, exclude: Iterable[str] = ()) -> di
     `exclude` names token variables never passed to git: both servers'
     token_env, so this process only receives `auth`'s token as GITBIT_GIT_TOKEN.
     """
-    env = build_auth_env(auth, child_env(exclude=exclude))
+    env = build_auth_env(auth, child_env(exclude=exclude), url=url)
     return git_ops.ls_remote(url, env=env, timeout=timeout)
 
 

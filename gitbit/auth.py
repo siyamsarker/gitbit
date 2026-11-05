@@ -67,16 +67,35 @@ shell syntax in it (variables, pipes) is not interpreted.
 HTTPS authentication
 --------------------
 The token is read from the environment variable named by token_env and is
-never placed in a URL or on a command line. Instead, the git process receives:
+never placed in a URL or on a command line. build_auth_env() must be given
+the remote URL the git command talks to; for an https:// URL the git process
+receives:
 
   GITBIT_GIT_TOKEN=<token>
+  GITBIT_GIT_HOST=<host[:port] of the URL, lowercased>
   GIT_CONFIG_COUNT/KEY/VALUE entries that set
-      credential.helper=            (reset: ignore helpers from git config files)
-      credential.helper=!<inline helper that prints username and $GITBIT_GIT_TOKEN>
+      credential.helper=            (reset: ignore helpers from git config files,
+                                     including URL-scoped ones)
+      credential.https://<host[:port]>.helper=!<inline helper>
 
 git and git-lfs both ask this helper for credentials, so the token never lands
 in the mirror's .git/config, in `ps` output, or in git's error messages.
 Requires git 2.31+ (GIT_CONFIG_COUNT support).
+
+The token goes only to the remote's own https origin, in two layers:
+
+  1. git consults the helper only for requests matching the scoped key —
+     same scheme (https), host and port (git normalises case and default
+     ports). A redirect to another host, http://, or another port gets none.
+  2. The inline helper itself reads git's request from stdin and prints a
+     password only for protocol=https and a host= equal to $GITBIT_GIT_HOST
+     (compared case-insensitively); otherwise it prints nothing.
+
+For a URL that is not https:// (http://, ssh, scp-like, local path) no helper
+and no token are added, so a token is never sent in cleartext — even when
+allow_insecure_http permits an http:// remote. build_auth_env() raises
+AuthError when HTTPS auth is given without a URL (fail closed: there is
+nothing to scope the helper to).
 
 Credential safety
 -----------------
@@ -95,7 +114,7 @@ import os
 import re
 import shlex
 from typing import Iterable, Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlsplit, urlunparse
 
 from .config import AuthConfig, known_hosts_problem
 from .exceptions import AuthError
@@ -154,10 +173,20 @@ def child_env(exclude: Iterable[Optional[str]] = ()) -> dict[str, str]:
     }
 
 
+# Environment variable naming the only host[:port] the helper answers for.
+HOST_ENV_VAR = "GITBIT_GIT_HOST"
+
 # Inline git credential helper. git runs it via the shell with the action
-# ("get", "store" or "erase") as $1; only "get" should answer.
+# ("get", "store" or "erase") as $1 and the request ("key=value" lines ending
+# with a blank line) on stdin; only a "get" for https://$GITBIT_GIT_HOST is
+# answered. Hostnames are compared lowercased (git passes host= as written).
 _CREDENTIAL_HELPER = (
-    '!f() { test "$1" = get || exit 0; '
+    '!f() { test "$1" = get || exit 0; p=; h=; '
+    'while IFS= read -r l; do case "$l" in '
+    'protocol=*) p="${l#protocol=}";; host=*) h="${l#host=}";; "") break;; '
+    "esac; done; "
+    "h=$(printf '%s' \"$h\" | tr '[:upper:]' '[:lower:]'); "
+    'test "$p" = https && test -n "$h" && test "$h" = "$GITBIT_GIT_HOST" || exit 0; '
     'echo "username=${GITBIT_GIT_USERNAME}"; '
     'echo "password=${GITBIT_GIT_TOKEN}"; }; f'
 )
@@ -262,7 +291,9 @@ def _add_git_config(env: dict[str, str], key: str, value: str) -> None:
     env["GIT_CONFIG_COUNT"] = str(count + 1)
 
 
-def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[str, str]:
+def build_auth_env(
+    auth: AuthConfig | None, base_env: dict[str, str], url: Optional[str] = None
+) -> dict[str, str]:
     """Build the subprocess environment dictionary for a git command.
 
     Args:
@@ -272,6 +303,9 @@ def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[st
         base_env: The base environment to copy and augment. Should be
                   child_env() called by the calling thread, so each thread
                   gets its own allowlisted copy.
+        url:      The remote URL the git command talks to. Required for HTTPS
+                  auth: the credential helper is scoped to its origin, and no
+                  token is added unless it is an https:// URL.
 
     Returns:
         A new dict based on base_env with GIT_TERMINAL_PROMPT=0, SSH batch
@@ -305,13 +339,37 @@ def build_auth_env(auth: AuthConfig | None, base_env: dict[str, str]) -> dict[st
         env["GIT_SSL_CAINFO"] = auth.ca_bundle
 
     if auth is not None and auth.type == "https":
+        if url is None:
+            raise AuthError(
+                "https auth needs the remote URL to scope its credential helper "
+                "(internal error: build_auth_env called without url)"
+            )
+        host = _https_host(url)
+        if host is None:
+            # http://, ssh, scp-like or a local path: nothing may receive the token.
+            logger.debug("No HTTPS credentials for non-https remote %s", safe_url(url))
+            return env
         env[TOKEN_ENV_VAR] = read_token(auth)
         env["GITBIT_GIT_USERNAME"] = auth.username
-        # An empty helper value clears helpers configured in system/global git
-        # config, so only the token from this run is ever used.
+        env[HOST_ENV_VAR] = host.lower()
+        # An empty helper value clears every helper configured in git config
+        # files (URL-scoped ones too), so only the token from this run is used.
         _add_git_config(env, "credential.helper", "")
-        _add_git_config(env, "credential.helper", _CREDENTIAL_HELPER)
+        _add_git_config(env, f"credential.https://{host}.helper", _CREDENTIAL_HELPER)
     return env
+
+
+def _https_host(url: str) -> Optional[str]:
+    """Return host[:port] exactly as written in an https:// URL, else None.
+
+    git passes the same text as host= to credential helpers, and matches the
+    credential.<url>.helper key case-insensitively with default ports
+    normalised, so the URL's own spelling is used for both.
+    """
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return None
+    return parts.netloc.rpartition("@")[2]
 
 
 def safe_url(url: str) -> str:
