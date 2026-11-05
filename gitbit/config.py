@@ -120,7 +120,8 @@ class AuthConfig(BaseModel):
         known_hosts_file: Path of the known_hosts file ssh uses instead of
                      ~/.ssh/known_hosts. ~ and $ENVVAR are expanded. It must
                      be a regular file owned by the current user or root and
-                     not group/world-writable (known_hosts_problem());
+                     not group/world-writable, in directories nobody else can
+                     write to (trusted_known_hosts_path());
                      validate_config() reports violations as errors and
                      auth.build_auth_env() refuses to run with them.
     """
@@ -521,40 +522,68 @@ def _check_auth(
     return []
 
 
-def known_hosts_problem(path: str) -> Optional[str]:
-    """Return why `path` cannot be trusted as an SSH known_hosts file, or None if it can.
+def trusted_known_hosts_path(path: str) -> str:
+    """Resolve a known_hosts_file and check that nobody else can change it.
 
-    Symlinks are resolved first. The file must be an existing regular file
-    owned by the current user or root and not writable by group or others;
-    its directory must not be writable by group or others unless it has the
-    sticky bit (like /tmp, where others cannot replace the file).
+    Symlinks are resolved first, and the RESOLVED path is returned so ssh
+    opens exactly the file that was checked (ssh opens the file itself, so
+    gitbit cannot hand it an already-open, fstat-ed descriptor instead).
+    Then, from the root down, every ancestor directory must be owned by the
+    current user or root and must not be writable by group or others unless
+    it has the sticky bit (like /tmp, where others cannot rename or delete
+    entries they do not own). Finally the file must be a regular file owned by
+    the current user or root and not writable by group or others.
 
     Args:
         path: The configured (already ~/$VAR-expanded) known_hosts_file.
 
     Returns:
-        A human-readable reason, or None when the file is acceptable.
+        The resolved absolute path of the file.
+
+    Raises:
+        ValueError: With a human-readable reason when the file is unacceptable.
     """
+    uid = os.getuid()
     try:
         real = Path(path).resolve(strict=True)
         st = real.stat()
-        parent = real.parent.stat()
     except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
-        return f"SSH known_hosts file not found: {path}"
+        raise ValueError(f"SSH known_hosts file not found: {path}")
+    for directory in reversed(real.parents):  # "/" first
+        dst = directory.stat()
+        if dst.st_uid not in (uid, 0):
+            raise ValueError(
+                f"directory {directory} of SSH known_hosts file {path} is owned by uid "
+                f"{dst.st_uid}, not by the current user or root"
+            )
+        if dst.st_mode & 0o022 and not dst.st_mode & stat.S_ISVTX:
+            raise ValueError(
+                f"directory {directory} of SSH known_hosts file {path} is group- or "
+                "world-writable without the sticky bit (others could replace the file)"
+            )
     if not stat.S_ISREG(st.st_mode):
-        return f"SSH known_hosts file is not a regular file: {path}"
-    if st.st_uid not in (os.getuid(), 0):
-        return (
+        raise ValueError(f"SSH known_hosts file is not a regular file: {path}")
+    if st.st_uid not in (uid, 0):
+        raise ValueError(
             f"SSH known_hosts file {path} is owned by uid {st.st_uid}, "
             "not by the current user or root"
         )
     if st.st_mode & 0o022:
-        return f"SSH known_hosts file {path} is group- or world-writable; run chmod go-w on it"
-    if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:
-        return (
-            f"directory {real.parent} of SSH known_hosts file {path} is group- or "
-            "world-writable (others could replace the file)"
+        raise ValueError(
+            f"SSH known_hosts file {path} is group- or world-writable; run chmod go-w on it"
         )
+    return str(real)
+
+
+def known_hosts_problem(path: str) -> Optional[str]:
+    """Return why `path` cannot be trusted as an SSH known_hosts file, or None if it can.
+
+    See trusted_known_hosts_path() for the rules.
+    """
+    try:
+        trusted_known_hosts_path(path)
+    except ValueError as e:
+        return str(e)
     return None
 
 

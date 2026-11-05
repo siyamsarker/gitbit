@@ -252,6 +252,28 @@ class TestValidateConfig:
         }
         assert "group- or world-writable" in issues[0].message
 
+    def test_known_hosts_file_in_group_writable_ancestor_is_error(self, tmp_path: "Path") -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        outer = tmp_path / "outer"
+        (outer / "inner").mkdir(parents=True)
+        known = outer / "inner" / "known_hosts"
+        known.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="git@x.com:r.git",
+            dest="git@y.com:r.git",
+            dest_auth=AuthConfig(type="ssh", known_hosts_file=str(known)),
+        )
+        cfg = self._cfg(tmp_path, repos=[repo])
+        outer.chmod(0o775)
+        try:
+            issues = validate_config(cfg)
+        finally:
+            outer.chmod(0o755)
+        assert [(i.severity, i.field) for i in issues] == [("error", "dest_auth.known_hosts_file")]
+        assert str(outer.resolve()) in issues[0].message
+
     def test_explicit_accept_new_with_known_hosts_file_warns(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig
 

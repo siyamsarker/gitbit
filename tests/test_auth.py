@@ -360,8 +360,32 @@ class TestScopedCredentialHelper:
         assert "planted" not in result.stdout
 
 
+def ancestors_trusted(path) -> bool:
+    """True if every existing ancestor of `path` passes gitbit's directory checks.
+
+    Tests that expect a file to be ACCEPTED skip when the machine's own temp
+    directory ancestors would fail (system ownership is not assumed).
+    """
+    import os
+    import stat as st
+    from pathlib import Path
+
+    for d in reversed(Path(path).resolve().parents):
+        info = d.stat()
+        if info.st_uid not in (os.getuid(), 0):
+            return False
+        if info.st_mode & 0o022 and not info.st_mode & st.S_ISVTX:
+            return False
+    return True
+
+
 class TestKnownHostsFileTrust:
     """build_auth_env refuses a known_hosts file that is missing or could be tampered with."""
+
+    @pytest.fixture(autouse=True)
+    def _needs_trusted_tmp(self, tmp_path) -> None:
+        if not ancestors_trusted(tmp_path / "x"):
+            pytest.skip("this machine's temp directory has untrusted ancestors")
 
     def _auth(self, path) -> AuthConfig:
         return AuthConfig(type="ssh", known_hosts_file=str(path))
@@ -378,10 +402,51 @@ class TestKnownHostsFileTrust:
         known = self._known(tmp_path)
         assert "UserKnownHostsFile" in build_auth_env(self._auth(known), {})["GIT_SSH_COMMAND"]
 
-    def test_symlink_to_regular_file_accepted(self, tmp_path) -> None:
+    def test_symlink_is_resolved_for_ssh(self, tmp_path) -> None:
+        """ssh is given the validated target, not the symlink (which could be re-pointed)."""
+        target = self._known(tmp_path)
         link = tmp_path / "link"
-        link.symlink_to(self._known(tmp_path))
-        build_auth_env(self._auth(link), {})
+        link.symlink_to(target)
+        argv = shlex.split(build_auth_env(self._auth(link), {})["GIT_SSH_COMMAND"])
+        assert f"UserKnownHostsFile={target.resolve()}" in argv
+        assert f"UserKnownHostsFile={link}" not in argv
+
+    def test_group_writable_ancestor_rejected(self, tmp_path) -> None:
+        outer = tmp_path / "outer"
+        outer.mkdir()
+        inner = outer / "inner"
+        inner.mkdir(mode=0o700)
+        known = inner / "known_hosts"
+        known.write_text("")
+        known.chmod(0o600)
+        outer.chmod(0o775)  # group-writable, no sticky bit: inner could be swapped
+        try:
+            with pytest.raises(AuthError, match=f"directory {outer.resolve()} .*writable"):
+                build_auth_env(self._auth(known), {})
+        finally:
+            outer.chmod(0o700)
+
+    def test_sticky_world_writable_ancestor_accepted(self, tmp_path) -> None:
+        outer = tmp_path / "shared"
+        outer.mkdir()
+        inner = outer / "mine"
+        inner.mkdir(mode=0o700)
+        known = inner / "known_hosts"
+        known.write_text("")
+        known.chmod(0o600)
+        outer.chmod(0o1777)  # like /tmp: others cannot rename or delete our entries
+        try:
+            build_auth_env(self._auth(known), {})
+        finally:
+            outer.chmod(0o700)
+
+    def test_ancestor_owned_by_another_user_rejected(self, tmp_path, monkeypatch) -> None:
+        known = self._known(tmp_path)
+        # Pretend to be someone else: the first non-root ancestor is now foreign.
+        uid = known.stat().st_uid
+        monkeypatch.setattr("gitbit.config.os.getuid", lambda: uid + 4242)
+        with pytest.raises(AuthError, match="directory .* is owned by uid"):
+            build_auth_env(self._auth(known), {})
 
     @pytest.mark.parametrize("kind", ["missing", "dangling", "directory"])
     def test_missing_or_not_a_file_fails_closed(self, tmp_path, kind: str) -> None:
@@ -412,9 +477,22 @@ class TestKnownHostsFileTrust:
             known.parent.chmod(0o700)
 
     def test_file_owned_by_another_user_rejected(self, tmp_path, monkeypatch) -> None:
-        known = self._known(tmp_path)
-        monkeypatch.setattr("gitbit.config.os.getuid", lambda: known.stat().st_uid + 4242)
-        with pytest.raises(AuthError, match="owned by"):
+        import os
+        from pathlib import Path
+
+        known = self._known(tmp_path).resolve()
+        real_stat = Path.stat
+
+        def stat_with_foreign_leaf(self, *args, **kwargs):
+            result = real_stat(self, *args, **kwargs)
+            if self != known:
+                return result
+            fields = list(result[:10])
+            fields[4] = result.st_uid + 4242  # st_uid: someone else owns only the file
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(Path, "stat", stat_with_foreign_leaf)
+        with pytest.raises(AuthError, match="known_hosts file .* is owned by uid"):
             build_auth_env(self._auth(known), {})
 
     def test_root_owned_file_accepted(self, monkeypatch) -> None:

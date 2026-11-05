@@ -43,9 +43,11 @@ gitbit sets the GIT_SSH_COMMAND environment variable. The options used are:
 
   -o UserKnownHostsFile=<auth.known_hosts_file>   (only when configured)
       Use this known_hosts file instead of ~/.ssh/known_hosts (shell-quoted).
-      It must pass config.known_hosts_problem() (exists, regular file, owned
-      by the user or root, not group/world-writable) or AuthError is raised:
-      a missing file would silently fall back to trust-on-first-use.
+      The symlink-resolved path is passed, after config.trusted_known_hosts_path()
+      checked it (regular file owned by the user or root, not group/world-
+      writable, every ancestor directory owned by the user or root and not
+      group/world-writable unless sticky). Otherwise AuthError is raised: a
+      missing file would silently fall back to trust-on-first-use.
 
   -o BatchMode=yes
       Disables all interactive prompts. If the key fails, git exits immediately
@@ -116,7 +118,7 @@ import shlex
 from typing import Iterable, Optional
 from urllib.parse import urlparse, urlsplit, urlunparse
 
-from .config import AuthConfig, known_hosts_problem
+from .config import AuthConfig, trusted_known_hosts_path
 from .exceptions import AuthError
 from .redact import register_secret
 
@@ -205,10 +207,12 @@ def _ssh_options(auth: AuthConfig | None) -> list[str]:
     policy = auth.effective_host_key_policy if auth is not None else "accept-new"
     args = ["-o", f"StrictHostKeyChecking={policy}"]
     if auth is not None and auth.known_hosts_file:
-        problem = known_hosts_problem(auth.known_hosts_file)
-        if problem:
-            raise AuthError(problem)
-        args += ["-o", f"UserKnownHostsFile={auth.known_hosts_file}"]
+        try:
+            # The resolved path: ssh then opens exactly the file that was checked.
+            known_hosts = trusted_known_hosts_path(auth.known_hosts_file)
+        except ValueError as e:
+            raise AuthError(str(e)) from e
+        args += ["-o", f"UserKnownHostsFile={known_hosts}"]
     return args + ["-o", "BatchMode=yes"]
 
 
