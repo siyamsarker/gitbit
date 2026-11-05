@@ -853,7 +853,10 @@ class TestChildEnv:
         "planted",
         [
             "https://gitlab.example.com",
+            "https://gitlab.example.com/",
             "https://gitlab.example.com/g/p.git",
+            "https://gitlab.example.com/g/p.git/",
+            "https://gitlab.example.com/g/p.git//",
             "https://*.example.com",
         ],
     )
@@ -872,8 +875,11 @@ class TestChildEnv:
         )
 
         def effective(env: dict[str, str]) -> str:
+            return effective_for(URL, env)
+
+        def effective_for(url: str, env: dict[str, str]) -> str:
             return subprocess.run(
-                ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", URL],
+                ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", url],
                 cwd=repo,
                 capture_output=True,
                 text=True,
@@ -884,11 +890,15 @@ class TestChildEnv:
         generic_only = child_env()
         generic_only.update(GIT_CONFIG_COUNT="1")
         generic_only.update(GIT_CONFIG_KEY_0="http.sslVerify", GIT_CONFIG_VALUE_0="true")
-        assert effective(generic_only) == "false"  # the threat
+        # The threat: git matches http.* keys against the URL with '/' appended,
+        # which is the only form a planted '<remote>//' key applies to.
+        assert "false" in (effective(generic_only), effective_for(URL + "/", generic_only))
         assert effective(build_auth_env(None, child_env(), url=URL)) == "true"
-        assert ("http.https://gitlab.example.com/g/p.git.sslVerify", "true") in git_config(
-            build_auth_env(None, {}, url=URL)
-        )
+        # git matches http.* keys against the remote URL with '/' appended.
+        assert effective_for(URL + "/", build_auth_env(None, child_env(), url=URL)) == "true"
+        forced = git_config(build_auth_env(None, {}, url=URL))
+        assert ("http.https://gitlab.example.com/g/p.git.sslVerify", "true") in forced
+        assert ("http.https://gitlab.example.com/g/p.git//.sslVerify", "true") in forced
 
     def test_no_url_scoped_ssl_verify_for_non_http_remotes(self) -> None:
         for url in ("git@gitlab.example.com:g/p.git", "/srv/p.git", None):

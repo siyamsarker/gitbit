@@ -30,6 +30,7 @@ Exception hierarchy:
     ├── AuthError
     ├── DiskSpaceError
     ├── PrerequisiteError
+    │   └── TLSVerificationDisabledError
     ├── RemoteRejectedError
     ├── UnsafeLfsConfigError
     ├── LockError
@@ -117,6 +118,23 @@ class PrerequisiteError(GitMirrorError):
 
     Never retried: the condition does not change between attempts. Silently
     skipping the step instead would report success while data is missing.
+    """
+
+
+class TLSVerificationDisabledError(PrerequisiteError):
+    """Raised when git's configuration would disable TLS verification for a URL.
+
+    Before every git / git-lfs network operation over http(s), gitbit asks
+    git (`git config --get-urlmatch http.sslVerify <url>`, in the operation's
+    environment and directory) whether TLS verification is on. Some config
+    file (~/.gitconfig, /etc/gitconfig or the mirror's own config) turns it
+    off for that URL in a way gitbit's forced settings did not override, so
+    the operation is refused before any request is sent.
+
+    A PrerequisiteError: like a missing tool, it is a condition of this
+    machine's configuration — not a credential problem and not transient —
+    so it is never retried and callers that handle PrerequisiteError keep
+    working.
     """
 
 

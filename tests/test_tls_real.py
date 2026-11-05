@@ -22,6 +22,7 @@ import pytest
 
 from gitbit import git_ops
 from gitbit.auth import build_auth_env, child_env
+from gitbit.exceptions import GitMirrorError, TLSVerificationDisabledError
 
 pytestmark = pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
 
@@ -91,7 +92,7 @@ def _disable_verification_for(prefix: str, repo: Path) -> None:
     subprocess.run(["git", "config", f"http.{prefix}.sslVerify", "false"], cwd=repo, check=True)
 
 
-@pytest.mark.parametrize("suffix", ["", "/", "/g/p.git"])
+@pytest.mark.parametrize("suffix", ["", "/", "/g/p.git", "/g/p.git/", "/g/p.git//"])
 def test_git_keeps_tls_verification_against_scoped_sslverify_false(
     tmp_path: Path, https_server: tuple[int, list], suffix: str
 ) -> None:
@@ -162,3 +163,105 @@ def test_git_lfs_keeps_tls_verification_against_scoped_sslverify_false(
     )
     assert result.returncode != 0
     assert hits == []
+
+
+def _lfs_mirror(tmp_path: Path, url: str) -> Path:
+    """A bare mirror with one LFS pointer, its origin set to `url`."""
+    work = tmp_path / "work"
+    work.mkdir()
+    git_env = dict(child_env(), **_GIT_ID)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True, env=git_env)
+    (work / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+    (work / "a.bin").write_text(
+        "version https://git-lfs.github.com/spec/v1\n" f"oid sha256:{'b' * 64}\nsize 3\n"
+    )
+    subprocess.run(["git", "add", "."], cwd=work, check=True, env=git_env)
+    subprocess.run(["git", "commit", "-q", "-m", "c"], cwd=work, check=True, env=git_env)
+    mirror = tmp_path / "m.git"
+    subprocess.run(
+        ["git", "clone", "-q", "--mirror", str(work), str(mirror)], check=True, env=git_env
+    )
+    subprocess.run(["git", "remote", "set-url", "origin", url], cwd=mirror, check=True)
+    return mirror
+
+
+def _operations(url: str, mirror: Path, tmp_path: Path, env_for):
+    """Every git_ops network operation against `url`, each with env_for(url, lfs)."""
+    return {
+        "clone": lambda: git_ops.clone_mirror(
+            url, str(tmp_path / "clone"), env=env_for(url, False), timeout=30, dry_run=False
+        ),
+        "ls_remote": lambda: git_ops.ls_remote(url, env=env_for(url, False), timeout=30),
+        "fetch": lambda: git_ops.fetch_mirror(
+            str(mirror), url, env=env_for(url, False), timeout=30, dry_run=False
+        ),
+        "push": lambda: git_ops.push_mirror(
+            str(mirror), url, env=env_for(url, False), timeout=30, dry_run=False
+        ),
+        "lfs_fetch": lambda: git_ops.lfs_fetch_all(
+            str(mirror), url, env=env_for(url, True), timeout=30, dry_run=False
+        ),
+        "lfs_push": lambda: git_ops.lfs_push_all(
+            str(mirror), url, env=env_for(url, True), timeout=30, dry_run=False
+        ),
+    }
+
+
+@pytest.fixture()
+def single_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tenacity import stop_after_attempt
+
+    monkeypatch.setitem(git_ops._RETRY_POLICY, "stop", stop_after_attempt(1))
+
+
+@pytest.mark.parametrize("where", ["home", "repo"])
+@pytest.mark.parametrize("suffix", ["/g/p.git//", "/g/p.git/", "/g/p.git", "", "/"])
+def test_network_operations_never_talk_over_unverified_tls(
+    tmp_path: Path, https_server: tuple[int, list], single_attempt: None, suffix: str, where: str
+) -> None:
+    """N1: with gitbit's environment, no planted sslVerify=false lets a request through."""
+    port, hits = https_server
+    url = f"https://localhost:{port}/g/p.git"
+    mirror = _lfs_mirror(tmp_path, url)
+    scope = f"https://localhost:{port}{suffix}"
+    if where == "home":
+        (Path(os.environ["HOME"]) / ".gitconfig").write_text(
+            f'[http "{scope}"]\n\tsslVerify = false\n'
+        )
+    else:
+        subprocess.run(
+            ["git", "config", f"http.{scope}.sslVerify", "false"], cwd=mirror, check=True
+        )
+
+    def gitbit_env(u: str, lfs: bool) -> dict[str, str]:
+        env = build_auth_env(None, child_env(), url=u)
+        return env if not lfs else env  # lfs_* add lfs_env themselves
+
+    for name, run in _operations(url, mirror, tmp_path, gitbit_env).items():
+        with pytest.raises(GitMirrorError):
+            run()
+        assert hits == [], name
+
+
+def test_guard_fails_closed_before_any_request(
+    tmp_path: Path, https_server: tuple[int, list], single_attempt: None, monkeypatch
+) -> None:
+    """Layer 2 alone: if a planted key beats the forced ones, nothing is sent at all."""
+    port, hits = https_server
+    url = f"https://localhost:{port}/g/p.git"
+    mirror = _lfs_mirror(tmp_path, url)
+    (Path(os.environ["HOME"]) / ".gitconfig").write_text(
+        f'[http "https://localhost:{port}/g/p.git//"]\n\tsslVerify = false\n'
+        f'[http "https://localhost:{port}"]\n\tsslVerify = false\n'
+    )
+    # Simulate a gap in layer 1: only the generic key, as before N1.
+    generic = dict(child_env(), GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="1")
+    generic.update(GIT_CONFIG_KEY_0="http.sslVerify", GIT_CONFIG_VALUE_0="true")
+    monkeypatch.setattr(git_ops, "_tls_scopes", lambda remote_url: [])
+    control = subprocess.run(["git", "ls-remote", url], env=generic, capture_output=True)
+    assert hits, control.stderr  # without the guard git really talks to the server
+    hits.clear()
+    for name, run in _operations(url, mirror, tmp_path, lambda u, lfs: dict(generic)).items():
+        with pytest.raises(TLSVerificationDisabledError, match="disables TLS"):
+            run()
+        assert hits == [], name

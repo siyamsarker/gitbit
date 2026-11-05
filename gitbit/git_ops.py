@@ -134,6 +134,7 @@ from .exceptions import (
     GitOperationError,
     PrerequisiteError,
     RemoteRejectedError,
+    TLSVerificationDisabledError,
     UnsafeLfsConfigError,
 )
 from .redact import redact
@@ -468,6 +469,7 @@ def clone_mirror(
     if dry_run:
         _run_command(cmd, env=env, timeout=timeout, dry_run=True)
         return
+    ensure_tls_verification(src_url, env=env)
 
     def _attempt() -> None:
         shutil.rmtree(partial, ignore_errors=True)
@@ -512,6 +514,8 @@ def fetch_mirror(
         timeout=60,
         dry_run=dry_run,
     )
+    if not dry_run:
+        ensure_tls_verification(src_url, env=env, cwd=local_dir)
     _retryable_run(
         ["git", "fetch", "--prune", "origin", MIRROR_REFSPEC],
         cwd=local_dir,
@@ -549,6 +553,8 @@ def push_mirror(
         RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
         GitOperationError:   If git push fails after all retry attempts.
     """
+    if not dry_run:
+        ensure_tls_verification(dest_url, env=env, cwd=local_dir)
     _retryable_run(
         ["git", "push", "--prune", dest_url, MIRROR_REFSPEC]
         + [f"^{pattern}" for pattern in exclude_refs],
@@ -678,10 +684,46 @@ def _tls_scopes(remote_url: str) -> list[str]:
             continue
         parts = urlsplit(endpoint)
         origin = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}".lower()
-        for scope in (endpoint, origin, f"{origin}/"):
+        # '<endpoint>//' beats a planted '<endpoint>//' (git appends '/' to
+        # the URL it matches and strips one from keys); see auth.build_auth_env.
+        for scope in (endpoint, f"{endpoint.rstrip('/')}//", origin, f"{origin}/"):
             if scope not in scopes:
                 scopes.append(scope)
     return scopes
+
+
+def ensure_tls_verification(url: str, *, env: dict[str, str], cwd: str | None = None) -> None:
+    """Fail closed unless git's configuration keeps TLS verification on for `url`.
+
+    Runs `git config --get-urlmatch --bool http.sslVerify` for the URL and
+    its trailing-slash form (git matches http.* keys against the remote URL
+    with '/' appended) in exactly the environment and directory the network
+    operation will use, so every config file it would read is considered.
+    gitbit forces sslVerify=true for the known key shapes (auth.build_auth_env,
+    lfs_env); this check catches anything else instead of chasing variants.
+    Non-http(s) URLs (ssh, local paths, file://) are not checked.
+
+    Raises:
+        TLSVerificationDisabledError: If the effective value is not "true".
+    """
+    if urlsplit(url).scheme.lower() not in ("http", "https"):
+        return
+    for candidate in dict.fromkeys((url, url.rstrip("/") + "/")):
+        result = _run_command(
+            ["git", "config", "--get-urlmatch", "--bool", "http.sslVerify", candidate],
+            cwd=cwd,
+            env=env,
+            timeout=60,
+            check=False,
+        )
+        if result.stdout.strip() != "true":
+            raise TLSVerificationDisabledError(
+                f"git configuration disables TLS verification for {redact(candidate)} "
+                f"(http.sslVerify resolves to {result.stdout.strip() or 'nothing'!r}); "
+                "remove the http.<url>.sslVerify=false setting from ~/.gitconfig, the system "
+                "git config or the mirror's config — gitbit never talks to a server over "
+                "unverified TLS"
+            )
 
 
 def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
@@ -701,6 +743,13 @@ def lfs_env(env: dict[str, str], remote_url: str) -> dict[str, str]:
     for key, value in _LFS_SAFETY_CONFIG:
         add_git_config(forced, key, value)
     return forced
+
+
+def _ensure_lfs_tls(remote_url: str, env: dict[str, str], local_dir: str) -> None:
+    """ensure_tls_verification() for the forced and the server-discovery LFS endpoints."""
+    for endpoint in dict.fromkeys((lfs_endpoint(remote_url), _discovery_endpoint(remote_url))):
+        if endpoint is not None:
+            ensure_tls_verification(endpoint, env=env, cwd=local_dir)
 
 
 def lfs_fetch_all(
@@ -731,12 +780,14 @@ def lfs_fetch_all(
         GitOperationError:    If the LFS fetch fails after all retry attempts.
     """
     ensure_lfs()
+    forced = lfs_env(env, src_url)
     if not dry_run:
         check_lfsconfig(local_dir, src_url)
+        _ensure_lfs_tls(src_url, forced, local_dir)
     _retryable_run(
         ["git", "lfs", "fetch", "--all", "origin"],
         cwd=local_dir,
-        env=lfs_env(env, src_url),
+        env=forced,
         timeout=timeout,
         dry_run=dry_run,
     )
@@ -766,12 +817,14 @@ def lfs_push_all(
                               (including objects missing locally).
     """
     ensure_lfs()
+    forced = lfs_env(env, dest_url)
     if not dry_run:
         check_lfsconfig(local_dir, dest_url)
+        _ensure_lfs_tls(dest_url, forced, local_dir)
     _retryable_run(
         ["git", "lfs", "push", "--all", dest_url],
         cwd=local_dir,
-        env=lfs_env(env, dest_url),
+        env=forced,
         timeout=timeout,
         dry_run=dry_run,
     )
@@ -796,7 +849,11 @@ def ls_remote(url: str, *, env: dict[str, str], timeout: int) -> dict[str, str]:
 
     Peeled tag entries ('refs/tags/x^{}') and the symbolic 'HEAD' entry are
     left out, so the result is directly comparable with local_refs().
+
+    Raises:
+        TLSVerificationDisabledError: If git config disables TLS for `url`.
     """
+    ensure_tls_verification(url, env=env)
     out = _retryable_run(["git", "ls-remote", url], env=env, timeout=timeout).stdout
     refs: dict[str, str] = {}
     for line in out.splitlines():

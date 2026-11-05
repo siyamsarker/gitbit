@@ -396,10 +396,14 @@ def build_auth_env(
     add_git_config(env, "http.sslVerify", "true")
     if url is not None and urlsplit(url).scheme.lower() in ("http", "https"):
         # git's urlmatch prefers the most specific http.<url>.* key, so a
-        # URL-scoped sslVerify=false would beat the generic key above. The
-        # exact remote URL is the most specific key that can match it, and
-        # among equally specific keys the command-scope one is read last.
+        # URL-scoped sslVerify=false would beat the generic key above. git
+        # matches the remote URL with '/' appended and strips one trailing
+        # '/' from keys, so '<remote>//' is the most specific key that can
+        # match; among equally specific keys the command-scope one is read
+        # last. Variants not covered here are caught by
+        # git_ops.ensure_tls_verification before any network operation.
         add_git_config(env, f"http.{url}.sslVerify", "true")
+        add_git_config(env, f"http.{url.rstrip('/')}//.sslVerify", "true")
     # By default a server (or proxy) cannot silently send the mirror to other
     # content via an HTTP redirect; the scoped helper already protects the token.
     add_git_config(env, "http.followRedirects", "initial" if follow_redirects else "false")
