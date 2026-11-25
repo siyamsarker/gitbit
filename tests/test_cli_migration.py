@@ -11,7 +11,7 @@ from click.testing import CliRunner
 
 from gitbit import cli
 from gitbit.cli import main
-from gitbit.exceptions import GitLabAPIError
+from gitbit.exceptions import GitLabAPIError, OperationCancelled
 from gitbit.lock import run_lock
 from tests.test_migrate import World
 
@@ -241,3 +241,78 @@ class TestInterruptedMigration:
         state = json.loads(cli.STATE_FILE.read_text())
         assert state["repos"]["g__app"]["last_sync_status"] == "interrupted"
         assert world.dst.calls == []
+
+
+class TestEveryGitCommandIsInterruptible:
+    """Review: preflight and verify run git too; a hangup must not leave it running."""
+
+    def test_verify_stops_writes_the_report_and_exits_129(
+        self, world: World, config: str, mocker: Any, tmp_path: Path
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        assert world.run().success
+
+        def hangup(*a: Any, **k: Any) -> dict:
+            cancel.request(signal.SIGHUP)
+            raise OperationCancelled("interrupted (SIGHUP)")
+
+        mocker.patch("gitbit.migrate._ls", side_effect=hangup)
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 129, result.output
+        assert "Interrupted (SIGHUP)" in result.output
+        assert "Re-run with: gitbit verify -c" in result.output
+        assert json.loads(report.read_text())["ok"] is False
+
+    def test_verify_starts_no_project_after_an_interruption(
+        self, world: World, config: str, mocker: Any, tmp_path: Path
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        verify = mocker.patch("gitbit.cli.verify_project")
+        verify.side_effect = lambda ctx, project: cancel.request(signal.SIGQUIT) or (
+            __import__("gitbit.verify", fromlist=["VerifyReport"]).VerifyReport(
+                project.name, project.source_path, project.target_path
+            )
+        )
+        world.cfg.projects.append(type(world.project)(source_path="g/other"))
+        path = tmp_path / "migrate2.json"
+        path.write_text(world.cfg.model_dump_json(by_alias=True))
+        result = invoke("verify", "-c", str(path))
+        assert result.exit_code == 131 and verify.call_count == 1
+
+    def test_preflight_interrupted_exits_with_the_signal_code(
+        self, world: World, config: str, mocker: Any
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        def interrupted(*a: Any, **k: Any) -> Any:
+            cancel.request(signal.SIGTERM)
+            raise OperationCancelled("interrupted (SIGTERM)")
+
+        mocker.patch("gitbit.cli.run_preflight", side_effect=interrupted)
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 143 and "Re-run with: gitbit preflight -c" in result.output
+
+    def test_signal_at_the_migrate_prompt_starts_nothing(
+        self, world: World, config: str, mocker: Any
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        def confirm(*a: Any, **k: Any) -> bool:
+            cancel.request(signal.SIGHUP)  # the terminal closed while the prompt waited
+            return True
+
+        mocker.patch("gitbit.cli.click.confirm", side_effect=confirm)
+        run = mocker.patch("gitbit.cli.run_parallel")
+        result = invoke("migrate", "-c", config)
+        assert result.exit_code == 129 and not run.called

@@ -160,3 +160,87 @@ def test_migrate_stops_during_export_and_records_every_project(
     journal = json.loads((tmp_path / "work" / "journal" / "g__one.json").read_text())
     assert journal["status"] == "interrupted" and journal["failed_stage"] == "export"
     assert not (tmp_path / "work" / "journal" / "g__two.json").exists()
+
+
+def _start_session(args: list[str], home: Path, log: Path) -> subprocess.Popen:
+    """Like a terminal job: the CLI leads its own session and process group."""
+    with open(log, "wb") as out:
+        return subprocess.Popen(
+            [sys.executable, *args],
+            cwd=ROOT,
+            env=_env(home),
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+@pytest.mark.parametrize("signum, code", [(signal.SIGHUP, 129), (signal.SIGQUIT, 131)])
+def test_hangup_of_the_terminal_stops_git_and_saves_state(
+    tmp_path: Path, slow_remote: tuple[Path, Path, Path], signum: int, code: int
+) -> None:
+    """Review: git runs in its own session, so a terminal hangup (SIGHUP to
+    gitbit's process group) killed gitbit and left git running, state unsaved."""
+    home, config, pidfile = slow_remote
+    log = tmp_path / "out.log"
+    process = _start_session(["-m", "gitbit", "sync-all", "-c", str(config)], home, log)
+    try:
+        _wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) >= 2)
+        pids = [int(p) for p in pidfile.read_text().split()]
+        os.killpg(process.pid, signum)  # what the tty driver does on hangup
+        assert process.wait(timeout=60) == code, log.read_text()
+    finally:
+        if process.poll() is None:
+            process.kill()
+    _wait_for(lambda: not any(_alive(p) for p in pids), seconds=15)
+    state = json.loads((home / ".gitbit" / "state.json").read_text())["repos"]
+    assert state["RepoA"]["last_sync_status"] == "interrupted"
+
+
+def test_hangup_during_single_sync(tmp_path: Path, slow_remote: tuple[Path, Path, Path]) -> None:
+    home, config, pidfile = slow_remote
+    source = tmp_path / "source"
+    log = tmp_path / "out.log"
+    args = ["-m", "gitbit", "sync", "--source", str(source), "--dest"]
+    args += [str(tmp_path / "dest-a.git"), "--mirrors-dir", str(tmp_path / "single")]
+    process = _start_session(args, home, log)
+    try:
+        _wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) >= 2)
+        pids = [int(p) for p in pidfile.read_text().split()]
+        os.killpg(process.pid, signal.SIGHUP)
+        assert process.wait(timeout=60) == 129, log.read_text()
+    finally:
+        if process.poll() is None:
+            process.kill()
+    _wait_for(lambda: not any(_alive(p) for p in pids), seconds=15)
+    assert "Interrupted (SIGHUP)" in log.read_text()
+
+
+@pytest.mark.parametrize("harness", ["sync-all", "migrate"])
+def test_second_ctrl_c_cannot_lose_the_state(
+    tmp_path: Path, slow_remote: tuple[Path, Path, Path], harness: str
+) -> None:
+    """Review: the handlers were removed before the state was saved, so a second
+    Ctrl-C raised KeyboardInterrupt there and state.json was never written."""
+    home, config, pidfile = slow_remote
+    log = tmp_path / "out.log"
+    if harness == "sync-all":
+        process = _start(["-m", "gitbit", "sync-all", "-c", str(config)], home, log)
+        ready = lambda: pidfile.exists() and len(pidfile.read_text().split()) >= 2  # noqa: E731
+    else:
+        process = _start(["-m", "tests.interrupt_harness", str(tmp_path)], home, log)
+        ready = lambda: (tmp_path / "exporting").exists()  # noqa: E731
+    try:
+        _wait_for(ready)
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.05)
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=60) == 130, log.read_text()
+    finally:
+        if process.poll() is None:
+            process.kill()
+    assert "Traceback" not in log.read_text()
+    state = json.loads((home / ".gitbit" / "state.json").read_text())["repos"]
+    assert all(entry["last_sync_status"] == "interrupted" for entry in state.values())
+    assert len(state) == 2

@@ -362,6 +362,10 @@ def _execute(
             cancel.kill_group(process)
             process.communicate()
             raise
+        if cancel.requested():
+            # git has exited; a grandchild (e.g. one that ignores SIGTERM) must not
+            # outlive it.
+            cancel.kill_group(process)
     finally:
         cancel.release(process)
     return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)

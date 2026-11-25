@@ -118,9 +118,12 @@ class TestChildren:
 
 
 class TestHandlers:
-    @pytest.mark.parametrize("signum, code", [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+    @pytest.mark.parametrize(
+        "signum, code",
+        [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGQUIT, 131)],
+    )
     def test_signal_requests_and_restore(self, signum: int, code: int, caplog) -> None:
-        before = signal.getsignal(signum)
+        before = {sig: signal.getsignal(sig) for sig in cancel.SIGNALS}
         restore = cancel.install_handlers()
         try:
             os.kill(os.getpid(), signum)
@@ -128,11 +131,110 @@ class TestHandlers:
             while not cancel.requested() and time.monotonic() < deadline:
                 time.sleep(0.01)
             os.kill(os.getpid(), signum)  # a second signal: no second message
+            while "received: stopping" not in caplog.text and time.monotonic() < deadline:
+                time.sleep(0.01)
         finally:
             restore()
         assert cancel.requested() and cancel.exit_code() == code
-        assert signal.getsignal(signum) is before
+        assert {sig: signal.getsignal(sig) for sig in cancel.SIGNALS} == before
         assert caplog.text.count("received: stopping") == 1
+        # Logged by the watcher thread, never inside the signal handler.
+        record = next(r for r in caplog.records if "received: stopping" in r.getMessage())
+        assert record.threadName == "gitbit-cancel"
+
+    def test_handler_only_sets_flags_and_signals(self, mocker: Any) -> None:
+        log = mocker.patch.object(cancel.logger, "warning")
+        timer = mocker.patch("gitbit.cancel.threading.Timer")
+        cancel._handler(signal.SIGTERM, None)
+        assert cancel.requested()
+        log.assert_not_called()
+        timer.assert_not_called()
+
+    def test_watcher_stops_with_nothing_to_do(self) -> None:
+        restore = cancel.install_handlers()
+        restore()
+        time.sleep(0.2)
+        assert not any(t.name == "gitbit-cancel" for t in threading.enumerate())
+
+    def test_watcher_escalates_after_the_grace_period(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(cancel, "GRACE_SECONDS", 0.3)
+        pidfile = tmp_path / "pids"
+        process = cancel.spawn(["sh", "-c", f"trap '' TERM; echo $$ > {pidfile}; sleep 60"])
+        _wait_for_lines(pidfile, 1)
+        restore = cancel.install_handlers()
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            assert process.wait(10) == -signal.SIGKILL
+        finally:
+            restore()
+            cancel.release(process)
+
+    def test_default_sigint_for_a_prompt(self) -> None:
+        restore = cancel.install_handlers()
+        try:
+            with cancel.default_sigint():
+                with pytest.raises(KeyboardInterrupt):
+                    os.kill(os.getpid(), signal.SIGINT)
+                    time.sleep(1)
+            assert signal.getsignal(signal.SIGINT) is cancel._handler
+        finally:
+            restore()
+        assert not cancel.requested()
+
+
+class TestGrandchildren:
+    def test_group_is_killed_when_the_leader_exited_but_a_grandchild_ignores_sigterm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review (c): the leader exits on SIGTERM, its grandchild ignores it."""
+        monkeypatch.setattr(cancel, "GRACE_SECONDS", 0.3)
+        pidfile = tmp_path / "pids"
+        process = cancel.spawn(
+            [
+                "sh",
+                "-c",
+                f"sh -c \"trap '' TERM; echo \\$\\$ > {pidfile}; exec sleep 60\" "
+                ">/dev/null 2>&1 & wait",
+            ]
+        )
+        grandchild = _wait_for_lines(pidfile, 1)
+        cancel.request(signal.SIGTERM)
+        process.wait(10)  # the leader exits on SIGTERM
+        cancel.release(process)
+        assert _wait_dead(grandchild) == []
+
+    def test_run_command_leaves_no_grandchild(self, tmp_path: Path) -> None:
+        pidfile = tmp_path / "pids"
+        outcome: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                _run_command(
+                    [
+                        "sh",
+                        "-c",
+                        f"sh -c \"trap '' TERM; echo \\$\\$ > {pidfile}; exec sleep 60\" "
+                        ">/dev/null 2>&1 & wait",
+                    ]
+                )
+            except BaseException as e:  # noqa: B036 - recorded for the assertion
+                outcome["error"] = e
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        grandchild = _wait_for_lines(pidfile, 1)
+        cancel.request(signal.SIGINT)
+        thread.join(15)
+        assert isinstance(outcome.get("error"), OperationCancelled)
+        assert _wait_dead(grandchild) == []
+
+    def test_atexit_kills_tracked_children(self) -> None:
+        process = cancel.spawn(["sleep", "60"])
+        cancel._kill_all_children()
+        assert process.wait(10) == -signal.SIGKILL
+        cancel.release(process)
 
 
 class TestRunCommand:
