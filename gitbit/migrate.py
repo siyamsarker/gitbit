@@ -732,8 +732,23 @@ def build_context(
     factory = client_factory or (lambda server: client_for(server, timeout=timeout))
     src = factory(cfg.gitlab.source)
     dst = factory(cfg.gitlab.dest)
-    try:
-        src_version, dst_version = src.version(), dst.version()
-    except GitLabAPIError as e:
-        raise MigrationError(f"cannot read GitLab versions: {e}") from e
+    src_version = _server_version(src, "source", cfg.gitlab.source)
+    dst_version = _server_version(dst, "destination", cfg.gitlab.dest)
     return MigrationContext(cfg, src, dst, src_version, dst_version, force_overwrite)
+
+
+def _server_version(client: GitLabClient, side: str, server: Any) -> Version:
+    """GET /version of one server; a failure names the server and, for HTTP 401
+    or 403, the token variable to check."""
+    try:
+        return client.version()
+    except GitLabAPIError as e:
+        hint = ""
+        if e.status in (401, 403):
+            hint = (
+                f"; check the token in {server.token_env} (an administrator's personal "
+                "access token with the api scope, for this server)"
+            )
+        raise MigrationError(
+            f"cannot read the {side} GitLab version ({server.url}): {e}{hint}"
+        ) from e

@@ -172,6 +172,18 @@ class TestTransport:
             client.schedule_export(1)
 
     @responses.activate
+    def test_certificate_error_is_not_retried(self, client: GitLabClient, sleeps: list) -> None:
+        responses.get(
+            f"{API}/user",
+            body=requests.exceptions.SSLError("[SSL: CERTIFICATE_VERIFY_FAILED] self-signed"),
+        )
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert len(responses.calls) == 1 and sleeps == []
+        assert f"TLS certificate verification failed for {BASE}" in str(exc.value)
+        assert '"ca_bundle"' in str(exc.value)
+
+    @responses.activate
     def test_error_message_redacts_token(self, client: GitLabClient) -> None:
         responses.get(f"{API}/user", status=401, body="bad token glpat-api-token-xyz")
         with pytest.raises(GitLabAPIError) as exc:

@@ -12,6 +12,8 @@ Only the endpoints the migration needs are implemented. Every request:
     bundle may replace the trust store but cannot disable verification);
     proxy variables keep working because trust_env stays enabled,
   - follows redirects itself (see "Redirects" below),
+  - fails at once on a TLS error (e.g. an untrusted certificate: retrying
+    cannot help), naming the server and the ca_bundle setting,
   - retries idempotent requests (GET) on connection errors, HTTP 429 and
     HTTP 5xx with exponential backoff, honouring Retry-After (seconds or an
     HTTP-date) up to _MAX_RETRY_AFTER seconds; a server asking for a longer
@@ -360,6 +362,17 @@ class GitLabClient:
                 )
                 if resp.status_code in ok and not stream:
                     resp.content  # noqa: B018 # read the body now
+            except requests.exceptions.SSLError as e:
+                # A certificate the trust store rejects is rejected again on every
+                # attempt: fail at once (retrying cost about a minute).
+                raise GitLabAPIError(
+                    clean(
+                        f"{method} {path}: TLS certificate verification failed for "
+                        f"{self.base_url} ({e}). If this server's certificate is issued by "
+                        'a private or self-signed CA, set "ca_bundle" for this server in '
+                        "the config to a PEM file containing that CA"
+                    )
+                ) from e
             except requests.RequestException as e:
                 if idempotent and attempt < _MAX_ATTEMPTS:
                     self._backoff(attempt, None, f"{method} {path}: {e}")

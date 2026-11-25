@@ -496,3 +496,27 @@ def test_http_key_allowlist_real_git(
     else:
         with pytest.raises(TLSTrustOverrideError, match=key.lower()):
             check()
+
+
+def test_api_certificate_error_fails_fast_and_names_ca_bundle(
+    https_server: tuple[int, list], tmp_path: Path
+) -> None:
+    """Lab: a GitLab API call to a server whose certificate is not trusted was
+    retried 6 times with backoff (about 62 s). It fails at once now, with a
+    message naming the server and the 'ca_bundle' setting."""
+    import time
+
+    from gitbit.exceptions import GitLabAPIError
+    from gitbit.gitlab_api import GitLabClient
+
+    port, hits = https_server
+    sleeps: list = []
+    client = GitLabClient(f"https://127.0.0.1:{port}", "glpat-tls-test", sleep=sleeps.append)
+    start = time.perf_counter()
+    with pytest.raises(GitLabAPIError) as exc:
+        client.version()
+    assert time.perf_counter() - start < 5
+    assert sleeps == [] and hits == []  # one attempt; the handshake failed
+    message = str(exc.value)
+    assert "TLS certificate verification failed" in message
+    assert f"https://127.0.0.1:{port}" in message and "ca_bundle" in message

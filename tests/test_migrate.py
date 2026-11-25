@@ -821,14 +821,37 @@ class TestBuildContext:
         assert ctx.dst_version == Version(16, 10, 0)
         assert ctx.force_overwrite is True
 
-    def test_version_error(self, world: World) -> None:
-        def broken() -> Version:
-            raise GitLabAPIError("HTTP 401")
+    @pytest.mark.parametrize("side, url", [("source", SRC_URL), ("destination", DST_URL)])
+    def test_version_error_names_the_server(self, world: World, side: str, url: str) -> None:
+        """Lab: 'cannot read GitLab versions: GET /version returned HTTP 401' did
+        not say which server refused the token."""
 
-        world.src.version = broken  # type: ignore[method-assign]
+        def broken() -> Version:
+            raise GitLabAPIError("GET /version returned HTTP 401: 401 Unauthorized", status=401)
+
+        client = world.src if side == "source" else world.dst
+        client.version = broken  # type: ignore[method-assign]
         clients = iter([world.src, world.dst])
-        with pytest.raises(MigrationError, match="cannot read GitLab versions"):
+        with pytest.raises(MigrationError) as exc:
             build_context(world.cfg, client_factory=lambda server: next(clients))
+        message = str(exc.value)
+        assert message.startswith(f"cannot read the {side} GitLab version ({url}): ")
+        assert "HTTP 401" in message
+        token_env = "OLD_T" if side == "source" else "NEW_T"
+        assert f"check the token in {token_env}" in message
+
+    def test_version_error_without_a_token_problem_has_no_token_hint(self, world: World) -> None:
+        def broken() -> Version:
+            raise GitLabAPIError("GET /version failed: connection refused")
+
+        world.dst.version = broken  # type: ignore[method-assign]
+        clients = iter([world.src, world.dst])
+        with pytest.raises(MigrationError) as exc:
+            build_context(world.cfg, client_factory=lambda server: next(clients))
+        assert str(exc.value) == (
+            f"cannot read the destination GitLab version ({DST_URL}): "
+            "GET /version failed: connection refused"
+        )
 
 
 class TestLsAndVerifyBranches:
