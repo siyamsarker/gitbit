@@ -21,7 +21,7 @@ is passed through clean() first.
                             (see clean() for the guarantee). If no '***' is
                             left to show that a secret was there,
                             ' [secret redacted]' is appended.
-  truncate(text)          — keep only the head and tail of untrusted text
+  truncate(text)          — keep only the head and tail of cleaned text
                             longer than MAX_UNTRUSTED_TEXT (64 KiB), where
                             git or server output enters a message.
   RedactingFilter         — logging.Filter that applies clean() to every
@@ -126,6 +126,10 @@ class _Secret:
     fragments: frozenset[str]
     # Last character -> lengths of value's proper prefixes ending with it.
     prefix_ends: dict[str, tuple[int, ...]]
+    # Shift-and tables for _interleaved_spans(): character -> bit c + 1 for
+    # each c where value[c] (forward) or value[-1 - c] (backward) is it.
+    forward: dict[str, int]
+    backward: dict[str, int]
 
     @classmethod
     def of(cls, value: str) -> _Secret:
@@ -133,13 +137,20 @@ class _Secret:
         subsequence = "".join(f"(?>[^{re.escape(c)}]*){re.escape(c)}" for c in value)
         size = max(_MIN_FRAGMENT_LEN, len(value) // 2)
         ends: dict[str, list[int]] = {}
-        for count in range(1, len(value)):
-            ends.setdefault(value[count - 1], []).append(count)
+        forward: dict[str, int] = {}
+        backward: dict[str, int] = {}
+        for count, char in enumerate(value, start=1):
+            if count < len(value):
+                ends.setdefault(char, []).append(count)
+            forward[char] = forward.get(char, 0) | 1 << count
+            backward[value[-count]] = backward.get(value[-count], 0) | 1 << count
         return cls(
             value=value,
             subsequence=re.compile(subsequence),
             fragments=frozenset(value[i : i + size] for i in range(len(value) - size + 1)),
             prefix_ends={c: tuple(counts) for c, counts in ends.items()},
+            forward=forward,
+            backward=backward,
         )
 
 
@@ -244,11 +255,6 @@ def _tokens(text: str) -> list[tuple[int, int, bool]]:
     return tokens
 
 
-def _keep_earliest(states: dict[int, int], count: int, origin: int) -> None:
-    if states.get(count, origin) >= origin:
-        states[count] = origin
-
-
 def _interleaved_spans(
     text: str, tokens: list[tuple[int, int, bool]], secret: _Secret
 ) -> list[tuple[int, int]]:
@@ -264,49 +270,86 @@ def _interleaved_spans(
     takes the removed tokens right before it, so no introducer is left to
     take the mask that replaces it.
 
-    This is a non-deterministic automaton run over the tokens: the states are
-    how many of the secret's characters are matched, each with the earliest
-    start. Linear in len(text) times len(secret); no backtracking, so a server
-    cannot make it slow with ambiguous input.
+    A non-deterministic automaton run bit-parallel (shift-and): bit c of
+    `state` is set when the secret's first c characters are matched. Each
+    character costs a few integer operations, whatever the number of active
+    states; kept runs are skipped at C speed while no state is active. Where
+    a match ends, _span_start() finds where it begins. No backtracking: a
+    server cannot make this slow with ambiguous input.
     """
     value = secret.value
     size = len(value)
-    states: dict[int, int] = {}  # characters of the secret matched -> earliest start
+    done = 1 << size
+    forward = secret.forward
     spans: list[tuple[int, int]] = []
-    noise_start = 0  # where the removed tokens right before the current token begin
-    after_noise = False
-    for start, end, removed in tokens:
-        new: dict[int, int] = {}
+    state = 0
+    for index, (start, end, removed) in enumerate(tokens):
         if removed:
-            if not after_noise:
-                noise_start, after_noise = start, True
-            chunk = text[start:end]
-            new.update(states)  # every character of the chunk skipped
-            for done, origin in [*states.items(), (0, noise_start)]:
-                matched, pos = done, 0
-                while matched < size and (pos := chunk.find(value[matched], pos)) >= 0:
-                    matched += 1
-                    pos += 1
-                for count in range(done + 1, matched + 1):
-                    if count == size:
-                        spans.append((origin, end))
-                    else:
-                        _keep_earliest(new, count, origin)
+            state |= 1  # a match may start anywhere in a removed token
+            for char in text[start:end]:
+                state |= (state << 1) & forward.get(char, 0)
+            state &= ~1
+            if state & done:
+                spans.append((_span_start(text, tokens, index, end, secret, spans), end))
+                state &= ~done
         else:
-            run = text[start:end]
-            for done, origin in states.items():
-                rest = value[done:]
-                if run.startswith(rest):
-                    spans.append((origin, start + len(rest)))
-                elif value.startswith(run, done):
-                    _keep_earliest(new, done + len(run), origin)
-            for count in secret.prefix_ends.get(run[-1], ()):
-                if run.endswith(value[:count]):
-                    whole = count == len(run) and after_noise
-                    _keep_earliest(new, count, noise_start if whole else end - count)
-            after_noise = False
-        states = new
+            pos = start
+            while state and pos < end:  # kept characters must all be taken
+                state = (state << 1) & forward.get(text[pos], 0)
+                pos += 1
+                if state & done:
+                    spans.append((_span_start(text, tokens, index, pos, secret, spans), pos))
+                    state &= ~done
+            for count in secret.prefix_ends.get(text[end - 1], ()):
+                if text.endswith(value[:count], start, end):  # a match may start here
+                    state |= 1 << count
     return spans
+
+
+def _span_start(
+    text: str,
+    tokens: list[tuple[int, int, bool]],
+    index: int,
+    end: int,
+    secret: _Secret,
+    spans: list[tuple[int, int]],
+) -> int:
+    """Where the latest match ending at `end` (in tokens[index]) begins.
+
+    The automaton of _interleaved_spans() run backwards from `end`. A match
+    that begins in a removed token begins at that token's start; one that
+    begins at the start of a token takes the removed tokens before it too.
+    Once the scan reaches the previous span's end, the two spans overlap and
+    are merged, so the previous span's start is returned: no character is
+    scanned backwards twice.
+    """
+    done = 1 << len(secret.value)
+    backward = secret.backward
+    limit = spans[-1][1] if spans else -1
+    state = 1
+    stop = end
+    while True:
+        start, _, removed = tokens[index]
+        if stop <= limit:
+            return spans[-1][0]
+        if removed:
+            for char in reversed(text[start:stop]):
+                state |= (state << 1) & backward.get(char, 0)
+            found = start if state & done else -1
+        else:
+            pos = stop
+            while not state & done and pos > start:
+                pos -= 1
+                state = (state << 1) & backward.get(text[pos], 0)
+            found = pos if state & done else -1
+        if found == start:
+            while index > 0 and tokens[index - 1][2] and tokens[index - 1][1] > limit:
+                index -= 1
+            return tokens[index][0]
+        if found >= 0:
+            return found
+        index -= 1
+        stop = tokens[index][1]
 
 
 def _mask_spans(text: str, spans: list[tuple[int, int]]) -> tuple[str, int]:
@@ -372,7 +415,7 @@ def clean(text: str) -> str:
     escape or format characters a server interleaved with it; and when
     anything was masked, the result shows '***' or ends with
     ' [secret redacted]'. Shorter pieces of a secret that is not there in
-    full (for instance cut by truncate()) can remain.
+    full can remain (hence truncate() only after clean()).
 
     Steps, after removing invisible format characters:
       1. redact(): every intact secret and URL credential.
@@ -415,8 +458,10 @@ def clean(text: str) -> str:
 def truncate(text: str, limit: int = MAX_UNTRUSTED_TEXT) -> str:
     """Return text cut to its first and last limit // 2 characters if it is longer.
 
-    Applied where server or git output enters a message (before clean()), so
-    a server cannot make gitbit log, store or process megabytes of text. The
+    Applied to the clean()ed text where server or git output enters a message,
+    so a server cannot make gitbit log or store megabytes of text. Always cut
+    after clean(), never before: a cut through a secret would leave pieces
+    clean() no longer recognises (clean() is linear-time on any input). The
     removed middle is replaced by a line saying how many characters it had.
 
     Args:

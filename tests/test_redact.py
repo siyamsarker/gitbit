@@ -585,8 +585,9 @@ class TestLinearTime:
     )
     def test_interleaving_search_is_linear(self, unit: str) -> None:
         """Worst cases for _interleaved_spans(): the token's characters in order,
-        over and over, with removed characters between them (~0.3 s here, and
-        linear: 1 MB takes about 4x as long)."""
+        over and over, with removed characters between them. 256 KiB here so
+        the bound holds under coverage tracing too; without it 1 MB of each
+        takes under 0.5 s (linear)."""
         register_secret(ATTACK)
         text = unit * ((MB // 4) // len(unit))
         start = time.perf_counter()
