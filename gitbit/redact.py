@@ -137,6 +137,15 @@ def clean(text: str) -> str:
     sequence's final byte, leaving a fragment the second redact() no longer
     recognises; the first redact() masks the intact token before that. Use
     this at every sink (console, log, exceptions, state file, reports).
+
+    Known, accepted limitation: the first pass's '***' is ordinary text to
+    sanitize(), and '*' is a CSI intermediate byte, so a mask right after an
+    escape introducer can be consumed with it ('token=<ESC>[' + token + ' end'
+    gives 'token=nd'); a mask inside an OSC/DCS string is removed with it.
+    No part of the secret is shown, only the '***' marker is lost. Masking
+    with a placeholder that sanitize() keeps was rejected: a placeholder
+    left inside a removed sequence keeps a second secret split around that
+    sequence from re-joining, so the final redact() could not mask it.
     """
     return redact(sanitize(redact(text)))
 

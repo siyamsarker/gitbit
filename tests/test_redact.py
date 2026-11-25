@@ -213,6 +213,30 @@ class TestClean:
         assert "INTROsecret" not in result and "lpat-" not in result
         assert_clean(result)
 
+    @pytest.mark.parametrize(
+        "wrap",
+        [
+            ("\x1b[", "m"),  # CSI: the inner mask '***' becomes intermediate bytes
+            ("\x1b]0;", "\x07"),  # OSC window title, BEL-terminated
+            ("\x1b]0;", "\x1b\\"),  # OSC, ST-terminated
+        ],
+    )
+    @pytest.mark.parametrize("k", [1, 6, 11])
+    def test_secret_split_around_another_secret_is_masked(
+        self, wrap: tuple[str, str], k: int
+    ) -> None:
+        """One secret inside a sequence that splits another: once the sequence is
+        removed, the outer secret's halves re-join and must still be masked."""
+        outer, inner = "glpat-OUTERleft-RIGHTzz", "glpat-INNERmid-99"
+        register_secret(outer)
+        register_secret(inner)
+        start, end = wrap
+        result = clean(f"x {outer[:k]}{start}{inner}{end}{outer[k:]} y")
+        assert result == "x *** y", repr(result)
+        for fragment in ("OUTER", "left", "RIGHT", "zz", "INNER", "mid", "99", "glp", "pat"):
+            assert fragment not in result, repr(result)
+        assert_clean(result)
+
     @pytest.mark.parametrize("char", ["​", "‎", "‏", "‪", "‮", "⁦", "⁩", "﻿"])
     def test_format_characters_cannot_split_a_token(self, char: str) -> None:
         register_secret(SPLIT_TOKEN)
