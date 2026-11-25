@@ -1028,6 +1028,8 @@ class MigrationGlobal(BaseModel):
                        (each kind gets at least half).
         preflight_notes_per_item_limit: Comments read per issue or merge request.
         preflight_notes_limit: Comments read per project in all.
+        api_max_pages: Most pages (of 100 items) one API list may have; more is
+                       an error (a misbehaving server cannot page forever).
                        preflight says which of these limits a project hit.
     """
 
@@ -1042,6 +1044,7 @@ class MigrationGlobal(BaseModel):
     preflight_author_scan_limit: int = Field(default=20000, ge=2)
     preflight_notes_per_item_limit: int = Field(default=1000, ge=1)
     preflight_notes_limit: int = Field(default=100000, ge=1)
+    api_max_pages: int = Field(default=10000, ge=1)
 
     @field_validator("work_dir")
     @classmethod

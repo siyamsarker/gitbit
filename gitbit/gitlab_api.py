@@ -334,6 +334,7 @@ class GitLabClient:
                    origin (case-insensitive exact match), e.g. object storage.
         resolver:  Returns the addresses of a hostname; used to refuse
                    redirects to loopback/link-local hosts (tests inject one).
+        max_pages: Most pages one paginate() call requests (100 items each).
     """
 
     def __init__(
@@ -348,8 +349,10 @@ class GitLabClient:
         clock: Callable[[], float] = time.time,
         allowed_redirect_hosts: Iterable[str] = (),
         resolver: Callable[[str], list[str]] = _resolve,
+        max_pages: int = 10000,
     ) -> None:
         register_secret(token)
+        self._max_pages = max_pages
         self.base_url = base_url.rstrip("/")
         self.api = f"{self.base_url}/api/v4"
         try:
@@ -685,16 +688,42 @@ class GitLabClient:
         return None if resp is None else resp.json()
 
     def paginate(self, path: str, params: Optional[dict[str, Any]] = None) -> Iterator[Any]:
-        """Yield every item of a paginated list endpoint (offset pagination)."""
+        """Yield every item of a paginated list endpoint (offset pagination).
+
+        Bounded whatever the server sends: an empty page ends the list, so
+        does an X-Next-Page that does not move forward, and more than
+        max_pages pages is an error (as is a non-numeric X-Next-Page or a
+        body that is not a list).
+
+        Raises:
+            GitLabAPIError: On a request error, a junk X-Next-Page, a body
+                            that is not a list, or more than max_pages pages.
+        """
         query = dict(params or {}, per_page=100, page=1)
-        while True:
+        for _ in range(self._max_pages):
             resp = self._request("GET", path, params=query)
             resp = _required(resp, f"GET {path}")
-            yield from resp.json()
+            items = resp.json()
+            if not isinstance(items, list):
+                raise GitLabAPIError(f"GET {path}: the response is not a list")
+            if not items:
+                return
+            yield from items
             next_page = resp.headers.get("X-Next-Page", "")
             if not next_page:
                 return
+            if not (next_page.isascii() and next_page.isdigit()):
+                raise GitLabAPIError(
+                    f"GET {path}: invalid X-Next-Page header {clean(next_page[:40])!r}"
+                )
+            if int(next_page) <= query["page"]:
+                logger.warning("GET %s: X-Next-Page does not move forward; stopping", path)
+                return
             query["page"] = int(next_page)
+        raise GitLabAPIError(
+            f"GET {path}: more than {self._max_pages} pages (api_max_pages); refusing to "
+            "page on — raise api_max_pages in migrate.json if the list is really that long"
+        )
 
     def count(self, path: str, params: Optional[dict[str, Any]] = None) -> Optional[int]:
         """Return the number of items of a list endpoint, or None if it does not exist.
@@ -912,7 +941,11 @@ class GitLabClient:
 
 
 def client_for(
-    server: Any, *, timeout: int = 600, sleep: Callable[[float], None] = time.sleep
+    server: Any,
+    *,
+    timeout: int = 600,
+    sleep: Callable[[float], None] = time.sleep,
+    max_pages: int = 10000,
 ) -> GitLabClient:
     """Build a GitLabClient from a GitLabServerConfig, reading its token.
 
@@ -929,4 +962,5 @@ def client_for(
         timeout=timeout,
         sleep=sleep,
         allowed_redirect_hosts=server.allowed_redirect_hosts,
+        max_pages=max_pages,
     )

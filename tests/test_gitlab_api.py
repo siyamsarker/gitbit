@@ -1314,3 +1314,52 @@ class TestInterruption:
                 overwrite=True,
                 server_version=Version(19, 6),
             )
+
+
+class TestAdversarialPagination:
+    """Review: paginate followed X-Next-Page forever (empty pages, repeated page
+    numbers) and a junk header raised ValueError."""
+
+    @responses.activate
+    def test_empty_page_ends_the_list(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[], headers={"X-Next-Page": "2"})
+        assert list(client.paginate("/users")) == []
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    @pytest.mark.parametrize("next_page", ["1", "0"])
+    def test_next_page_must_move_forward(self, client: GitLabClient, next_page: str) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": next_page})
+        assert list(client.paginate("/users")) == [{"id": 1}]
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    @pytest.mark.parametrize("junk", ["2a", "-3", "２", "1e3", " 4"])
+    def test_junk_next_page_is_an_api_error(self, client: GitLabClient, junk: str) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": junk})
+        with pytest.raises(GitLabAPIError, match="invalid X-Next-Page"):
+            list(client.paginate("/users"))
+
+    @responses.activate
+    def test_page_cap_is_an_api_error(self, sleeps: list) -> None:
+        client = GitLabClient(BASE, "glpat-api-token-xyz", sleep=sleeps.append, max_pages=3)
+        for page in range(1, 10):
+            responses.get(
+                f"{API}/users", json=[{"id": page}], headers={"X-Next-Page": str(page + 1)}
+            )
+        with pytest.raises(GitLabAPIError, match="more than 3 pages"):
+            list(client.paginate("/users"))
+        assert len(responses.calls) == 3
+
+    @responses.activate
+    def test_a_list_body_is_required(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json={"not": "a list"})
+        with pytest.raises(GitLabAPIError, match="not a list"):
+            list(client.paginate("/users"))
+
+    def test_client_for_passes_the_page_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TOK", "glpat-client-for")
+        server = SimpleNamespace(
+            url=BASE, token_env="TOK", ca_bundle=None, allowed_redirect_hosts=[]
+        )
+        assert client_for(server, max_pages=7)._max_pages == 7

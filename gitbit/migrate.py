@@ -997,7 +997,10 @@ def build_context(
     from .gitlab_api import client_for
 
     timeout = cfg.global_config.api_timeout
-    factory = client_factory or (lambda server: client_for(server, timeout=timeout))
+    pages = cfg.global_config.api_max_pages
+    factory = client_factory or (
+        lambda server: client_for(server, timeout=timeout, max_pages=pages)
+    )
     src = factory(cfg.gitlab.source)
     dst = factory(cfg.gitlab.dest)
     src_version = _server_version(src, "source", cfg.gitlab.source)
