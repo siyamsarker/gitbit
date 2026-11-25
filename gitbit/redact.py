@@ -106,8 +106,8 @@ _MASK = "***"
 # to 500 characters where they are read (gitlab_api).
 MAX_UNTRUSTED_TEXT = 64 * 1024
 
-# Appended by clean() when it masked something but no '***' is left in the
-# result (see clean()), so the output still shows that a secret was there.
+# Appended by clean() when it masked a secret but none of its '***' is left
+# in the result (see clean()), so the output still shows that one was there.
 # A fixed suffix: its position never depends on where the secret was.
 _REDACTED_MARKER = " [secret redacted]"
 
@@ -195,8 +195,22 @@ def _redact_counting(text: str, secrets: list[_Secret]) -> tuple[str, int]:
     for secret in secrets:
         masked += text.count(secret.value)
         text = text.replace(secret.value, _MASK)
-    text, urls = _URL_CREDENTIALS_RE.subn(rf"\g<scheme>://{_MASK}@", text)
-    return text, masked + urls
+    credentials = 0
+
+    def mask(match: re.Match[str]) -> str:
+        nonlocal credentials
+        userinfo = match["userinfo"]
+        # Counted as a secret: a password ('user:pw'), or an http(s) user name
+        # (GitLab takes a token there). Not counted: an ssh-style user name
+        # ('git') and userinfo that is already the mask.
+        if userinfo != _MASK and (
+            ":" in userinfo or match["scheme"].lower().endswith(("http", "https"))
+        ):
+            credentials += 1
+        return f"{match['scheme']}://{_MASK}@"
+
+    text = _URL_CREDENTIALS_RE.sub(mask, text)
+    return text, masked + credentials
 
 
 @functools.cache
@@ -435,8 +449,12 @@ def clean(text: str) -> str:
     right after an introducer can be consumed with it ('token=<ESC>[' +
     token + ' end' gives 'token=nd'); a mask inside an OSC/DCS string is
     removed with the string. No part of the secret is shown, but the
-    evidence that one was there would be lost. So when anything was masked
-    and no '***' is left, ' [secret redacted]' is appended.
+    evidence that one was there would be lost. So when a secret was masked
+    and the result shows no more '***' than the input itself would after
+    sanitize() (a server can send '***' too), ' [secret redacted]' is
+    appended. Counted as secrets: registered secrets, URL passwords and
+    http(s) user names; not ssh-style user names ('ssh://git@host') or
+    userinfo that is already '***'.
 
     Rejected alternative: masking with a placeholder character that
     sanitize() keeps, turned into '***' afterwards. A placeholder left where
@@ -446,11 +464,12 @@ def clean(text: str) -> str:
     """
     secrets = _registered()
     text = _strip_invisible(text)
+    shown = _CONTROL_RE.sub("", text).count(_MASK)  # masks the input itself shows
     text, masked = _redact_counting(text, secrets)
     text, interleaved = _mask_interleaved(text, secrets)
     text, again = _redact_counting(_CONTROL_RE.sub("", text), secrets)
     text, pieces = _mask_fragments(text, secrets)
-    if masked + interleaved + again + pieces and _MASK not in text:
+    if masked + interleaved + again + pieces and text.count(_MASK) <= shown:
         text += _REDACTED_MARKER
     return text
 

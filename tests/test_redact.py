@@ -285,6 +285,36 @@ class TestClean:
         result = clean(f"a \x1b[{token} b {token}")
         assert result.endswith("***") and MARKER not in result  # one mask is still visible
 
+    def test_marker_when_the_input_already_shows_a_mask(self) -> None:
+        """A '***' the server sent is not evidence of the secret clean() removed."""
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        assert clean(f"a *** b \x1b]0;{token}\x07 c") == "a *** b  c" + MARKER
+        assert clean(f"*** token=\x1b[{token} end") == "*** token=nd" + MARKER
+        assert clean("*** \x1b]0;https://u:pw@h/x\x07 b") == "***  b" + MARKER
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "x \x1b]0;ssh://git@h/x\x07 y",  # an ssh user name is not a secret
+            "x \x1b]0;git+ssh://git@h/x\x07 y",
+            "x \x1b]0;https://***@h/x\x07 y",  # already masked
+            "x \x1b]0;https://***@h/x and ssh://git@h\x07 y",
+        ],
+    )
+    def test_no_marker_when_only_non_secrets_were_masked(self, text: str) -> None:
+        assert clean(text) == "x  y"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "a \x1b]0;https://glpat-unregistered@h/x\x07 b",  # a token as https user name
+            "a \x1b]0;ssh://git:pw@h/x\x07 b",  # a password, whatever the scheme
+        ],
+    )
+    def test_marker_for_url_credentials(self, text: str) -> None:
+        assert clean(text) == "a  b" + MARKER
+
     @pytest.mark.parametrize(
         "text",
         [
