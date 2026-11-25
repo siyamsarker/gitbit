@@ -60,6 +60,47 @@ class TestRefs:
         assert "1 different: refs/tags/t" in check.detail
 
 
+class TestSanitisedDetails:
+    def test_check_name_and_detail_are_sanitised(self) -> None:
+        """S10(b): details embed server data (titles, values, git output)."""
+        from gitbit.verify import Check
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        check = Check(f"labels{PAYLOAD}", False, f"1 missing: {PAYLOAD}")
+        assert (check.name, check.detail) == ("labelslinkred", "1 missing: linkred")
+        report = VerifyReport("p", "g/a", "g/a", [check])
+        assert_clean(report.summary())
+
+    def test_secrets_never_reach_a_report(self, tmp_path: Path) -> None:
+        """A registered token, split with control sequences or not, is masked in reports."""
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        checks = [Check(f"c{s}", False, f"detail {s} {SPLIT_TOKEN}") for s in SPLITS]
+        report = VerifyReport("p", "g/a", "g/a", checks)
+        for check in checks:
+            assert_no_token(check.name)
+            assert_no_token(check.detail)
+        assert_no_token(report.summary())
+        reports = tmp_path / "reports"
+        reports.mkdir(mode=0o700)
+        write_report([report], str(reports / "r.json"))
+        assert SPLIT_TOKEN not in (reports / "r.json").read_text()
+
+    def test_api_check_with_hostile_titles(self) -> None:
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp = src.add_project("g/a", description=f"d{PAYLOAD}")
+        dp = dst.add_project("g/a", description="d")
+        src.set(sp, "labels", [{"name": f"bug{PAYLOAD}"}])
+        dst.set(dp, "labels", [])
+        checks = api_checks(src, dst, sp, dp)  # type: ignore[arg-type]
+        for check in checks:
+            assert_clean(check.detail)
+
+
 class TestApiChecks:
     def _pair(self) -> tuple[FakeGitLab, FakeGitLab, dict, dict]:
         src, dst = FakeGitLab(), FakeGitLab()

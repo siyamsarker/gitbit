@@ -470,7 +470,9 @@ def test_pushinsteadof_base_with_space_is_parsed_correctly(tmp_path: Path) -> No
         ("http.sslCipherList", "NULL", False),
         ("http.curloptResolve", "gitlab.example.com:443:127.0.0.1", False),
         ("http.emptyAuth", "true", False),
-        ("http.followRedirects", "true", False),
+        # http.followRedirects: gitbit forces it for the URL's scopes, so this
+        # host-scoped key has no effect (test_auth.TestGitRedirects, FU1).
+        ("http.followRedirects", "true", True),
         ("http.proxy", "http://proxy.example.com:3128", True),
         ("http.proxyAuthMethod", "basic", True),
         ("http.lowSpeedLimit", "1000", True),

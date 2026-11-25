@@ -18,7 +18,9 @@ Only the endpoints the migration needs are implemented. Every request:
     wait fails the request instead of stalling the run,
   - retries non-idempotent requests (POST) only on HTTP 429, where GitLab
     guarantees the request was not processed,
-  - raises GitLabAPIError with a redacted message on failure.
+  - raises GitLabAPIError with a message passed through redact.clean():
+    terminal control sequences in server text (an error body) are removed
+    and secrets masked, so neither reaches the console or the log.
 
 Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
@@ -84,7 +86,7 @@ from urllib3.util import parse_url
 
 from .exceptions import GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file
-from .redact import redact, register_secret
+from .redact import clean, register_secret
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +191,20 @@ def _is_internal_address(address: str) -> bool:
     return ip.is_loopback or ip.is_link_local or ip.is_unspecified
 
 
+def _required(resp: Optional[requests.Response], label: str) -> requests.Response:
+    """Return a response that must exist; never an `assert` (`python -O` strips those).
+
+    _request() returns None only for an allowed 404, which the callers of this
+    helper never allow, so None here is an internal error.
+
+    Raises:
+        GitLabAPIError: If resp is None.
+    """
+    if resp is None:
+        raise GitLabAPIError(f"{label}: no response (internal error)")
+    return resp
+
+
 def _origin_str(origin: _Origin) -> str:
     """Format an origin for messages (never the full URL: it may carry a signature)."""
     return f"{origin[0]}://{origin[1]}:{origin[2]}"
@@ -252,7 +268,10 @@ class GitLabClient:
         register_secret(token)
         self.base_url = base_url.rstrip("/")
         self.api = f"{self.base_url}/api/v4"
-        self._origin = _origin(_prepared(self.base_url))
+        try:
+            self._origin = _origin(_prepared(self.base_url))
+        except (ValueError, requests.RequestException) as e:  # LocationParseError, InvalidURL
+            raise GitLabAPIError(clean(f"invalid GitLab URL: {e}")) from e
         self._redirect_hosts = frozenset(h.lower() for h in allowed_redirect_hosts)
         self._resolver = resolver
         self.timeout = timeout
@@ -307,7 +326,7 @@ class GitLabClient:
                 if idempotent and attempt < _MAX_ATTEMPTS:
                     self._backoff(attempt, None, f"{method} {path}: {e}")
                     continue
-                raise GitLabAPIError(redact(f"{method} {path} failed: {e}")) from e
+                raise GitLabAPIError(clean(f"{method} {path} failed: {e}")) from e
 
             if resp.status_code in ok:
                 return resp
@@ -324,8 +343,10 @@ class GitLabClient:
                     status=resp.status_code,
                 )
                 continue
+            # The body is server text: secrets masked, terminal control removed.
+            body = clean(resp.text[:500])
             raise GitLabAPIError(
-                redact(f"{method} {path} returned HTTP {resp.status_code}: {resp.text[:500]}"),
+                f"{method} {path} returned HTTP {resp.status_code}: {body}",
                 status=resp.status_code,
             )
         raise AssertionError("unreachable")  # pragma: no cover
@@ -392,7 +413,7 @@ class GitLabClient:
                 # Even with allow_redirects=False, Session.send pre-parses the
                 # next redirect with urllib, which raises on e.g. 'http://[x]/'.
                 raise GitLabAPIError(
-                    redact(f"{label}: invalid redirect location or URL: {e}")
+                    clean(f"{label}: invalid redirect location or URL: {e}")
                 ) from e
             location = resp.headers.get("Location")
             if resp.status_code not in _REDIRECT_STATUSES or not location:
@@ -540,7 +561,7 @@ class GitLabClient:
     def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         """GET a JSON resource."""
         resp = self._request("GET", path, params=params)
-        assert resp is not None
+        resp = _required(resp, f"GET {path}")
         return resp.json()
 
     def get_or_none(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
@@ -553,7 +574,7 @@ class GitLabClient:
         query = dict(params or {}, per_page=100, page=1)
         while True:
             resp = self._request("GET", path, params=query)
-            assert resp is not None
+            resp = _required(resp, f"GET {path}")
             yield from resp.json()
             next_page = resp.headers.get("X-Next-Page", "")
             if not next_page:
@@ -634,7 +655,7 @@ class GitLabClient:
             Used to reject a stale archive left over from an earlier export.
         """
         resp = self._request("POST", f"/projects/{project_id}/export", ok=(200, 201, 202))
-        assert resp is not None
+        resp = _required(resp, f"POST /projects/{project_id}/export")
         try:
             return parsedate_to_datetime(resp.headers["Date"]).timestamp()
         except (KeyError, TypeError, ValueError):
@@ -682,7 +703,7 @@ class GitLabClient:
         fh = os.fdopen(fd, "wb")
         try:
             resp = self._request("GET", f"/projects/{project_id}/export/download", stream=True)
-            assert resp is not None
+            resp = _required(resp, f"GET /projects/{project_id}/export/download")
             expected = resp.headers.get("Content-Length", "")
             try:
                 with fh:
@@ -690,7 +711,7 @@ class GitLabClient:
                         fh.write(chunk)
                         written += len(chunk)
             except (OSError, requests.RequestException) as e:
-                raise GitLabAPIError(redact(f"Export download failed: {e}")) from e
+                raise GitLabAPIError(clean(f"Export download failed: {e}")) from e
             finally:
                 resp.close()
             if expected.isdigit() and int(expected) != written:
@@ -746,7 +767,7 @@ class GitLabClient:
         finally:
             for fh in opened:
                 fh.close()
-        assert resp is not None
+        resp = _required(resp, "POST /projects/import")
         return dict(resp.json())
 
     def import_status(self, project_id: int) -> dict[str, Any]:

@@ -28,6 +28,7 @@ from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError
 from .migrate import MigrationContext, resolve
+from .redact import clean
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +52,20 @@ NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
 
 @dataclass
 class Finding:
-    """One pre-flight result."""
+    """One pre-flight result.
+
+    scope and message embed server data (version strings, usernames, public
+    emails) and are printed by the CLI, so they pass through redact.clean()
+    when the Finding is created (as verify.Check does).
+    """
 
     level: str  # "error" | "warning" | "info"
     scope: str  # "instance" or a project name
     message: str
+
+    def __post_init__(self) -> None:
+        self.scope = clean(self.scope)
+        self.message = clean(self.message)
 
 
 def _instance_checks(

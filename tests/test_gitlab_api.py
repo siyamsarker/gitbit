@@ -180,6 +180,48 @@ class TestTransport:
         assert exc.value.status == 401
 
     @responses.activate
+    def test_error_body_terminal_sequences_are_stripped(self, client: GitLabClient) -> None:
+        """S10(b): an OSC/CSI payload in an error body never reaches a terminal or log."""
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        responses.get(f"{API}/user", status=403, body=f"forbidden {PAYLOAD} by policy")
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert_clean(str(exc.value))
+        assert "forbidden linkred by policy" in str(exc.value)
+
+    @responses.activate
+    @pytest.mark.parametrize("index", range(6))
+    def test_split_token_in_error_body_is_masked(self, client: GitLabClient, index: int) -> None:
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        responses.get(f"{API}/user", status=403, body=f"echo {SPLITS[index]}")
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert_no_token(str(exc.value))
+
+    @pytest.mark.parametrize("url", ["https://gl.exa\tmple.com", "https://[gl/"])
+    def test_unparseable_base_url_is_an_api_error(self, url: str) -> None:
+        """No raw urllib3/requests traceback for a URL the parsers reject."""
+        with pytest.raises(GitLabAPIError, match="invalid GitLab URL"):
+            GitLabClient(url, "glpat-x-token")
+
+    def test_missing_response_is_an_error_not_an_assert(self, client: GitLabClient) -> None:
+        """S10(c): the check holds under `python -O`, which strips assert statements."""
+        from unittest.mock import patch
+
+        with patch.object(client, "_request", return_value=None):
+            for call in (
+                lambda: client.get("/user"),
+                lambda: list(client.paginate("/users")),
+                lambda: client.schedule_export(5),
+            ):
+                with pytest.raises(GitLabAPIError, match="no response"):
+                    call()
+
+    @responses.activate
     def test_not_found_returns_none(self, client: GitLabClient) -> None:
         responses.get(f"{API}/projects/g%2Fsub%2Fapp", status=404)
         assert client.project("g/sub/app") is None

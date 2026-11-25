@@ -44,6 +44,14 @@ Architecture notes
   user. git honours the umask unless a repository sets core.sharedRepository,
   which gitbit never does.
 
+  main() also installs sys.excepthook and threading.excepthook handlers
+  that print an uncaught exception's traceback through redact.clean()
+  (sanitize, then redact), so a bug can never print a registered token, URL
+  credentials or a server's terminal control sequences (log records are
+  cleaned by RedactingFilter on both handlers). Everything the commands
+  print goes through _echo(), i.e. redact.clean(), since lines embed server
+  and git text, config values and command-line names.
+
   All commands catch GitMirrorError from the config/sync layers and convert
   them to a user-readable message on stderr + sys.exit(1). Library code never
   calls sys.exit() directly.
@@ -60,10 +68,13 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
+import traceback
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Callable, Protocol, TypeVar, cast
 
 import click
@@ -85,7 +96,7 @@ from .fsutil import resolve_trusted, restrict_file, secure_mkdir
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
-from .redact import RedactingFilter
+from .redact import RedactingFilter, clean
 from .state import STATE_FILE, get_failed_repos, load_state, record_results, save_state
 from .sync import (
     RepoResult,
@@ -161,6 +172,12 @@ class _CommandFilter(logging.Filter):
         return True
 
 
+def _echo(message: object = "", err: bool = False) -> None:
+    """click.echo through redact.clean(): every line the CLI prints may embed
+    external text (server or git output, config values, command-line names)."""
+    click.echo(clean(str(message)), err=err)
+
+
 def _prepare_data_dir(path: str) -> None:
     """Create or check a top-level data directory (mirrors_dir, work_dir).
 
@@ -208,7 +225,7 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
         secure_mkdir(log_dir.parent, private=True)
         secure_mkdir(log_dir, private=True)
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
     log_file = log_dir / _LOG_FILE.name
     for old_log in [log_file] + [
@@ -330,6 +347,87 @@ def main() -> None:
     # Owner-only for everything created from here on, by gitbit and by the
     # git / git-lfs processes it starts (they inherit the umask).
     os.umask(_PRIVATE_UMASK)
+    _install_excepthooks()
+
+
+# Printed instead when a hook itself fails: fixed text, so nothing secret.
+_HOOK_FAILURE = "gitbit: internal error (details suppressed)\n"
+
+
+def _write_stderr(text: str) -> None:
+    """Write to stderr in its own encoding; unencodable characters are backslash-escaped."""
+    stream = sys.stderr
+    if stream is None:  # e.g. pythonw: nowhere to print
+        return
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    stream.write(text.encode(encoding, "backslashreplace").decode(encoding, "replace"))
+    stream.flush()
+
+
+def _report(render: Callable[[], str]) -> None:
+    """Print render() through clean(); never raise, never show uncleaned text.
+
+    Any failure — formatting the traceback, repr() of an object, clean(),
+    encoding or writing — prints only _HOOK_FAILURE (or nothing, if even
+    that cannot be written). There is no fallback to Python's default
+    display, which would print the raw text.
+    """
+    try:
+        _write_stderr(clean(render()))
+    except BaseException:
+        try:
+            _write_stderr(_HOOK_FAILURE)
+        except BaseException:
+            pass
+
+
+def _redacting_excepthook(
+    exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None
+) -> None:
+    """sys.excepthook: print the traceback as Python would, through clean()."""
+    _report(lambda: "".join(traceback.format_exception(exc_type, exc, tb)))
+
+
+def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
+    """threading.excepthook: like the default (SystemExit is silent), through clean()."""
+    if args.exc_type is SystemExit:
+        return
+
+    def render() -> str:
+        name = args.thread.name if args.thread is not None else threading.get_ident()
+        lines = traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        return f"Exception in thread {name}:\n" + "".join(lines)
+
+    _report(render)
+
+
+def _redacting_unraisablehook(args: sys.UnraisableHookArgs) -> None:
+    """sys.unraisablehook (exceptions in __del__, finalizers, GC callbacks), through clean()."""
+
+    def render() -> str:
+        head = args.err_msg or "Exception ignored in"
+        if args.object is not None:
+            head = f"{head}: {args.object!r}"
+        lines = traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        return f"{head}\n" + "".join(lines)
+
+    _report(render)
+
+
+def _install_excepthooks() -> None:
+    """Route uncaught and unraisable exceptions through redact.clean().
+
+    An unexpected exception (a bug) is printed by Python's default hooks
+    with its full message, which may contain a token git or a server echoed,
+    or terminal control sequences from a server. Logging already cleans
+    what it emits (RedactingFilter); these hooks clean the rest: the main
+    thread (sys.excepthook), worker threads (threading.excepthook) and
+    exceptions Python cannot raise, e.g. in __del__ (sys.unraisablehook).
+    Each hook is total: it never raises and never falls back to the default.
+    """
+    sys.excepthook = _redacting_excepthook
+    threading.excepthook = _redacting_thread_excepthook
+    sys.unraisablehook = _redacting_unraisablehook
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +575,7 @@ def _select_repos(
             combos.append("--exclude")
         if retry_failed:
             combos.append("--retry-failed")
-        click.echo(
+        _echo(
             f"Error: {' and '.join(combos)} are mutually exclusive. " "Use at most one.",
             err=True,
         )
@@ -490,7 +588,7 @@ def _select_repos(
         missing = [n for n in only if n not in name_to_repo]
         if missing:
             for m in missing:
-                click.echo(f"Error: --only '{m}' is not defined in the config.", err=True)
+                _echo(f"Error: --only '{m}' is not defined in the config.", err=True)
             return None
         return [name_to_repo[n] for n in only if n in name_to_repo]
 
@@ -498,25 +596,25 @@ def _select_repos(
     if exclude:
         unknown = [n for n in exclude if n not in name_to_repo]
         for u in unknown:
-            click.echo(f"Warning: --exclude '{u}' is not in config — skipping.", err=True)
+            _echo(f"Warning: --exclude '{u}' is not in config — skipping.", err=True)
         return [r for r in repos if r.name not in set(exclude)]
 
     # --- --retry-failed: keep only repos that failed last time ---
     if retry_failed:
         failed_names = get_failed_repos(state)
         if not failed_names:
-            click.echo("No failed repos recorded in state. Nothing to retry.")
+            _echo("No failed repos recorded in state. Nothing to retry.")
             return []  # Empty list — caller should exit 0
         # Warn about names in state that are no longer in config.
         for name in failed_names:
             if name not in name_to_repo:
-                click.echo(
+                _echo(
                     f"Warning: failed repo '{name}' is no longer in config — skipping.",
                     err=True,
                 )
         selected = [name_to_repo[n] for n in failed_names if n in name_to_repo]
         if not selected:
-            click.echo("No matching repos left after filtering. Nothing to retry.")
+            _echo("No matching repos left after filtering. Nothing to retry.")
             return []
         return selected
 
@@ -548,7 +646,7 @@ def _run_batch(
     try:
         cfg = load_config(config_path)
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
     try:
@@ -570,7 +668,7 @@ def _run_batch(
                 retry_failed,
             )
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
     if any(not r.success for r in results):
@@ -849,7 +947,7 @@ def sync_single(
     try:
         mirrors_dir = resolve_trusted(os.path.expandvars(os.path.expanduser(mirrors_dir)))
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
     secs = timeout or 300
 
@@ -858,7 +956,7 @@ def sync_single(
     try:
         repo = RepoConfig(name=name, source=source, dest=dest, lfs=lfs)
     except ValidationError as e:
-        click.echo(f"Error: {e.errors()[0]['msg']}", err=True)
+        _echo(f"Error: {e.errors()[0]['msg']}", err=True)
         sys.exit(1)
 
     try:
@@ -873,13 +971,13 @@ def sync_single(
                 git_follow_redirects=git_follow_redirects,
             )
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
     if result.success:
-        click.echo(f"Success: {result.message}")
+        _echo(f"Success: {result.message}")
     else:
-        click.echo(f"Failed: {result.message}", err=True)
+        _echo(f"Failed: {result.message}", err=True)
         sys.exit(1)
 
 
@@ -906,7 +1004,7 @@ def _load_migration(
         cfg = load_migration_config(config_path)
         return cfg, build_context(cfg, force_overwrite=force_overwrite)
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
 
@@ -922,11 +1020,11 @@ def _print_findings(findings: list[Finding]) -> int:
     for f in findings:
         if f.scope != scope:
             scope = f.scope
-            click.echo(f"\n  {scope}")
-        click.echo(f"    {tags[f.level]}  {f.message}")
+            _echo(f"\n  {scope}")
+        _echo(f"    {tags[f.level]}  {f.message}")
     errors = sum(1 for f in findings if f.level == "error")
     warnings = sum(1 for f in findings if f.level == "warning")
-    click.echo(f"\n  {errors} error(s), {warnings} warning(s)")
+    _echo(f"\n  {errors} error(s), {warnings} warning(s)")
     return errors
 
 
@@ -935,10 +1033,10 @@ def _preflight_or_exit(ctx: MigrationContext, projects: list[MigrationProject]) 
     try:
         findings = run_preflight(ctx, projects)
     except GitMirrorError as e:
-        click.echo(f"Error: pre-flight could not complete: {e}", err=True)
+        _echo(f"Error: pre-flight could not complete: {e}", err=True)
         sys.exit(1)
     if _print_findings(findings):
-        click.echo("Pre-flight found blocking errors; nothing was changed.", err=True)
+        _echo("Pre-flight found blocking errors; nothing was changed.", err=True)
         sys.exit(1)
 
 
@@ -969,9 +1067,9 @@ def preflight_cmd(
     selected = _select_repos(cfg.projects, _project_names(only), _project_names(exclude), False, {})
     if selected is None:
         sys.exit(1)
-    click.echo(f"Pre-flight for {len(selected)} project(s) from {config_path}")
+    _echo(f"Pre-flight for {len(selected)} project(s) from {config_path}")
     _preflight_or_exit(ctx, selected)
-    click.echo("Pre-flight passed.")
+    _echo("Pre-flight passed.")
 
 
 @main.command("migrate")
@@ -1042,10 +1140,10 @@ def migrate_cmd(
                 record_results(state, results, "migrate")
                 save_state(state, STATE_FILE)
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
     if not dry_run:
-        click.echo(f"Reports and export archives: {work_dir}")
+        _echo(f"Reports and export archives: {work_dir}")
     if any(not r.success for r in results):
         sys.exit(1)
 
@@ -1091,16 +1189,16 @@ def verify_cmd(
             report.checks.append(Check("verify", False, str(e)))
         reports.append(report)
         tag = "OK  " if report.ok else "FAIL"
-        click.echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")
+        _echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")
     try:
         path = report_path or os.path.join(
             ctx.subdir("reports"), f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
         )
         write_report(reports, path)
     except GitMirrorError as e:
-        click.echo(f"Error: cannot write the report: {e}", err=True)
+        _echo(f"Error: cannot write the report: {e}", err=True)
         sys.exit(1)
-    click.echo(f"\nReport: {path}")
+    _echo(f"\nReport: {path}")
     if not all(r.ok for r in reports):
         sys.exit(1)
 
@@ -1130,7 +1228,7 @@ def validate_cmd(config_path: str, verbose: bool) -> None:
     try:
         cfg = load_config(config_path)
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
     # Collect all semantic issues; separate into errors and warnings for display.
@@ -1138,24 +1236,24 @@ def validate_cmd(config_path: str, verbose: bool) -> None:
     errors = [i for i in issues if i.severity == "error"]
     warnings = [i for i in issues if i.severity == "warning"]
 
-    click.echo(f"Validating {config_path}")
-    click.echo(
+    _echo(f"Validating {config_path}")
+    _echo(
         f"  {len(cfg.repos)} repo(s) defined  |  " f"mirrors_dir: {cfg.global_config.mirrors_dir}"
     )
-    click.echo()
+    _echo()
 
     if not issues:
-        click.echo("  All checks passed.")
+        _echo("  All checks passed.")
     else:
         # Print every issue with a severity tag and the dotted field path so the
         # user knows exactly what to fix and where to find it in the config file.
         for issue in issues:
             tag = "[error]" if issue.severity == "error" else "[warn] "
             scope = f"{issue.repo} > {issue.field}" if issue.repo else issue.field
-            click.echo(f"  {tag}  {scope}: {issue.message}")
+            _echo(f"  {tag}  {scope}: {issue.message}")
 
-    click.echo()
-    click.echo(f"  {len(errors)} error(s), {len(warnings)} warning(s)")
+    _echo()
+    _echo(f"  {len(errors)} error(s), {len(warnings)} warning(s)")
 
     # Only errors cause a non-zero exit. Warnings are informational and should
     # not block automated pipelines that run validate as a pre-flight step.
@@ -1210,7 +1308,7 @@ def status_cmd(config_path: str, verbose: bool) -> None:
     try:
         cfg = load_config(config_path)
     except GitMirrorError as e:
-        click.echo(f"Error: {e}", err=True)
+        _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
     # Load persistent sync state to populate LAST SYNC / STATUS columns.
@@ -1221,23 +1319,23 @@ def status_cmd(config_path: str, verbose: bool) -> None:
     statuses = [get_repo_status(r, cfg.global_config.mirrors_dir) for r in cfg.repos]
     present = sum(1 for s in statuses if s.present)
 
-    click.echo(f"Mirror status  —  {config_path}")
-    click.echo(f"Mirrors directory: {cfg.global_config.mirrors_dir}")
-    click.echo()
+    _echo(f"Mirror status  —  {config_path}")
+    _echo(f"Mirrors directory: {cfg.global_config.mirrors_dir}")
+    _echo()
 
     if not statuses:
-        click.echo("  No repositories defined.")
+        _echo("  No repositories defined.")
         return
 
     # Compute column width dynamically based on the longest repo name so the
     # table stays aligned regardless of name length.
     name_w = max(len(s.name) for s in statuses) + 2
 
-    click.echo(
+    _echo(
         f"  {'NAME':<{name_w}}  {'MIRROR':<9}  {'SIZE':<11}  {'LAST MODIFIED':<22}"
         f"  {'LAST SYNC':<12}  STATUS"
     )
-    click.echo(f"  {'-' * name_w}  {'-' * 9}  {'-' * 11}  {'-' * 22}  {'-' * 12}  {'-' * 7}")
+    _echo(f"  {'-' * name_w}  {'-' * 9}  {'-' * 11}  {'-' * 22}  {'-' * 12}  {'-' * 7}")
 
     for s in statuses:
         # Pull sync metadata from the state file (may be absent for unseen repos).
@@ -1249,19 +1347,19 @@ def status_cmd(config_path: str, verbose: bool) -> None:
             size = f"{s.size_mb:.1f} MB"
             # last_modified is None only for empty directories; normally it is set.
             modified = _format_age(s.last_modified) if s.last_modified else "—"
-            click.echo(
+            _echo(
                 f"  {s.name:<{name_w}}  {'present':<9}  {size:<11}  {modified:<22}"
                 f"  {last_sync:<12}  {sync_status}"
             )
         else:
-            click.echo(
+            _echo(
                 f"  {s.name:<{name_w}}  {'missing':<9}  {'—':<11}  {'—':<22}"
                 f"  {last_sync:<12}  {sync_status}"
             )
 
-    click.echo()
+    _echo()
     pending = len(statuses) - present
-    click.echo(f"  {len(statuses)} repo(s)  —  {present} mirrored, {pending} pending")
+    _echo(f"  {len(statuses)} repo(s)  —  {present} mirrored, {pending} pending")
 
 
 # ---------------------------------------------------------------------------
@@ -1430,7 +1528,7 @@ def logs_cmd(
       gitbit logs -f                                 Follow live (Ctrl-C to stop)
     """
     if not _log_files():
-        click.echo("No log file found. Run a gitbit command first to generate logs.")
+        _echo("No log file found. Run a gitbit command first to generate logs.")
         return
 
     since_dt: datetime | None = None
@@ -1438,7 +1536,7 @@ def logs_cmd(
         try:
             since_dt = _parse_since(since_str)
         except ValueError as e:
-            click.echo(f"Error: {e}", err=True)
+            _echo(f"Error: {e}", err=True)
             sys.exit(1)
 
     min_level_int = _LEVEL_VALUES.get((min_level or "").upper(), 0)
@@ -1449,7 +1547,7 @@ def logs_cmd(
     if follow:
         for line in _read_log_lines(since_dt):
             if passes(line):
-                click.echo(line)
+                _echo(line)
         # Tail the live log file for new entries.
         try:
             with _LOG_FILE.open(encoding="utf-8", errors="replace") as fh:
@@ -1459,7 +1557,7 @@ def logs_cmd(
                     if raw:
                         line = raw.rstrip("\n")
                         if passes(line):
-                            click.echo(line)
+                            _echo(line)
                             sys.stdout.flush()
                     else:
                         time.sleep(0.3)
@@ -1473,8 +1571,8 @@ def logs_cmd(
         filtered = filtered[-tail:]
 
     if not filtered:
-        click.echo("No log entries match the given filters.")
+        _echo("No log entries match the given filters.")
         return
 
     for line in filtered:
-        click.echo(line)
+        _echo(line)

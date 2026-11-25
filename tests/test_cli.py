@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -61,6 +62,208 @@ class TestMainGroup:
         result = runner.invoke(main, ["--help"])
         assert result.exit_code == 0
         assert "gitbit" in result.output
+
+    def test_uncaught_exception_traceback_is_redacted(self, tmp_path, capsys):
+        """S10(a): an unexpected exception's traceback never prints a token or escape codes."""
+        import sys
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        token = "glpat-uncaught-SECRET-1"
+        register_secret(token)
+        config = _make_config_file(tmp_path)
+        with patch("gitbit.cli.load_config", side_effect=RuntimeError(f"boom {token} {PAYLOAD}")):
+            result = CliRunner().invoke(main, ["validate", "-c", config])
+        assert isinstance(result.exception, RuntimeError)
+        assert sys.excepthook is cli._redacting_excepthook
+        sys.excepthook(*result.exc_info)  # what Python does with an uncaught exception
+        err = capsys.readouterr().err
+        assert "Traceback (most recent call last)" in err and "RuntimeError: boom ***" in err
+        assert token not in err
+        assert_clean(err)
+
+    def test_thread_exception_traceback_is_redacted(self, capsys):
+        import threading
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        token = "glpat-thread-SECRET-2"
+        register_secret(token)
+        CliRunner().invoke(main, ["logs"])
+        assert threading.excepthook is cli._redacting_thread_excepthook
+
+        def worker() -> None:
+            raise ValueError(f"oops https://user:{token}@h/x {PAYLOAD}")
+
+        thread = threading.Thread(target=worker, name="w1")
+        thread.start()
+        thread.join()
+        err = capsys.readouterr().err
+        assert "Exception in thread w1" in err and "ValueError: oops https://***@h/x" in err
+        assert token not in err
+        assert_clean(err)
+        cli._redacting_thread_excepthook(  # SystemExit in a thread is silent, as by default
+            threading.ExceptHookArgs((SystemExit, SystemExit(0), None, thread))
+        )
+        assert capsys.readouterr().err == ""
+
+    def test_excepthooks_mask_split_tokens(self, capsys):
+        import threading
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        try:
+            raise RuntimeError(" ".join(SPLITS))
+        except RuntimeError as e:
+            cli._redacting_excepthook(type(e), e, e.__traceback__)
+            cli._redacting_thread_excepthook(
+                threading.ExceptHookArgs((type(e), e, e.__traceback__, None))
+            )
+        err = capsys.readouterr().err
+        assert "Exception in thread" in err
+        assert_no_token(err)
+
+    def test_unraisable_exception_is_redacted(self, capsys):
+        """Exceptions in __del__ / finalizers go to sys.unraisablehook, cleaned too."""
+        import gc
+        import sys
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+        from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token
+
+        register_secret(SPLIT_TOKEN)
+        CliRunner().invoke(main, ["logs"])
+        assert sys.unraisablehook is cli._redacting_unraisablehook
+
+        class Leaky:
+            def __del__(self) -> None:
+                raise RuntimeError(f"finalizer {' '.join(SPLITS)}")
+
+        obj = Leaky()
+        del obj
+        gc.collect()
+        err = capsys.readouterr().err
+        # err_msg wording differs by version ("ignored in"; 3.14: "ignored while calling")
+        assert "Exception ignored" in err and "Leaky.__del__" in err
+        assert "RuntimeError: finalizer" in err
+        assert_no_token(err)
+        # The hook also shows repr(args.object) (e.g. a weakref callback's owner).
+
+        class Shown:
+            def __repr__(self) -> str:
+                return f"<Leaky {SPLITS[0]}>"
+
+        args = SimpleNamespace(
+            exc_type=RuntimeError,
+            exc_value=RuntimeError("x"),
+            exc_traceback=None,
+            err_msg=None,
+            object=Shown(),
+        )
+        cli._redacting_unraisablehook(args)  # type: ignore[arg-type]
+        err = capsys.readouterr().err
+        assert err.startswith("Exception ignored in: <Leaky ***>\n")
+        assert_no_token(err)
+
+    def test_hooks_never_fall_back_to_the_default_display(self, capsys, monkeypatch):
+        """If cleaning or writing fails, only a fixed, secret-free line is printed."""
+        import threading
+
+        from gitbit import cli
+
+        token = "glpat-hook-failure-SECRET"
+
+        def broken(text: str) -> str:
+            raise ValueError(f"clean failed on {text}")
+
+        monkeypatch.setattr(cli, "clean", broken)
+        error = RuntimeError(token)
+        cli._redacting_excepthook(RuntimeError, error, None)
+        cli._redacting_thread_excepthook(
+            threading.ExceptHookArgs((RuntimeError, error, None, None))
+        )
+        cli._redacting_unraisablehook(
+            SimpleNamespace(  # type: ignore[arg-type]
+                exc_type=RuntimeError,
+                exc_value=error,
+                exc_traceback=None,
+                err_msg="msg",
+                object=object(),
+            )
+        )
+        err = capsys.readouterr().err
+        assert err == "gitbit: internal error (details suppressed)\n" * 3
+
+    def test_hooks_survive_a_missing_or_broken_stderr(self, monkeypatch):
+        import sys
+
+        from gitbit import cli
+
+        monkeypatch.setattr(sys, "stderr", None)  # e.g. pythonw
+        cli._redacting_excepthook(RuntimeError, RuntimeError("x"), None)
+
+        class Broken:
+            encoding = "utf-8"
+
+            def write(self, text: str) -> None:
+                raise OSError("stderr closed")
+
+        monkeypatch.setattr(sys, "stderr", Broken())
+        cli._redacting_excepthook(RuntimeError, RuntimeError("x"), None)  # does not raise
+
+    def test_hooks_write_to_an_ascii_only_stream(self, monkeypatch):
+        import io
+        import sys
+
+        from gitbit import cli
+        from gitbit.redact import register_secret
+
+        register_secret("glpat-ascii-SECRET-9")
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        monkeypatch.setattr(sys, "stderr", stream)
+        error = RuntimeError("café ✓ glpat-ascii-SECRET-9")
+        cli._redacting_excepthook(RuntimeError, error, None)
+        stream.flush()
+        out = raw.getvalue().decode("ascii")
+        assert "RuntimeError: caf\\xe9 \\u2713 ***" in out
+        assert "internal error" not in out and "glpat-ascii-SECRET-9" not in out
+
+    def test_real_interpreter_uses_the_redacting_hook(self, tmp_path):
+        """An uncaught exception in a real process goes through sys.excepthook."""
+        import os
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        script = (
+            "from gitbit import cli\n"
+            "from gitbit.redact import register_secret\n"
+            "cli._install_excepthooks()\n"
+            "register_secret('glpat-process-SECRET-3')\n"
+            "class Leaky:\n"
+            "    def __del__(self):\n"
+            "        raise ValueError('finalizer glpat-process-SECRET-3')\n"
+            "x = Leaky()\n"
+            "del x\n"
+            "raise RuntimeError('leak glpat-process-SECRET-3 \\x1b]0;title\\x07 end')\n"
+        )
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True
+        )
+        assert result.returncode == 1
+        assert "ValueError: finalizer ***" in result.stderr  # via sys.unraisablehook
+        assert "RuntimeError: leak ***  end" in result.stderr
+        assert "glpat-process-SECRET-3" not in result.stderr and "\x1b" not in result.stderr
 
     def test_no_args_shows_usage(self):
         runner = CliRunner()
@@ -426,6 +629,110 @@ class TestSyncSingle:
 # ---------------------------------------------------------------------------
 # validate
 # ---------------------------------------------------------------------------
+
+
+_URL_SECRET = "glpat-CLIsecretVALUE"
+
+
+class TestRemoteUrlSafety:
+    """S5 / S6: unsafe source/dest URLs are refused before any git command runs."""
+
+    CREDENTIAL_URLS = [
+        f"https://oauth2:{_URL_SECRET}@gitlab.example.com/g/p.git",
+        f"https://{_URL_SECRET}@gitlab.example.com/g/p.git",
+        f"https://{_URL_SECRET}:@gitlab.example.com/g/p.git",
+    ]
+
+    @staticmethod
+    def _all_output(result) -> str:
+        log = Path.home() / ".gitbit" / "logs" / "gitbit.log"
+        return result.output + (log.read_text() if log.exists() else "")
+
+    @pytest.mark.parametrize("url", CREDENTIAL_URLS)
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all", "validate"])
+    def test_config_commands_reject_credentials(self, tmp_path, url: str, command: str):
+        config = _make_config_file(
+            tmp_path, [{"name": "RepoA", "source": url, "dest": "git@h:g/p.git"}]
+        )
+        with patch("gitbit.cli.run_parallel") as run:
+            result = CliRunner().invoke(main, [command, "-c", config])
+        assert result.exit_code == 1
+        run.assert_not_called()
+        assert "repos.0.source" in result.output
+        assert "token_env" in result.output
+        assert _URL_SECRET not in self._all_output(result)
+
+    @pytest.mark.parametrize("url", CREDENTIAL_URLS)
+    @pytest.mark.parametrize("option", ["--source", "--dest"])
+    def test_sync_rejects_credentials(self, url: str, option: str):
+        args = {"--source": "git@h:g/p.git", "--dest": "git@h:g/q.git", option: url}
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(main, ["sync", *[x for kv in args.items() for x in kv]])
+        assert result.exit_code == 1
+        sync.assert_not_called()
+        assert "token_env" in result.output
+        assert _URL_SECRET not in self._all_output(result)
+
+    @pytest.mark.parametrize(
+        "url", ["--upload-pack=touch /tmp/pwned", "-oProxyCommand=x", "ext::sh -c id", "FD::3"]
+    )
+    @pytest.mark.parametrize("option", ["--source", "--dest"])
+    def test_sync_rejects_option_like_and_command_transports(self, url: str, option: str):
+        """S6(a): the value is refused before any git command could parse it."""
+        other = "--dest" if option == "--source" else "--source"
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(main, ["sync", f"{option}={url}", other, "git@h:g/p.git"])
+        assert result.exit_code == 1
+        sync.assert_not_called()
+        assert option.lstrip("-") in result.output
+
+    @pytest.mark.parametrize("url", ["-oProxyCommand=x", "ext::sh -c id"])
+    def test_config_commands_reject_option_like_and_command_transports(self, tmp_path, url):
+        config = _make_config_file(
+            tmp_path, [{"name": "RepoA", "source": "git@h:g/p.git", "dest": url}]
+        )
+        with patch("gitbit.cli.run_parallel") as run:
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 1
+        run.assert_not_called()
+        assert "repos.0.dest" in result.output
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f" https://oauth2:{_URL_SECRET}@h/g/p.git",
+            f"ht\ttps://oauth2:{_URL_SECRET}@h/g/p.git",
+            f"https::https://{_URL_SECRET}@h/g/p.git",
+        ],
+    )
+    def test_sync_rejects_disguised_urls(self, url: str):
+        """D1 / helper syntax: refused before git writes anything (the token never lands)."""
+        with patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(main, ["sync", f"--source={url}", "--dest", "git@h:p"])
+        assert result.exit_code == 1
+        sync.assert_not_called()
+        assert _URL_SECRET not in self._all_output(result)
+
+    def test_cli_output_is_cleaned(self, tmp_path):
+        """D3: user and external text echoed by the CLI carries no terminal control."""
+        from tests.test_redact import PAYLOAD, assert_clean
+
+        config = _make_config_file(tmp_path)
+        result = CliRunner().invoke(main, ["sync-all", "-c", config, "--only", f"x{PAYLOAD}"])
+        assert result.exit_code == 1
+        assert "--only 'xlinkred' is not defined" in result.output
+        assert_clean(result.output)
+        with patch("gitbit.cli.sync_repo", return_value=RepoResult("adhoc", False, PAYLOAD)):
+            result = CliRunner().invoke(main, ["sync", "--source", "/s", "--dest", "/d"])
+        assert result.exit_code == 1
+        assert_clean(result.output)
+
+    @pytest.mark.parametrize("url", ["ssh://git@h.example.com/g/p.git", "git@h.example.com:g/p"])
+    def test_sync_accepts_ssh_user_names(self, url: str):
+        with patch("gitbit.cli.sync_repo", return_value=_ok()) as sync:
+            result = CliRunner().invoke(main, ["sync", "--source", url, "--dest", url])
+        assert result.exit_code == 0, result.output
+        assert sync.call_args[0][0].source == url
 
 
 class TestValidateCmd:
