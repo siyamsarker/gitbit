@@ -292,3 +292,28 @@ class TestPrecreatedName:
         assert "GitLab kept its name" in name.detail
         same = api_checks(src, dst, sp, dict(dp, name="App"), dest_precreated=True)  # type: ignore
         assert next(c for c in same if c.name == "name").ok
+
+
+class TestGroupLabels:
+    def test_parent_group_labels_on_the_source_are_ignored(self) -> None:
+        """Lab (18.11 and 19.4): GET /projects/:id/labels?include_ancestor_groups=false
+        still lists the parent group's labels (is_project_label false). Group
+        labels are not part of a project export, so they are not compared."""
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp = src.add_project("g/a")
+        dp = dst.add_project("g/a")
+        src.set(
+            sp,
+            "labels",
+            [
+                {"name": "bug", "is_project_label": True},
+                {"name": "group-wide", "is_project_label": False},
+                {"name": "legacy"},  # servers without the field: a project label
+            ],
+        )
+        dst.set(dp, "labels", [{"name": "bug"}, {"name": "legacy"}])
+        labels = next(c for c in api_checks(src, dst, sp, dp) if c.name == "labels")  # type: ignore
+        assert labels.ok and labels.detail == "all 2 present"
+        dst.set(dp, "labels", [{"name": "bug"}])
+        labels = next(c for c in api_checks(src, dst, sp, dp) if c.name == "labels")  # type: ignore
+        assert not labels.ok and labels.detail == "1 missing: legacy"

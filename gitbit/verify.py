@@ -15,7 +15,8 @@ every check with severity 'error' passes. Checks performed:
     visibility, archived                       (warning: GitLab may cap them)
     issues, merge requests, releases, snippets,
     wiki pages                                 (counts must be equal)
-    labels, milestones                         (every source title must exist)
+    labels, milestones                         (every source title must exist;
+                                                source labels: project labels only)
     LFS storage                                (warning: statistics are async)
 
 Reports are written with fsutil.atomic_write() (mode 0600, never through a
@@ -214,14 +215,19 @@ def api_checks(
     )
 
     # Source: project-level labels only (group labels are group data and are not
-    # part of a project export). Destination: include ancestor groups, because
-    # GitLab may attach imported labels to an existing group label.
+    # part of a project export). GitLab 18.11 and 19.4 still list the parent
+    # group's labels with include_ancestor_groups=false, marked
+    # is_project_label=false, so they are filtered out here too (a label
+    # without the field, from an older server, counts as a project label).
+    # Destination: include ancestor groups, because GitLab may attach
+    # imported labels to an existing group label.
+    src_labels = _list_or_empty(
+        src, f"/projects/{sid}/labels", {"include_ancestor_groups": "false"}
+    )
     checks.append(
         _subset_check(
             "labels",
-            _titles(
-                _list_or_empty(src, f"/projects/{sid}/labels", {"include_ancestor_groups": "false"})
-            ),
+            _titles(label for label in src_labels if label.get("is_project_label", True)),
             _titles(
                 _list_or_empty(dst, f"/projects/{did}/labels", {"include_ancestor_groups": "true"})
             ),
