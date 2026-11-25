@@ -9,24 +9,39 @@ failure (the failure is recorded; nothing is assumed to have worked):
   2. Snapshot  — every source ref (repo and wiki) and the newest project event
                  (every push, comment, issue/MR action creates an event).
   3. Guard     — an existing destination project is only overwritten when it
-                 is empty (no commits, issues or merge requests), unless
-                 --force-overwrite is given.
+                 is empty (no commits, issues or merge requests; e.g. created
+                 by the user beforehand with the same name and path), when
+                 the project's journal shows it is gitbit's own unfinished
+                 import, or with --force-overwrite.
   4. Export    — schedule, wait, stream the archive to disk (kept as a
                  backup), check its integrity, and check its git bundle has
                  exactly the source branches and tags from the snapshot.
-  5. Import    — upload with overwrite=true, wait, and fail on any failed
-                 relation reported by GitLab.
+  5. Import    — upload with overwrite=true (and no name when overwriting:
+                 GitLab keeps the existing project's name), wait, and fail on
+                 any failed relation reported by GitLab.
   6. Parity    — mirror the repo (and wiki) from source to destination with
                  the git engine (LFS first, forced refs, prune, hidden refs
-                 excluded). During a freeze this changes nothing.
+                 excluded); a repository or wiki without refs is skipped.
+                 During a freeze this changes nothing.
   7. Verify    — verify.api_checks() plus SHA-by-SHA ref comparison.
   8. Freeze    — take the snapshot again; any new ref change or new event on
                  the source fails the project ("source modified during migration").
+
+Every completed step is recorded in the project's journal (journal.py). A
+rerun of a failed or interrupted project resumes where it is safe: at the
+parity step when gitbit's import finished and the source is unchanged, by
+waiting for an import GitLab is still running, by re-using the export
+archive when its SHA-256 matches, or by exporting again when the source
+changed. Every failure message names the exact command to run.
+
+Ctrl-C / SIGTERM (cancel.py) stops a project at the next stage or status
+poll; it is recorded as interrupted.
 
 Local layout (work_dir, every directory 0700 via fsutil.secure_mkdir):
 
   exports/<name>-<time>.tar.gz   export archives (0600), kept as a backup
   reports/<name>.json            verification reports (0600)
+  journal/<name>.json            per-project journal (0600, journal.py)
   mirrors/<name>                 repository mirror used by the parity step
   mirrors/.wikis/<name>          wiki mirror; gitbit < 0.5 used
                                  mirrors/<name>__wiki, which is also the

@@ -446,21 +446,31 @@ Move complete projects from one self-hosted GitLab server to another — for exa
 | Issues, merge requests (diffs, comments, reviewers), commit comments | Container registry images, packages |
 | Labels, milestones, releases, issue boards, time tracking | Job artifacts and job logs, pipeline triggers |
 | Pipeline history (archived) and pipeline schedules (inactive, without variables) | Secure files, pipeline schedule variables |
-| Protected branches and tags, push rules, project settings | Links between issues and merge requests |
-| Direct members (see [user mapping](#user-mapping)) | Group-level data (create groups yourself) |
+| Protected branches and tags, push rules, most project settings (not the two on the right) | Links between issues and linked items, links to related merge requests |
+| Members (see [user mapping](#user-mapping)) | Project **topics** and the **CI/CD configuration file path** (`ci_config_path`) — not in the export archive (checked in a real export) |
+| | Group-level data (create groups yourself) |
 
-The authoritative list is GitLab's [Import and export settings](https://docs.gitlab.com/user/project/settings/import_export/) page for your version. `gitbit preflight` counts the not-exported items per project (CI/CD variables, webhooks, deploy keys, registry repositories, packages, …) so you know exactly what to recreate by hand.
+The authoritative list is GitLab's [Import and export settings](https://docs.gitlab.com/user/project/settings/import_export/) page for your version ("Project items that are not exported"). Gitbit migrates what the export carries and adds a Git parity sync of every branch, tag, note and other ref; it deliberately does **not** copy what the export leaves out — in particular CI/CD variables, pipeline triggers and schedules' variables, webhooks and deploy keys stay behind. `gitbit preflight` counts the not-exported items per project (CI/CD variables, webhooks, deploy keys, registry repositories, packages, …) and lists the non-empty topics and `ci_config_path` that will not be carried, so you know exactly what to recreate by hand; `gitbit verify` reports differences in topics and `ci_config_path` as warnings.
+
+### Importing into a project you created first
+
+The usual flow: the project exists on the old server, and you create an **empty** project with the same name and path on the new one (to choose its visibility, place it in a group, …). Gitbit overwrites that empty project with the import. GitLab refuses an overwrite that sends the existing project's own name (`HTTP 400 "Project namespace name has already been taken"`, seen on GitLab 19.1 and 19.6) and keeps the existing name whatever name is sent, so Gitbit sends **no name** when the destination project already exists; the project keeps the name you gave it, and `verify` reports a different name as a warning only. When Gitbit creates the project itself it uses the source project's name — and `preflight` reports an error if another project in the destination group already has that name (GitLab would reject the import).
+
+A source project **without commits** is migrated too: GitLab creates no repository for such an import, so Gitbit skips the Git parity step for it, and `verify` accepts a missing destination repository only when the source has no refs and the API confirms the source repository is empty (the same for a wiki without pages).
 
 ### Requirements on the servers
 
 - **Versions:** GitLab can import an export only if the destination runs the **same version or at most two minor versions newer** than the source (13.0 accepts 13.0, 12.10 and 12.9). If your servers are further apart, upgrade the old server along GitLab's [upgrade path](https://docs.gitlab.com/update/upgrade_paths/) first. `preflight` checks this and refuses to continue otherwise.
-- **Admin tokens:** a personal access token with the `api` scope from an **administrator** on each server.
+- **Admin tokens:** a personal access token with the `api` scope from an **administrator** on each server. A refused token is reported with the server it belongs to and the variable to check.
+- **TLS:** a server whose certificate is issued by a private CA needs `ca_bundle` for that server; an untrusted certificate fails at once (it is not retried) with a message naming the server and `ca_bundle`.
 - **Settings:** project export enabled on the source; **GitLab export** enabled as an import source on the destination (*Admin > Settings > General > Import and export settings*). Check the destination's *Maximum import size*.
 - **Groups:** the destination group(s) must already exist.
 
 ### User mapping
 
-GitLab maps authors of issues, comments and merge requests on import only when the import runs as an **administrator**, the user **already exists** on the destination, and the user's **public email** on the source matches their primary email on the destination. Otherwise the contribution is attributed to the importing admin. `preflight` lists every project member who will not map, so you can create the accounts or set public emails first.
+GitLab maps authors of issues, comments and merge requests on import only when the import runs as an **administrator**, the user **already exists** on the destination, and the user's **public email** on the source matches their primary email on the destination. GitLab's docs: "Users must set a public email in their profiles on the source GitLab instance that matches their confirmed primary email address on the destination GitLab instance … If any of the previous conditions are not met, user contributions are not mapped correctly. Instead, all GitLab user associations are changed to the user who performed the import." The mapping goes through the export's member list (`project_members.ndjson`), so a contributor who is **not a project member** is attributed to the importing admin too (confirmed in the lab: a non-member's issue and comment became root's). An admin export includes inherited members as direct members.
+
+`preflight` lists every project member who will not map, and every author or assignee of an issue or merge request and every comment author who will not map, with the reason: not a project member, no public email on the source, no matching user on the destination. Add them as members / set public emails / create the accounts first. The scan is bounded per project — `preflight_author_scan_limit` issues plus merge requests (each kind gets at least half), `preflight_notes_per_item_limit` comments per item and `preflight_notes_limit` comments in all — and `preflight` says which limit a project hit.
 
 Also per GitLab's documentation: members with the Owner role are imported as Maintainers, and protected branch/tag access levels are kept only when an administrator (or top-level group Owner) runs the import — another reason to use admin tokens.
 
@@ -499,6 +509,9 @@ Also per GitLab's documentation: members with the Owner role are imported as Mai
 | `global.work_dir` | `~/.gitbit/migration` | Export archives (kept as a backup), local mirrors, reports: `exports/`, `reports/`, `mirrors/<project>` and `mirrors/.wikis/<project>` (wiki mirrors). Same rules as `mirrors_dir`; the subdirectories are Gitbit's own and are tightened to `0700` if found open |
 | `global.exclude_refs` | GitLab hidden refs | As for `repos.json` |
 | `global.git_follow_redirects` | `false` | As for `repos.json` |
+| `global.preflight_author_scan_limit` | `20000` | Issues plus merge requests per project whose authors and assignees `preflight` checks for user mapping |
+| `global.preflight_notes_per_item_limit` | `1000` | Comments per issue / merge request whose authors `preflight` checks |
+| `global.preflight_notes_limit` | `100000` | Comments per project whose authors `preflight` checks |
 | `gitlab.*.url` | — | Server base URL (no `/api/v4`) |
 | `gitlab.*.token_env` | — | Environment variable holding the admin token |
 | `gitlab.*.username` / `ca_bundle` | `oauth2` / — | As in [HTTPS authentication](#https-token-based) |
@@ -533,7 +546,8 @@ gitbit verify  -c migrate.json --only group/small-app --only group/lfs-app
 gitbit migrate -c migrate.json
 gitbit verify  -c migrate.json --report final-verification.json
 
-# 5. Re-run only what failed after fixing the cause.
+# 5. Re-run only what failed (or was interrupted) after fixing the cause.
+#    No --force-overwrite: gitbit's own unfinished imports are resumed.
 gitbit migrate -c migrate.json --retry-failed
 ```
 
@@ -541,14 +555,32 @@ gitbit migrate -c migrate.json --retry-failed
 
 1. **Resolve** — the source project exists, the destination group exists, and LFS usage matches the `lfs` setting.
 2. **Snapshot** — records every source ref (repository and wiki) and the newest project event.
-3. **Overwrite guard** — a destination project at the same path is only replaced if it is **empty** (no commits, issues or merge requests). A non-empty one stops the project unless you pass `--force-overwrite`, which **destroys** its data.
+3. **Overwrite guard** — a destination project at the same path is only replaced if it is **empty** (no commits, issues or merge requests — e.g. the project you created first), or if the project's journal shows it is Gitbit's own **unfinished** import (see [Retrying](#retrying-a-failed-or-interrupted-project)). Any other project with data stops the project unless you pass `--force-overwrite`, which **destroys** its data.
 4. **Export** — schedules a fresh export, waits, downloads the archive into `work_dir/exports/` (kept as a backup), checks gzip integrity, rejects an archive older than the export request, and checks the archive's git bundle contains exactly the source's branches and tags.
-5. **Import** — uploads with `overwrite=true` and waits. Any `failed_relations` reported by GitLab (data GitLab could not import) **fails the project**.
-6. **Git parity sync** — mirrors the repository and wiki from source to destination with the Git engine (LFS first, forced refs, prune). After a frozen export this changes nothing.
+5. **Import** — uploads with `overwrite=true` (without a name when the destination project exists) and waits. Any `failed_relations` reported by GitLab (data GitLab could not import) **fails the project**.
+6. **Git parity sync** — mirrors the repository and wiki from source to destination with the Git engine (LFS first, forced refs, prune). After a frozen export this changes nothing. A repository or wiki without refs on the source is skipped.
 7. **Verify** — see below; the report is written to `work_dir/reports/<project>.json`.
 8. **Freeze check** — takes the snapshot again. A new ref change or a new event on the source **fails the project**: something changed during the migration and must be migrated again.
 
 `migrate` runs `preflight` first and stops on any error, asks for confirmation (skip with `--yes`), and supports `--only`, `--exclude`, `--retry-failed`, `--fail-fast` and `--parallel`. `--dry-run` runs pre-flight and the read-only resolve step, and prints what would happen without exporting or importing anything.
+
+### Retrying a failed or interrupted project
+
+Each project has a journal, `work_dir/journal/<project>.json` (mode `0600`), written at every step: the completed steps, the source snapshot, the export archive and its SHA-256, whether the destination project existed before, and the ID and creation time of every destination project Gitbit's import created. A rerun (`gitbit migrate -c migrate.json --retry-failed`, or `--only group/app`) uses it:
+
+| What happened | What the rerun does |
+| :--- | :--- |
+| Failure before the import (resolve, export, download) | Starts again; an export archive whose SHA-256 still matches is re-used if the source is unchanged |
+| Import uploaded, but failed / timed out / interrupted while GitLab ran it | Waits for GitLab's import if it is still running (and continues if it succeeded); otherwise imports again — **without** `--force-overwrite`, because the destination is Gitbit's own import |
+| Failure after the import (parity, verify, freeze) | Resumes at the Git parity step if the source is unchanged; exports and imports again if it changed (always after a failed freeze check) |
+| The migration succeeded | Refused (the project may be in use); `--force-overwrite` migrates it again and destroys the destination's data |
+| The destination project is not Gitbit's import (another ID or creation time) | Refused unless `--force-overwrite` |
+
+Every failure message ends with the exact command to run (with your config path), e.g. `to retry: gitbit migrate -c migrate.json --retry-failed - it resumes at the git parity step if the source is unchanged…`, or `--only group/app --force-overwrite` where that is the only way.
+
+### Interrupting a migration
+
+`Ctrl-C` (SIGINT) or SIGTERM stops `migrate` cleanly: no new project starts, a running project stops at its next step or status poll (an export download or archive upload at its next chunk), and running `git` / `git-lfs` processes — each runs in its own process group — get SIGTERM, then SIGKILL after 5 seconds, so nothing is left running. The summary is printed, finished projects are recorded as usual and the others as `interrupted` (in the state file and the journal), and Gitbit exits with **130** (SIGINT) or **143** (SIGTERM). A second `Ctrl-C` kills the `git` processes at once. An import GitLab already started keeps running on the server; `gitbit migrate -c migrate.json --retry-failed` waits for it. `sync-all`, `import-all` and `export-all` behave the same way.
 
 ### `verify`
 
@@ -556,12 +588,12 @@ Read-only. For each project it checks:
 
 | Check | Fails the project when |
 | :--- | :--- |
-| Repository and wiki refs | Any ref is missing, extra, or points to a different commit (GitLab-internal namespaces excluded) |
-| Default branch, name, description | They differ |
+| Repository and wiki refs | Any ref is missing, extra, or points to a different commit (GitLab-internal namespaces excluded), or a side cannot be listed. A repository that does not exist counts as empty only if the source has no refs and the API confirms it is empty |
+| Default branch, name, description | They differ (a different name is a **warning** when the destination project existed before the import: GitLab kept your name) |
 | Issues, merge requests, releases, snippets, wiki pages | The counts differ |
-| Labels, milestones | A source title is missing on the destination |
+| Labels, milestones | A source title is missing on the destination (source labels: the project's own; parent-group labels, which GitLab lists anyway, are ignored) |
 | Local mirrors | `git fsck --full` finds corruption |
-| Visibility, archived flag, LFS storage size | Reported as **warnings** (GitLab may cap visibility; statistics update asynchronously) |
+| Visibility, archived flag, LFS storage size, topics, CI/CD configuration path | Reported as **warnings** (GitLab may cap visibility; statistics update asynchronously; topics and `ci_config_path` are not in the export) |
 
 It prints one line per project, writes a JSON report (`--report FILE`, default `work_dir/reports/verify-<time>.json`) and exits `1` if anything failed.
 
@@ -607,6 +639,8 @@ After a partial run, re-run only the repos that failed without disturbing the on
 ```bash
 gitbit sync-all -c repos.json --retry-failed
 ```
+
+`last_sync_status` is `success`, `failed` or `interrupted` (the run was stopped with `Ctrl-C` / SIGTERM before the repo finished or started); `--retry-failed` re-runs the failed and the interrupted ones.
 
 If no failures are recorded in the state file, the command prints a message and exits `0`. If a previously failed repo is no longer in the config, it is warned about and skipped.
 
@@ -816,6 +850,8 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 | :--- | :--- |
 | `0` | All repositories processed successfully |
 | `1` | One or more repositories failed, invalid input was provided, pre-flight found a blocking error, or verification found a mismatch |
+| `130` | `sync-all`, `import-all`, `export-all` or `migrate` was interrupted with `Ctrl-C` (SIGINT); results so far are saved, the rest recorded as `interrupted` |
+| `143` | The same, interrupted with SIGTERM |
 
 Failed repositories are reported in the summary and do not interrupt processing of the rest of the batch.
 
