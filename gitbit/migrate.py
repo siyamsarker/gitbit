@@ -147,9 +147,10 @@ class ProjectPlan:
 
 def _server_text(value: object) -> str:
     """Text a GitLab server sent (statuses, import_error, failed_relations), made safe
-    for messages: capped at redact.MAX_UNTRUSTED_TEXT, secrets masked and terminal
-    control sequences removed."""
-    return clean(truncate(str(value)))
+    for messages: secrets masked and terminal control sequences removed, then
+    capped at redact.MAX_UNTRUSTED_TEXT (cleaned first, so the cut cannot split
+    a secret into unrecognisable pieces)."""
+    return truncate(clean(str(value)))
 
 
 def _heads_and_tags(refs: dict[str, str]) -> dict[str, str]:

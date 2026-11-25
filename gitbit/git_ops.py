@@ -24,8 +24,9 @@ Security guarantees
       goes through redact.clean(): terminal control sequences (CSI, OSC,
       ...) and control characters are removed first, then secrets masked
       (in that order, so a token split by escape codes is still masked).
-      stderr is first cut to redact.MAX_UNTRUSTED_TEXT (head and tail kept),
-      since a server can make git relay any amount of text.
+      The cleaned stderr is then cut to redact.MAX_UNTRUSTED_TEXT (head and
+      tail kept) for the message, since a server can make git relay any
+      amount of text; failures are classified on all of it.
 
   No option injection
       Every URL or path that comes from configuration or a server is passed
@@ -281,9 +282,13 @@ def _with_retry(fn: Callable[[], _T]) -> _T:
 
 
 def _stderr_text(result: subprocess.CompletedProcess[str]) -> str:
-    """A failed command's stderr, safe for a message: capped (git relays any
-    amount of server text), terminal control removed, secrets masked."""
-    return clean(truncate(result.stderr.strip()))
+    """A failed command's stderr, safe for a message: terminal control removed,
+    secrets masked, then capped (git relays any amount of server text).
+
+    Cleaned before it is cut, so the cut can never split a secret into pieces
+    that clean() would no longer recognise (clean() is linear-time).
+    """
+    return truncate(clean(result.stderr.strip()))
 
 
 def _run_command(
@@ -364,9 +369,11 @@ def _run_command(
         raise GitOperationError(f"Executable not found: {cmd[0]}") from e
 
     if result.returncode != 0 and check:
-        stderr = _stderr_text(result)
+        # Classify on all of stderr (a pattern may be in the part the message
+        # leaves out); only the message is capped.
+        stderr = clean(result.stderr.strip())
         stderr_lower = stderr.lower()
-        detail = f"(exit {result.returncode}): {display}\nstderr: {stderr}"
+        detail = f"(exit {result.returncode}): {display}\nstderr: {truncate(stderr)}"
         # AuthError and RemoteRejectedError are siblings of GitOperationError
         # (not subclasses), so the retry policy does NOT catch them — they
         # propagate immediately, skipping all retry attempts.
