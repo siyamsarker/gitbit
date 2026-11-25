@@ -266,7 +266,7 @@ class TestContributorMapping:
 
     def test_scan_stops_at_the_limit_and_says_so(self, world: World) -> None:
         self._users(world)
-        world.cfg.global_config.preflight_author_scan_limit = 2
+        world.cfg.global_config.preflight_author_scan_limit = 3
         bob = self._user(2, "bob")
         world.src.set(
             world.sp, "issues", [{"iid": i, "author": self._user(1, "alice")} for i in (1, 2)]
@@ -277,13 +277,67 @@ class TestContributorMapping:
         warning = next(m for m in messages(findings, "warning") if "contributor(s)" in m)
         assert "bob" in warning  # from the notes of the second issue
         limit = next(m for m in messages(findings, "warning") if "preflight_author_scan_limit" in m)
-        assert "stopped after 2 issues and merge requests" in limit
+        assert "stopped after 3 items" in limit
 
     def test_limit_setting_is_validated(self, world: World) -> None:
         from pydantic import ValidationError
 
         from gitbit.config import MigrationGlobal
 
-        assert MigrationGlobal().preflight_author_scan_limit == 5000
+        assert MigrationGlobal().preflight_author_scan_limit == 20000
         with pytest.raises(ValidationError):
             MigrationGlobal(preflight_author_scan_limit=0)
+
+
+class TestContributorScanSafety:
+    """Security review of the contributor scan."""
+
+    @pytest.mark.parametrize("iid", ["../../users", "1/../2", -1, 0, None, "１", True, 1.5])
+    def test_unusable_iid_is_never_put_into_a_path(self, world: World, iid: Any) -> None:
+        paths: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            paths.append(path)
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        world.src.set(world.sp, "issues", [{"iid": iid, "author": {"id": 2, "username": "bob"}}])
+        world.src.set(world.sp, "merge_requests", [])
+        findings = run(world)
+        assert not any("/notes" in p for p in paths), paths
+        warning = next(m for m in messages(findings, "warning") if "unverifiable" in m)
+        assert "1 issue or merge request" in warning
+
+    def test_numeric_string_iid_is_used_as_an_int(self, world: World) -> None:
+        paths: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            paths.append(path)
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        world.src.set(world.sp, "issues", [{"iid": "12"}])
+        run(world)
+        assert f"/projects/{world.sp['id']}/issues/12/notes" in paths
+
+    def test_notes_count_against_the_budget(self, world: World) -> None:
+        world.cfg.global_config.preflight_author_scan_limit = 500
+        consumed = {"n": 0}
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            for item in original(path, params):
+                consumed["n"] += 1
+                yield item
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        world.src.set(world.sp, "issues", [{"iid": 1}])
+        world.src.set(world.sp, "issues/1/notes", [{"author": {"id": 9, "username": "x"}}] * 10_000)
+        findings = run(world)
+        assert consumed["n"] <= 500 + 1  # the item that hit the budget may be read
+        warning = next(
+            m for m in messages(findings, "warning") if "preflight_author_scan_limit" in m
+        )
+        assert "stopped after 500 items" in warning

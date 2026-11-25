@@ -213,37 +213,72 @@ def _mapping_problem(
     return None
 
 
-def _contributors(
-    ctx: MigrationContext, source_id: int, limit: int
-) -> tuple[dict[Any, str], int, bool]:
-    """Users who authored or are assigned to issues and merge requests, or wrote
-    their comments: ({user id: username}, items scanned, limit reached).
+def _iid(value: Any) -> Optional[int]:
+    """A server-sent iid as a positive int, or None if it is not one.
 
-    At most `limit` issues plus merge requests are scanned (their comments
-    cost one request each).
+    It goes into an API path, so only an int or a string of ASCII digits is
+    accepted (never '../x', a negative number, a bool or a fullwidth digit).
     """
-    users: dict[Any, str] = {}
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    return None
+
+
+@dataclass
+class _Scan:
+    """Result of _contributors()."""
+
+    users: dict[Any, str]
+    items: int  # issues, merge requests and comments read
+    capped: bool  # the budget ran out
+    unverifiable: int  # issues / merge requests without a usable iid
+
+
+def _contributors(ctx: MigrationContext, source_id: int, limit: int) -> _Scan:
+    """Users who authored or are assigned to issues and merge requests, or wrote
+    their comments.
+
+    Every issue, merge request and comment read counts against `limit`; the
+    scan stops when it is used up, so a huge discussion cannot make preflight
+    run unboundedly (the lists are paginated lazily: no further page is
+    requested once the scan stops).
+    """
+    scan = _Scan({}, 0, False, 0)
 
     def add(person: Any) -> None:
         if isinstance(person, dict) and person.get("id") is not None:
-            users.setdefault(person["id"], str(person.get("username")))
+            scan.users.setdefault(person["id"], str(person.get("username")))
 
-    scanned = 0
+    def take() -> bool:
+        if scan.items >= limit:
+            scan.capped = True
+            return False
+        scan.items += 1
+        return True
+
     for kind in ("issues", "merge_requests"):
         for item in ctx.src.paginate(
             f"/projects/{source_id}/{kind}", {"state": "all", "scope": "all"}
         ):
-            if scanned >= limit:
-                return users, scanned, True
-            scanned += 1
+            if not take():
+                return scan
             add(item.get("author"))
             add(item.get("assignee"))
             for person in item.get("assignees") or []:
                 add(person)
-            if item.get("iid") is not None:
-                for note in ctx.src.paginate(f"/projects/{source_id}/{kind}/{item['iid']}/notes"):
-                    add(note.get("author"))
-    return users, scanned, False
+            iid = _iid(item.get("iid"))
+            if iid is None:
+                scan.unverifiable += 1
+                continue
+            for note in ctx.src.paginate(f"/projects/{source_id}/{kind}/{iid}/notes"):
+                if not take():
+                    return scan
+                add(note.get("author"))
+    return scan
 
 
 def _contributor_findings(
@@ -272,9 +307,9 @@ def _contributor_findings(
     admin.
     """
     limit = ctx.cfg.global_config.preflight_author_scan_limit
-    contributors, scanned, capped = _contributors(ctx, source["id"], limit)
+    scan = _contributors(ctx, source["id"], limit)
     unmapped: list[str] = []
-    for user_id, username in contributors.items():
+    for user_id, username in scan.users.items():
         if user_id in member_ids:
             continue  # members are reported by _members_findings
         reasons = ["not a project member"]
@@ -297,14 +332,23 @@ def _contributor_findings(
                 + (" …" if len(unmapped) > 20 else ""),
             )
         )
-    if capped:
+    if scan.capped:
         out.append(
             Finding(
                 "warning",
                 project.name,
-                f"contributor scan stopped after {scanned} issues and merge requests "
-                f"(preflight_author_scan_limit = {limit}); contributors of the rest were not "
-                "checked — raise the limit in migrate.json to check them all",
+                f"contributor scan stopped after {scan.items} items (issues, merge requests and "
+                f"comments; preflight_author_scan_limit = {limit}); contributors of the rest "
+                "were not checked — raise the limit in migrate.json to check them all",
+            )
+        )
+    if scan.unverifiable:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"{scan.unverifiable} issue or merge request(s) had no usable iid from the "
+                "server; the authors of their comments are unverifiable and were not checked",
             )
         )
     return out

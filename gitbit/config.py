@@ -1023,10 +1023,9 @@ class MigrationGlobal(BaseModel):
                        local mirrors and verification reports.
         exclude_refs:  GitLab-internal ref namespaces never pushed or pruned.
         git_follow_redirects: As GlobalConfig.git_follow_redirects (default False).
-        preflight_author_scan_limit: Issues plus merge requests per project whose
-                       author, assignees and comment authors preflight checks
-                       for user mapping (one request per item for its
-                       comments); preflight says when a project has more.
+        preflight_author_scan_limit: Issues, merge requests and comments read per
+                       project to check their authors and assignees for user
+                       mapping; preflight says when a project has more.
     """
 
     parallel: int = Field(default=2, ge=1, le=8)
@@ -1037,7 +1036,7 @@ class MigrationGlobal(BaseModel):
     work_dir: str = Field(default="~/.gitbit/migration", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
     git_follow_redirects: bool = False
-    preflight_author_scan_limit: int = Field(default=5000, ge=1)
+    preflight_author_scan_limit: int = Field(default=20000, ge=1)
 
     @field_validator("work_dir")
     @classmethod
