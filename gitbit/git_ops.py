@@ -137,7 +137,7 @@ import logging
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404 # gitbit drives git and git-lfs; see run_git()
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
@@ -340,7 +340,7 @@ def _run_command(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # nosec B603 # argv list, never a shell; config values after --
             cmd,
             cwd=cwd,
             env=env,
@@ -438,7 +438,7 @@ def lfs_available() -> bool:
         times out, or returns a non-zero exit code.
     """
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # nosec B603, B607 # fixed argv; git from PATH as everywhere
             ["git", "lfs", "version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
