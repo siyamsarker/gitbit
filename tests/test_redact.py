@@ -183,6 +183,22 @@ SPLITS = [
 ]
 
 
+# Escape introducers that sanitize() could combine with the character after them.
+INTRODUCERS = ["\x1b[", "\x1b", "\x9b", "\x1b(", "\x1b#", "\x1b[1;", "\x1b[?"]
+
+# What clean() appends when it masked a secret but no '***' survived sanitize().
+MARKER = " [secret redacted]"
+
+
+def assert_no_intro_token(text: str) -> None:
+    """No piece of 'glpat-INTROsecret-55' longer than one character survives."""
+    token = "glpat-INTROsecret-55"
+    pieces = {token[i : i + 2] for i in range(len(token) - 1)}
+    shown = text.removesuffix(MARKER)  # the marker's own 'secret' is not a leak
+    assert not any(piece in shown for piece in pieces), repr(text)
+    assert_clean(text)
+
+
 def assert_no_token(text: str) -> None:
     """Neither the registered SPLIT_TOKEN nor any control character survives."""
     assert SPLIT_TOKEN not in text and "SPLITsecret" not in text, repr(text)
@@ -200,7 +216,7 @@ class TestClean:
         assert_no_token(clean(f"error: {split} end"))
         assert "***" in clean(split)
 
-    @pytest.mark.parametrize("intro", ["\x1b[", "\x1b", "\x9b", "\x1b(", "\x1b[1;"])
+    @pytest.mark.parametrize("intro", INTRODUCERS)
     def test_introducer_right_before_a_token_cannot_eat_its_first_char(self, intro: str) -> None:
         """D2: sanitize() alone would swallow 'g' as a final byte, leaving 'lpat-...'."""
         token = "glpat-INTROsecret-55"
@@ -209,9 +225,46 @@ class TestClean:
         assert "INTROsecret" in redact(sanitize(text))  # the threat (any order without a pre-pass)
         result = clean(text)
         # The mask may itself be taken into the sequence ('*' is a CSI
-        # intermediate byte); what matters is that no part of the token shows.
-        assert "INTROsecret" not in result and "lpat-" not in result
-        assert_clean(result)
+        # intermediate byte); no part of the token may show, and the output
+        # must still say that a secret was there.
+        assert_no_intro_token(result)
+        assert "***" in result or result.endswith(MARKER), repr(result)
+
+    @pytest.mark.parametrize("intro", INTRODUCERS)
+    def test_consumed_mask_is_replaced_by_the_marker(self, intro: str) -> None:
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        text = f"token={intro}{token} end"
+        # '*' and ' ' are intermediate bytes: '***' and ' e' become part of the sequence.
+        assert redact(sanitize(redact(text))) == "token=nd"
+        assert clean(text) == "token=nd" + MARKER
+
+    def test_mask_removed_with_a_whole_sequence_is_replaced_by_the_marker(self) -> None:
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        assert clean(f"a \x1b]0;{token}\x07 b") == "a  b" + MARKER  # OSC window title
+        assert clean(f"a \x1bP{token}x\x1b\\ b") == "a  b" + MARKER  # DCS
+        assert clean("a \x1b]0;https://u:pw@h/x\x07 b") == "a  b" + MARKER  # URL credentials
+
+    def test_marker_only_when_every_mask_was_lost(self) -> None:
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        result = clean(f"a \x1b[{token} b {token}")
+        assert result.endswith("***") and MARKER not in result  # one mask is still visible
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "plain text",
+            "\x1b[0mcolour\x1b[0m and \x1b]0;title\x07",
+            "x \x1b[*** y",  # a '***' in the input that sanitize() consumes
+            "https://host/path?q=1 ssh-like host:path",
+            "",
+            "token=\x1b[ end",
+        ],
+    )
+    def test_text_without_secrets_never_gets_the_marker(self, text: str) -> None:
+        assert MARKER not in clean(text)
 
     @pytest.mark.parametrize(
         "wrap",
