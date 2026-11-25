@@ -120,10 +120,13 @@ gitbit --version
 
 ### Option B — Run from source
 
+Installs exactly the dependency versions in the hash-locked `requirements/runtime.txt` (see [Supply chain](#supply-chain)):
+
 ```bash
 git clone https://github.com/siyamsarker/gitbit.git
 cd gitbit
-pip install -r requirements.txt
+python3 -m venv .venv && . .venv/bin/activate
+pip install --require-hashes -r requirements/runtime.txt
 python -m gitbit --help
 ```
 
@@ -132,8 +135,12 @@ python -m gitbit --help
 ```bash
 git clone https://github.com/siyamsarker/gitbit.git
 cd gitbit
-pip install -e ".[dev]"
+python3 -m venv .venv && . .venv/bin/activate
+pip install --require-hashes -r requirements/dev.txt
+pip install --no-deps --no-build-isolation -e .
 ```
+
+The second `pip install` only registers the `gitbit` command: `--no-deps` installs no further packages, and `--no-build-isolation` builds with the hash-checked `setuptools` from `requirements/dev.txt` instead of downloading one.
 
 
 ### Uninstalling
@@ -155,15 +162,18 @@ rm -rf /path/to/gitbit
 # pipx
 pipx upgrade gitbit && gitbit --version
 
-# editable install
-cd /path/to/gitbit && git pull && pip install -e ".[dev]"
+# editable install (inside its virtual environment)
+cd /path/to/gitbit && git pull && pip install --require-hashes -r requirements/dev.txt \
+  && pip install --no-deps --no-build-isolation -e .
 
-# source clone
-cd /path/to/gitbit && git pull && pip install -r requirements.txt
+# source clone (inside its virtual environment)
+cd /path/to/gitbit && git pull && pip install --require-hashes -r requirements/runtime.txt
 ```
 
 > [!NOTE]
-> On an editable install, most code changes take effect immediately after `git pull`. Reinstalling ensures any new entry points or dependencies in `pyproject.toml` are registered.
+> On an editable install, most code changes take effect immediately after `git pull`. Reinstalling ensures any new entry points or dependency pins are applied.
+>
+> The top-level `requirements.txt` was removed: it listed unpinned ranges. Use `requirements/runtime.txt` (or `requirements/dev.txt`) with `--require-hashes` as shown above.
 
 ---
 
@@ -731,7 +741,7 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **Minimal child environment** — git and git-lfs get only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, the proxy variables (`http_proxy`, `https_proxy`, `no_proxy`, `all_proxy`, both cases) and `GIT_SSH_COMMAND` from Gitbit's environment, plus the one token they need. Other tokens, `GIT_SSL_NO_VERIFY`, `GIT_ASKPASS` and `SSH_ASKPASS` are never passed.
 - **Committed `.lfsconfig` cannot redirect or weaken LFS** — every LFS command runs with the LFS endpoint forced to the remote's own (`<repo>.git/info/lfs` for HTTPS, SSH discovery for SSH remotes), include/exclude filters cleared, and `lfs.allowincompletepush` / `lfs.skipdownloaderrors` off. In addition, a `.lfsconfig` containing any key outside a small allowlist (`lfs.fetchinclude`, `lfs.fetchexclude`, `lfs.allowincompletepush`, `lfs.skipdownloaderrors`, `lfs.locksverify`, and endpoint keys equal to the remote's own endpoint) fails the repository.
 - **Redaction backstop** — every token Gitbit reads is registered as a secret and masked (`***`) in log lines, error messages, tracebacks (also of unexpected crashes in any thread and exceptions in finalizers: Gitbit installs `sys.excepthook`, `threading.excepthook` and `sys.unraisablehook`), verification reports and the state file, even if git or a server echoes it back.
-- **No terminal control from servers** — text from GitLab (error bodies, import errors, failed relations, titles in verification details) and from git (stderr, including `remote:` lines) has terminal control sequences (CSI colours/cursor moves, OSC titles and hyperlinks, DCS/APC/...) and control characters other than newline and tab removed before it reaches the console, the log file, the state file or a report; so are invisible Unicode format characters (bidi overrides as in "Trojan Source", zero-width characters) and U+2028/U+2029. Secrets are masked both before and after, so a token split by escape codes, or one directly after an escape introducer, is still masked; an unterminated sequence loses only its introducer, never the text after it. Every line the CLI prints (including pre-flight findings) goes through the same cleaning.
+- **No terminal control from servers** — text from GitLab (error bodies, import errors, failed relations, titles in verification details) and from git (stderr, including `remote:` lines) has terminal control sequences (CSI colours/cursor moves, OSC titles and hyperlinks, DCS/APC/...) and control characters other than newline and tab removed before it reaches the console, the log file, the state file or a report; so are invisible Unicode format characters (bidi overrides as in "Trojan Source", zero-width characters) and U+2028/U+2029. Secrets are masked both before and after, so a token split by escape codes, or one directly after an escape introducer, is still masked (if removing a sequence also removes every `***`, the line ends with `[secret redacted]` instead, so it still shows that a secret was there); an unterminated sequence loses only its introducer, never the text after it. Every line the CLI prints (including pre-flight findings) goes through the same cleaning.
 - **No interactive prompts** — stdin is closed and `GIT_TERMINAL_PROMPT=0` / SSH `BatchMode` are always set, so a bad credential fails immediately instead of hanging.
 - **Owner-only data** — every command sets the process umask to `077`, so everything Gitbit, git and git-lfs create — mirror objects and refs, export archives, verification reports, the state, log and lock files, temporary files — is `0600` (files) / `0700` (directories), whatever your shell's umask. Directories Gitbit creates (`~/.gitbit`, its `logs/`, `mirrors_dir`, `work_dir` and its `exports/`, `reports/`, `mirrors/`, and `.partial/` / `.wikis/` inside a mirrors directory) are made `0700` component by component. Directories Gitbit owns — everything inside `~/.gitbit` (including the default `mirrors_dir` and `work_dir`) and the `exports/`, `reports/`, `mirrors/`, `.partial/`, `.wikis/` subdirectories anywhere — are tightened (`chmod go-rwx`, through an `O_NOFOLLOW` descriptor after checking you own them) if an older version or a umask-`002` system left them open, and export archives already in `exports/` are made `0600`. Gitbit tightens its own subdirectories (`exports/`, `reports/`, `mirrors/`, `.partial/`, `.wikis/`) even inside a `work_dir` or `mirrors_dir` you configured, but never chmods a configured `mirrors_dir` or `work_dir` itself (outside `~/.gitbit`) — a shared one is refused instead.
 - **No shared or foreign data directories** — a `mirrors_dir`, `work_dir` (outside `~/.gitbit`) or report directory that is group- or world-writable, or owned by another user, is refused (other users could change mirror contents that Gitbit then pushes). Fix it with `chmod go-w <dir>` or use a private directory. The existing directory Gitbit creates a new one in (e.g. `/srv` for `/srv/mirrors`) must be owned by you or root and must not be writable by others unless it has the sticky bit (like `/tmp`): without it, others could rename Gitbit's new directory away. Files (the state file, reports) are only written into a directory you own that others cannot write to — so `--report /tmp/r.json` is refused; use a directory of your own.
@@ -743,6 +753,13 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **Path safety** — repository names and project paths are matched in full (a trailing newline is not accepted), cannot contain path separators or start with `.`, so they can never escape `mirrors_dir` or collide with Gitbit's own `.partial/` (clone staging) and `.wikis/` (wiki mirrors) directories; names that differ only by case are rejected as duplicates. Export archives are never extracted to disk.
 - **Fail-fast on permanent errors** — authentication failures, refused pushes (protected branch, declined hook, hidden ref, missing LFS objects) and missing prerequisites are not retried.
 - **Config hygiene** — `repos.json` and `migrate.json` are in `.gitignore` by default. Do not commit them to version control.
+
+### Supply chain
+
+- **Hash-locked dependencies** — `requirements/runtime.txt` (runtime) and `requirements/dev.txt` (runtime plus the `dev` extra) pin every package, including transitive ones, to one version with its SHA-256 hashes. `pip install --require-hashes -r ...` ([pip hash-checking mode](https://pip.pypa.io/en/stable/topics/secure-installs/)) refuses any download whose hash is not listed and any dependency that is not pinned in the file, so a replaced or tampered release on the index cannot be installed. For each pin the files list the hash of every file PyPI publishes for that version (the sdist and the wheels for all platforms and Python versions; pip-tools collects them with all wheel tags allowed), so the same file installs on Linux (x86_64, aarch64, musl) servers and on macOS.
+- **One resolution, for Python 3.11** — the files are generated by `make lock` with [pip-tools](https://pip-tools.pypa.io/) 7.7.0 (`pip-compile --generate-hashes`) on Python 3.11, the oldest supported version; pip-compile resolves for the interpreter it runs on. They are tested on 3.11, 3.12 and 3.14. If a newer Python ever needs a package the 3.11 resolution does not include, `--require-hashes` makes pip fail instead of installing something unpinned. `make lock` keeps existing pins; `make lock LOCK_ARGS=--upgrade` (or `LOCK_ARGS="--upgrade-package <name>"`) updates them.
+- **Bounded ranges** — every dependency in `pyproject.toml` is limited to below its next major version, so even an unlocked install (`pipx install`, `pip install .`) never picks up an incompatible major release. Those installs resolve the newest allowed versions without hash checks; use [Option B](#option-b--run-from-source) for a hash-verified install.
+- **Release gate** — `make check` runs [bandit](https://bandit.readthedocs.io/) over `gitbit/` (each finding is fixed or justified inline with a `# nosec <ID>` limited to that check) and [pip-audit](https://pypi.org/project/pip-audit/) against both lock files (the runtime dependencies, and the dev tools that run on the release machine). pip-audit needs network access to pypi.org (it queries PyPI's vulnerability data); without it the gate fails with a message saying so.
 
 ### Known limitations
 
@@ -806,6 +823,8 @@ Failed repositories are reported in the summary and do not interrupt processing 
 ## Contributing
 
 Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+Set up with the [editable install](#editable-install-development) (hash-locked `requirements/dev.txt`) and run `make check` before submitting: Black, isort, flake8, strict mypy, bandit, pip-audit (needs network access) and the test suite at 100% coverage. Dependency changes go into `pyproject.toml`, followed by `make lock` to regenerate `requirements/*.txt`.
 
 ---
 

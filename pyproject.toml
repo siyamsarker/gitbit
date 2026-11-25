@@ -20,28 +20,37 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Version Control :: Git",
 ]
+# Each range stops below the next major version, so an incompatible release is
+# never picked up unreviewed. The minimums pass the test suite (Python 3.11).
+# Exact, hash-checked pins for installs: requirements/*.txt (`make lock`).
 dependencies = [
-    "click>=8.1",
-    "pydantic>=2.0",
-    "tenacity>=8.2",
-    "requests>=2.31",
-    "requests-toolbelt>=1.0",
+    "click>=8.1,<9",
+    "pydantic>=2.0,<3",
+    "tenacity>=8.2,<10",
+    "requests>=2.31,<3",
+    "requests-toolbelt>=1.0,<2",
 ]
 
 [project.scripts]
 gitbit = "gitbit.cli:main"
 
 [project.optional-dependencies]
+# Minimums are the oldest releases that pass `make check` (black, isort and mypy
+# older than these report the current code; responses < 0.25.5 breaks the
+# multipart upload tests).
 dev = [
-    "pytest>=7.0",
-    "pytest-cov>=4.0",
-    "pytest-mock>=3.0",
-    "responses>=0.23",
-    "types-requests>=2.31",
-    "mypy>=1.0",
-    "flake8>=6.0",
-    "black>=23.0",
-    "isort>=5.0",
+    "pytest>=7.0,<10",
+    "pytest-cov>=4.0,<8",
+    "pytest-mock>=3.0,<4",
+    "responses>=0.25.5,<1",
+    "types-requests>=2.31,<3",
+    "mypy>=1.16,<3",
+    "flake8>=6.0,<8",
+    "black>=24.1,<27",
+    "isort>=6.0,<10",
+    "bandit>=1.9,<2",
+    "pip-audit>=2.10,<3",
+    "pip-tools>=7.7,<8",
 ]
 
 [build-system]

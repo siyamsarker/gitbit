@@ -165,7 +165,7 @@ from .redact import register_secret
 logger = logging.getLogger(__name__)
 
 # Environment variable that carries the HTTPS token to the credential helper.
-TOKEN_ENV_VAR = "GITBIT_GIT_TOKEN"
+TOKEN_ENV_VAR = "GITBIT_GIT_TOKEN"  # nosec B105 # the variable name, not a token
 
 # Variables copied from gitbit's environment into git child processes.
 _CHILD_ENV_ALLOWED = frozenset(

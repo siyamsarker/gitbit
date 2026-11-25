@@ -17,6 +17,8 @@ is passed through clean() first.
                             (console, log, exceptions, state file, reports).
                             Sanitising first means a token a server splits
                             with escape codes is reassembled, then masked.
+                            If sanitize() consumed every mask of the first
+                            pass, ' [secret redacted]' is appended.
   RedactingFilter         — logging.Filter that applies clean() to every
                             record a handler emits, including its arguments
                             and traceback.
@@ -68,6 +70,14 @@ _CONTROL_RE = re.compile(
 # would mangle unrelated text, and no real access token is this short.
 _MIN_SECRET_LEN = 4
 
+_MASK = "***"
+
+# Appended by clean() when its first pass masked something but no '***' is
+# left in the result (see clean()), so the output still shows that a secret
+# was there. A fixed suffix: its position never depends on where the
+# secret was.
+_REDACTED_MARKER = " [secret redacted]"
+
 
 def register_secret(value: str | None) -> None:
     """Remember a secret value so redact() masks it everywhere.
@@ -90,11 +100,19 @@ def redact(text: str) -> str:
         The string with each registered secret replaced by '***' and the
         userinfo of every 'scheme://userinfo@host' URL replaced by '***'.
     """
+    return _redact_counting(text)[0]
+
+
+def _redact_counting(text: str) -> tuple[str, int]:
+    """redact(), also returning how many secrets and URL credentials it masked."""
     with _lock:
         secrets = sorted(_secrets, key=len, reverse=True)
+    masked = 0
     for secret in secrets:
-        text = text.replace(secret, "***")
-    return _URL_CREDENTIALS_RE.sub(r"\g<scheme>***@", text)
+        masked += text.count(secret)
+        text = text.replace(secret, _MASK)
+    text, urls = _URL_CREDENTIALS_RE.subn(rf"\g<scheme>{_MASK}@", text)
+    return text, masked + urls
 
 
 def sanitize(text: str) -> str:
@@ -137,8 +155,26 @@ def clean(text: str) -> str:
     sequence's final byte, leaving a fragment the second redact() no longer
     recognises; the first redact() masks the intact token before that. Use
     this at every sink (console, log, exceptions, state file, reports).
+
+    The first pass's '***' is ordinary text to sanitize(), and '*' (like ' ')
+    is an intermediate byte of ESC and CSI sequences, so a mask right after
+    an introducer can be consumed with it ('token=<ESC>[' + token + ' end'
+    gives 'token=nd'); a mask inside an OSC/DCS string is removed with the
+    string. No part of the secret is shown, but the evidence that one was
+    there would be lost. So when the first pass masked anything and no
+    '***' is left at the end, ' [secret redacted]' is appended.
+
+    Rejected alternative: masking with a placeholder character that
+    sanitize() keeps, turned into '***' afterwards. A placeholder left where
+    a removed sequence was keeps the halves of a second secret split around
+    that sequence (A[:k] + '<ESC>[' + B + 'm' + A[k:]) from re-joining, so
+    the final redact() could not mask A and its halves would leak.
     """
-    return redact(sanitize(redact(text)))
+    text, masked = _redact_counting(text)
+    text = redact(sanitize(text))
+    if masked and _MASK not in text:
+        text += _REDACTED_MARKER
+    return text
 
 
 class RedactingFilter(logging.Filter):
