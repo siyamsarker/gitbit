@@ -1103,3 +1103,54 @@ class TestNameRegexesUseFullmatch:
         from gitbit.git_ops import _LFS_ENDPOINT_KEY_RE
 
         assert bool(_LFS_ENDPOINT_KEY_RE.fullmatch(key)) is endpoint
+
+
+class TestRemoteNotFound:
+    """Lab: a missing repository (wiki without pages, project without commits)
+    was retried 5 times with backoff (about 40 s each) although git's answer
+    never changes. It is a RemoteNotFoundError now: one attempt, no retry."""
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "remote: A repository for this project does not exist yet.\n"
+            "fatal: Could not read from remote repository.",
+            "fatal: repository 'https://gitlab.example.com/g/p.wiki.git/' not found",
+            "remote: Repository not found.\nfatal: repository 'x' not found",
+            "remote: The project you were looking for could not be found or you don't have "
+            "permission to view it.\nfatal: repository 'https://h/g/p.git/' not found",
+            "error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404",
+        ],
+    )
+    def test_not_found_is_not_retried(self, mocker, stderr: str) -> None:
+        from gitbit.exceptions import RemoteNotFoundError
+
+        mock_run = mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        mocker.patch("gitbit.git_ops.ensure_tls_verification")
+        with pytest.raises(RemoteNotFoundError) as exc:
+            ls_remote(SRC, env={}, timeout=30)
+        assert mock_run.call_count == 1
+        assert not isinstance(exc.value, GitOperationError)
+
+    def test_authentication_failure_wins_over_not_found(self, mocker) -> None:
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["git"], 128, "", "fatal: Authentication failed for 'https://h/x.git/' not found"
+            ),
+        )
+        with pytest.raises(AuthError):
+            _run_command(["git", "ls-remote"])
+
+    def test_other_failures_are_still_retried(self, mocker) -> None:
+        mock_run = mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", "fatal: early EOF"),
+        )
+        mocker.patch("gitbit.git_ops.ensure_tls_verification")
+        with pytest.raises(GitOperationError):
+            ls_remote(SRC, env={}, timeout=30)
+        assert mock_run.call_count == 5

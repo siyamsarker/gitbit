@@ -15,6 +15,7 @@ Each subclass represents a distinct failure category with different handling:
   GitOperationError — Transient git failure. Retried automatically (up to 5x).
   AuthError         — Credential failure. NOT retried; bad creds always fail.
   DiskSpaceError    — Pre-flight guard triggered. Free up disk before retrying.
+  RemoteNotFoundError — git says the remote repository does not exist. NOT retried.
   PrerequisiteError — A required tool or capability is missing (git too old,
                       git-lfs not installed). NOT retried.
   UnsafeLfsConfigError — A repository's committed .lfsconfig sets a key
@@ -37,6 +38,7 @@ Exception hierarchy:
     │       ├── TLSTrustOverrideError
     │       └── GitUrlRewriteError
     ├── RemoteRejectedError
+    ├── RemoteNotFoundError
     ├── UnsafeLfsConfigError
     ├── LockError
     ├── UnsafePathError
@@ -175,6 +177,20 @@ class RemoteRejectedError(GitMirrorError):
 
     Never retried: the server's answer does not change between attempts.
     The message lists every rejected ref with the reason git reported.
+    """
+
+
+class RemoteNotFoundError(GitMirrorError):
+    """Raised when git reports that the remote repository does not exist.
+
+    Examples: GitLab's "A repository for this project does not exist yet"
+    (a project with no commits), "fatal: repository '<url>' not found" (an
+    HTTP 404, e.g. a wiki without pages) or "Repository not found".
+
+    Never retried: the answer is deterministic, so retrying only adds the
+    backoff (about 40 s per missing wiki). Not a GitOperationError, so a
+    caller that treats a missing repository as empty must catch it
+    explicitly.
     """
 
 

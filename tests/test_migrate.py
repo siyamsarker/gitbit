@@ -19,6 +19,7 @@ from gitbit.exceptions import (
     GitLabAPIError,
     GitOperationError,
     MigrationError,
+    RemoteNotFoundError,
     UnsafePathError,
 )
 from gitbit.gitlab_api import Version
@@ -83,6 +84,8 @@ class World:
         self.dst_refs: dict[str, str] = {}
         self.src_wiki: dict[str, str] = {}
         self.wiki_error = False
+        self.dst_repo_missing = False
+        self.dst_wiki_missing = False
         self.ls_calls = 0
         self.ls_excludes: list[set[str]] = []
         self.ls_follow: list[object] = []
@@ -91,11 +94,18 @@ class World:
             self.ls_calls += 1
             self.ls_excludes.append(set(kw.get("exclude", ())))
             self.ls_follow.append(kw.get("follow_redirects"))
+            source = url.startswith(SRC_URL)
             if url.endswith(".wiki.git"):
-                if self.wiki_error:
-                    raise GitOperationError("repository not found")
-                return dict(self.src_wiki) if url.startswith(SRC_URL) else dict(self.src_wiki)
-            return dict(self.src_refs) if url.startswith(SRC_URL) else dict(self.dst_refs)
+                # GitLab has no wiki repository until the first page exists.
+                if self.wiki_error or (not source and self.dst_wiki_missing):
+                    raise RemoteNotFoundError("fatal: repository '…wiki.git/' not found")
+                return dict(self.src_wiki)
+            if not source and self.dst_repo_missing and not self.dst_refs:
+                # Lab: importing a project without commits leaves no repository.
+                raise RemoteNotFoundError(
+                    "remote: A repository for this project does not exist yet."
+                )
+            return dict(self.src_refs) if source else dict(self.dst_refs)
 
         mocker.patch("gitbit.migrate._ls", side_effect=fake_ls)
         self.archive = ArchiveInfo(
@@ -798,7 +808,7 @@ class TestWikiSnapshot:
         world.wiki_error = True
         world.src.set(world.sp, "wikis", [{"slug": "home"}])
         result = world.run()
-        assert not result.success and "repository not found" in result.message
+        assert not result.success and "wiki.git/' not found" in result.message
 
 
 class TestBuildContext:
@@ -875,7 +885,7 @@ class TestLsAndVerifyBranches:
 
         def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
             if url.endswith(".wiki.git"):
-                raise GitOperationError("not found")
+                raise RemoteNotFoundError("fatal: repository not found")
             return dict(REFS)
 
         mocker.patch("gitbit.migrate._ls", side_effect=ls)
@@ -896,3 +906,62 @@ class TestLsAndVerifyBranches:
             str(mirrors / "g__app"),
             str(mirrors / ".wikis" / "g__app"),
         ]
+
+
+class TestEmptySourceRepository:
+    """Lab: a source project without commits always failed. The parity push of
+    the empty mirror failed ('A repository for this project does not exist
+    yet', retried 5 times) and verify re-raised that error from ls-remote."""
+
+    def _empty(self, world: World) -> None:
+        world.src_refs = {}
+        world.archive.repo_refs = {}
+        world.dst_repo_missing = True
+
+    def test_project_without_commits_migrates(self, world: World) -> None:
+        self._empty(world)
+        result = world.run()
+        assert result.success, result.message
+        assert world.sync.call_count == 0  # nothing to push: no git step at all
+        report = migrate.verify_project(world.ctx, world.project)
+        repo = next(c for c in report.checks if c.name == "repo_refs")
+        assert repo.ok and repo.detail == "0 refs identical"
+
+    def test_missing_destination_repository_fails_when_the_source_has_refs(
+        self, world: World
+    ) -> None:
+        assert world.run().success
+        world.dst_refs.clear()
+        world.dst_repo_missing = True
+        report = migrate.verify_project(world.ctx, world.project)
+        repo = next(c for c in report.checks if c.name == "repo_refs")
+        assert not repo.ok and not report.ok
+        assert "destination repository does not exist" in repo.detail
+        assert "source has 3 refs" in repo.detail
+
+    def test_missing_source_repository_is_an_error(self, world: World, mocker: Any) -> None:
+        assert world.run().success
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            raise RemoteNotFoundError("repository not found")
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with pytest.raises(RemoteNotFoundError):
+            migrate.verify_project(world.ctx, world.project)
+
+    def test_wiki_with_pages_but_missing_destination_wiki_fails(self, world: World) -> None:
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        assert world.run().success
+        world.dst_wiki_missing = True
+        report = migrate.verify_project(world.ctx, world.project)
+        wiki = next(c for c in report.checks if c.name == "wiki_refs")
+        assert not wiki.ok and "destination repository does not exist" in wiki.detail
+
+    def test_missing_wikis_on_both_sides_are_empty(self, world: World) -> None:
+        world.wiki_error = True  # no wiki repository on the source either
+        world.dst_wiki_missing = True
+        assert world.run().success
+        report = migrate.verify_project(world.ctx, world.project)
+        wiki = next(c for c in report.checks if c.name == "wiki_refs")
+        assert wiki.ok and wiki.detail == "0 refs identical"

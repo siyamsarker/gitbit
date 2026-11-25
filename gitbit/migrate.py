@@ -57,7 +57,13 @@ from .config import (
     format_validation_error,
     is_gitbit_owned,
 )
-from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
+from .exceptions import (
+    GitLabAPIError,
+    GitMirrorError,
+    GitOperationError,
+    MigrationError,
+    RemoteNotFoundError,
+)
 from .fsutil import restrict_file, secure_mkdir
 from .gitlab_api import GitLabClient, Version
 from .redact import clean, truncate
@@ -247,7 +253,7 @@ def snapshot(ctx: MigrationContext, project: MigrationProject) -> Snapshot:
                 exclude=secrets,
                 follow_redirects=follow,
             )
-        except GitOperationError:
+        except (RemoteNotFoundError, GitOperationError):
             # GitLab has no wiki repository until the first page is created.
             # Only accept that if the API agrees the wiki has no pages.
             source = ctx.src.project(project.source_path)
@@ -512,11 +518,20 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
     """Mirror repo (and wiki) from source to destination with the git engine.
 
     The repository mirror is '<mirrors>/<name>', the wiki mirror
-    '<mirrors>/.wikis/<name>' (see the module docstring).
+    '<mirrors>/.wikis/<name>' (see the module docstring). A repository or
+    wiki without any ref on the source is skipped (no git or LFS step).
     """
     g = ctx.cfg.global_config
     src, dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
-    targets = [(project.name, False, ctx.subdir("mirrors"))]
+    targets = []
+    if snap.repo_refs:
+        targets.append((project.name, False, ctx.subdir("mirrors")))
+    else:
+        # A project without commits: GitLab creates no repository on import,
+        # and pushing an empty mirror fails ("A repository for this project
+        # does not exist yet"). There is nothing to copy; verify checks that
+        # both sides are empty.
+        logger.info("[%s] Source repository has no refs; nothing to push", project.name)
     if snap.wiki_refs:
         _adopt_legacy_wiki(ctx, project)
         targets.append((f"{project.name} (wiki)", True, ctx.subdir("mirrors", WIKI_DIR)))
@@ -586,10 +601,10 @@ def verify_project(
                 exclude=secrets,
                 follow_redirects=g.git_follow_redirects,
             )
-        except GitOperationError:
+        except (RemoteNotFoundError, GitOperationError):
             if not wiki:
                 raise
-            src_refs = {}
+            src_refs = {}  # no wiki repository until the first page exists
         try:
             dst_refs = _ls(
                 gl_dst.git_url(project.target_path, wiki=wiki),
@@ -598,9 +613,19 @@ def verify_project(
                 exclude=secrets,
                 follow_redirects=g.git_follow_redirects,
             )
-        except GitOperationError:
-            if not wiki:
-                raise
+        except RemoteNotFoundError:
+            # GitLab creates no repository for an imported project without
+            # commits (and no wiki repository without pages): empty, but only
+            # when the source has no refs either.
+            if src_refs:
+                report.checks.append(
+                    Check(
+                        label,
+                        False,
+                        f"destination repository does not exist (source has {len(src_refs)} refs)",
+                    )
+                )
+                continue
             dst_refs = {}
         report.checks.append(compare_refs(label, src_refs, dst_refs, g.exclude_refs))
 
