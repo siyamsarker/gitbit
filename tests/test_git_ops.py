@@ -1108,21 +1108,23 @@ class TestNameRegexesUseFullmatch:
 class TestRemoteNotFound:
     """Lab: a missing repository (wiki without pages, project without commits)
     was retried 5 times with backoff (about 40 s each) although git's answer
-    never changes. It is a RemoteNotFoundError now: one attempt, no retry."""
+    never changes. Only git's and GitLab's exact 'does not exist' phrasings are
+    a RemoteNotFoundError (one attempt); anything ambiguous stays an error."""
 
     @pytest.mark.parametrize(
         "stderr",
         [
+            # Seen in the lab (push to / ls-remote of an imported empty project).
             "remote: A repository for this project does not exist yet.\n"
             "fatal: Could not read from remote repository.",
+            # git's http transport on HTTP 404 (proven with real git below).
             "fatal: repository 'https://gitlab.example.com/g/p.wiki.git/' not found",
-            "remote: Repository not found.\nfatal: repository 'x' not found",
-            "remote: The project you were looking for could not be found or you don't have "
-            "permission to view it.\nfatal: repository 'https://h/g/p.git/' not found",
-            "error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404",
+            # git on a local path or a plain ssh server (proven with real git below).
+            "fatal: '/srv/git/p.git' does not appear to be a git repository\n"
+            "fatal: Could not read from remote repository.",
         ],
     )
-    def test_not_found_is_not_retried(self, mocker, stderr: str) -> None:
+    def test_confirmed_not_found_is_not_retried(self, mocker, stderr: str) -> None:
         from gitbit.exceptions import RemoteNotFoundError
 
         mock_run = mocker.patch(
@@ -1135,15 +1137,55 @@ class TestRemoteNotFound:
         assert mock_run.call_count == 1
         assert not isinstance(exc.value, GitOperationError)
 
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            # GitLab says this for a missing project AND for one the token may not
+            # read: not a confirmed "does not exist", so never read as empty.
+            "remote: The project you were looking for could not be found or you don't have "
+            "permission to view it.\nfatal: repository 'https://h/g/p.git/' not found",
+            "remote: The project you were looking for could not be found or you don't have "
+            "permission to view it.\nfatal: Could not read from remote repository.",
+            "error: RPC failed; curl 22 The requested URL returned error: 404",
+            "warning: object could not be found in pack; fatal: early EOF",
+            "remote: see https://docs/repository not found-faq\nfatal: early EOF",
+        ],
+    )
+    def test_ambiguous_or_unanchored_texts_are_not_not_found(self, mocker, stderr: str) -> None:
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        with pytest.raises(GitOperationError):
+            _run_command(["git", "ls-remote"])
+
     def test_authentication_failure_wins_over_not_found(self, mocker) -> None:
         mocker.patch(
             "subprocess.run",
             return_value=subprocess.CompletedProcess(
-                ["git"], 128, "", "fatal: Authentication failed for 'https://h/x.git/' not found"
+                ["git"],
+                128,
+                "",
+                "fatal: Authentication failed for 'https://h/x.git/'\n"
+                "fatal: repository 'https://h/x.git/' not found",
             ),
         )
         with pytest.raises(AuthError):
             _run_command(["git", "ls-remote"])
+
+    def test_rejected_push_wins_over_not_found(self, mocker) -> None:
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["git"],
+                1,
+                "",
+                " ! [remote rejected] main -> main (pre-receive hook declined)\n"
+                "remote: A repository for this project does not exist yet.",
+            ),
+        )
+        with pytest.raises(RemoteRejectedError):
+            _run_command(["git", "push"])
 
     def test_other_failures_are_still_retried(self, mocker) -> None:
         mock_run = mocker.patch(
@@ -1154,3 +1196,45 @@ class TestRemoteNotFound:
         with pytest.raises(GitOperationError):
             ls_remote(SRC, env={}, timeout=30)
         assert mock_run.call_count == 5
+
+
+class TestRemoteNotFoundRealGit:
+    """The not-found texts above, produced by real git."""
+
+    def test_missing_local_repository(self, tmp_path: Path) -> None:
+        from gitbit.exceptions import RemoteNotFoundError
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        with pytest.raises(RemoteNotFoundError, match="does not appear to be a git repository"):
+            ls_remote(str(tmp_path / "missing.git"), env=env, timeout=30)
+
+    def test_http_404(self, mocker) -> None:
+        mocker.patch("gitbit.git_ops.ensure_tls_verification")  # plain http test server
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from gitbit.exceptions import RemoteNotFoundError
+
+        hits: list[str] = []
+
+        class NotFound(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), NotFound)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/g/p.wiki.git"
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            with pytest.raises(RemoteNotFoundError, match=r"repository '.*' not found"):
+                ls_remote(url, env=env, timeout=30)
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert len(hits) == 1  # one attempt

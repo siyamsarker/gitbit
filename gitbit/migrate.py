@@ -255,10 +255,9 @@ def snapshot(ctx: MigrationContext, project: MigrationProject) -> Snapshot:
             )
         except (RemoteNotFoundError, GitOperationError):
             # GitLab has no wiki repository until the first page is created.
-            # Only accept that if the API agrees the wiki has no pages.
+            # Only accept that if the API confirms the wiki has no pages.
             source = ctx.src.project(project.source_path)
-            pages = ctx.src.get_or_none(f"/projects/{source['id']}/wikis") if source else None
-            if pages:
+            if source is None or not wiki_confirmed_empty(ctx.src, source):
                 raise
     source = ctx.src.project(project.source_path)
     if source is None:
@@ -580,7 +579,6 @@ def verify_project(
     """
     report = VerifyReport(project.name, project.source_path, project.target_path)
     g = ctx.cfg.global_config
-    gl_src, gl_dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
     source = source or ctx.src.project(project.source_path, statistics=True)
     dest = dest or ctx.dst.project(project.target_path, statistics=True)
     if source is None or dest is None:
@@ -588,46 +586,9 @@ def verify_project(
         report.checks.append(Check("exists", False, f"{missing} project not found"))
         return report
 
-    targets = [("repo_refs", False)]
+    report.checks.append(_refs_check(ctx, project, "repo_refs", False, source))
     if project.wiki:
-        targets.append(("wiki_refs", True))
-    secrets = _token_vars(ctx)
-    for label, wiki in targets:
-        try:
-            src_refs = _ls(
-                gl_src.git_url(project.source_path, wiki=wiki),
-                gl_src.auth(),
-                g.timeout,
-                exclude=secrets,
-                follow_redirects=g.git_follow_redirects,
-            )
-        except (RemoteNotFoundError, GitOperationError):
-            if not wiki:
-                raise
-            src_refs = {}  # no wiki repository until the first page exists
-        try:
-            dst_refs = _ls(
-                gl_dst.git_url(project.target_path, wiki=wiki),
-                gl_dst.auth(),
-                g.timeout,
-                exclude=secrets,
-                follow_redirects=g.git_follow_redirects,
-            )
-        except RemoteNotFoundError:
-            # GitLab creates no repository for an imported project without
-            # commits (and no wiki repository without pages): empty, but only
-            # when the source has no refs either.
-            if src_refs:
-                report.checks.append(
-                    Check(
-                        label,
-                        False,
-                        f"destination repository does not exist (source has {len(src_refs)} refs)",
-                    )
-                )
-                continue
-            dst_refs = {}
-        report.checks.append(compare_refs(label, src_refs, dst_refs, g.exclude_refs))
+        report.checks.append(_refs_check(ctx, project, "wiki_refs", True, source))
 
     report.checks.extend(
         api_checks(ctx.src, ctx.dst, source, dest, dest_precreated=dest_precreated)
@@ -646,6 +607,96 @@ def verify_project(
         if check:
             report.checks.append(check)
     return report
+
+
+def wiki_confirmed_empty(client: GitLabClient, project: dict[str, Any]) -> bool:
+    """True if the API confirms a project's wiki has no pages.
+
+    GET /projects/:id/wikis returns [] for an enabled wiki without pages; a
+    404 (None) counts only when the project says its wiki is disabled.
+    """
+    pages = client.get_or_none(f"/projects/{project['id']}/wikis")
+    if pages is None:
+        disabled = project.get("wiki_access_level") == "disabled"
+        return project.get("wiki_enabled") is False or disabled
+    return isinstance(pages, list) and not pages
+
+
+def _repo_confirmed_empty(project: dict[str, Any]) -> bool:
+    """True if the API says a project's repository has no commits."""
+    return project.get("empty_repo") is True or not project.get("default_branch")
+
+
+def _refs_check(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    label: str,
+    wiki: bool,
+    source: dict[str, Any],
+) -> Check:
+    """Compare the refs of the source and destination repository (or wiki).
+
+    A verification never passes because an error was read as "empty":
+
+      - the source must be listed: a git error fails the check, except a
+        missing source wiki repository whose emptiness the API confirms
+        (GitLab creates it with the first page);
+      - a destination repository that does not exist (RemoteNotFoundError)
+        counts as empty only when the source has no refs AND the API
+        confirms it is empty (repository: empty_repo / no default branch;
+        wiki: no pages) - GitLab creates no repository on importing a
+        project without commits;
+      - any other destination error fails the check.
+    """
+    g = ctx.cfg.global_config
+    gl_src, gl_dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
+    secrets = _token_vars(ctx)
+
+    def confirmed_empty() -> bool:
+        if wiki:
+            return wiki_confirmed_empty(ctx.src, source)
+        return _repo_confirmed_empty(source)
+
+    try:
+        src_refs = _ls(
+            gl_src.git_url(project.source_path, wiki=wiki),
+            gl_src.auth(),
+            g.timeout,
+            exclude=secrets,
+            follow_redirects=g.git_follow_redirects,
+        )
+    except RemoteNotFoundError as e:
+        if not (wiki and confirmed_empty()):
+            return Check(label, False, f"cannot list the source refs: {e}")
+        src_refs = {}  # no wiki repository until the first page exists
+    except GitMirrorError as e:
+        return Check(label, False, f"cannot list the source refs: {e}")
+    try:
+        dst_refs = _ls(
+            gl_dst.git_url(project.target_path, wiki=wiki),
+            gl_dst.auth(),
+            g.timeout,
+            exclude=secrets,
+            follow_redirects=g.git_follow_redirects,
+        )
+    except RemoteNotFoundError as e:
+        if src_refs:
+            return Check(
+                label,
+                False,
+                f"destination repository does not exist (source has {len(src_refs)} refs)",
+            )
+        if not confirmed_empty():
+            return Check(
+                label,
+                False,
+                "destination repository does not exist and the source is not confirmed "
+                f"empty by the API: {e}",
+            )
+        dst_refs = {}
+    except GitMirrorError as e:
+        return Check(label, False, f"cannot list the destination refs: {e}")
+    return compare_refs(label, src_refs, dst_refs, g.exclude_refs)
 
 
 def freeze_check(before: Snapshot, after: Snapshot) -> None:

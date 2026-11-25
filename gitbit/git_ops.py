@@ -53,10 +53,10 @@ Reliability guarantees
 
   Fast-fail for errors that never succeed on retry
       AuthError (bad credentials), RemoteRejectedError (protected branch,
-      declined hook, hidden ref), RemoteNotFoundError (the repository does
-      not exist: no commits yet, HTTP 404) and PrerequisiteError (git/git-lfs
-      missing) are siblings of GitOperationError, so the retry decorator
-      ignores them.
+      declined hook, hidden ref), RemoteNotFoundError (git or GitLab
+      confirms the repository does not exist: see _NOT_FOUND_RE) and
+      PrerequisiteError (git/git-lfs missing) are siblings of
+      GitOperationError, so the retry decorator ignores them.
 
   Atomic clones
       clone_mirror() builds the mirror in '<mirrors>/.partial/<name>' and
@@ -227,16 +227,27 @@ _AUTH_FAILURE_PATTERNS = (
 # transport: "fatal: transport 'ext' not allowed". Never retried.
 _TRANSPORT_REFUSED_RE = re.compile(r"transport '[^']*' not allowed")
 
-# git's (and GitLab's) answers for a repository that does not exist: no
-# commits yet ("A repository for this project does not exist yet"), an HTTP
-# 404 ("fatal: repository '<url>' not found", "The requested URL returned
-# error: 404", e.g. a wiki without pages). The same on every attempt, so
-# RemoteNotFoundError is raised and never retried. Checked after the auth
-# patterns: a 401/403 is an AuthError.
+# Lines (lowercased) that confirm the remote repository does not exist. The
+# same on every attempt, so RemoteNotFoundError is raised and never retried.
+# Anchored to whole fatal:/remote: lines, exactly as git and GitLab print them:
+#   remote: A repository for this project does not exist yet.  (GitLab: a
+#       project without commits; seen in the lab)
+#   fatal: repository '<url>/' not found  (git's http transport on HTTP 404,
+#       e.g. a GitLab wiki without pages; gitbit always sends credentials, so
+#       GitLab answers 401, not 404, when they are refused)
+#   fatal: '<path>' does not appear to be a git repository  (git on a local
+#       path or a plain ssh server)
+# NOT confirmed (stays a GitOperationError): GitLab's "The project you were
+# looking for could not be found or you don't have permission to view it." -
+# it is also the answer when the token may not read the project - so any
+# stderr containing it is never a not-found, whatever else it says.
 _NOT_FOUND_RE = re.compile(
-    r"does not exist yet|repository not found|repository '[^']*' not found"
-    r"|could not be found|the requested url returned error: 404"
+    r"^(?:remote: a repository for this project does not exist yet\.?"
+    r"|fatal: repository '[^'\n]*' not found"
+    r"|fatal: '[^'\n]*' does not appear to be a git repository)\s*$",
+    re.MULTILINE,
 )
+_NOT_FOUND_AMBIGUOUS = "could not be found or you don't have permission"
 
 # Lowercase substrings that mean the remote received the push and refused it.
 # Retrying cannot change the outcome, so these fail immediately.
@@ -400,10 +411,10 @@ def _run_command(
             )
         if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
             raise AuthError(f"Authentication failed {detail}")
-        if _NOT_FOUND_RE.search(stderr_lower):
-            raise RemoteNotFoundError(f"Remote repository not found {detail}")
         if any(p in stderr_lower for p in _REJECTION_PATTERNS):
             raise RemoteRejectedError(f"Remote rejected the push {detail}")
+        if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
+            raise RemoteNotFoundError(f"Remote repository not found {detail}")
         raise GitOperationError(f"Command failed {detail}")
 
     return result

@@ -885,13 +885,19 @@ class TestLsAndVerifyBranches:
         assert world.ls_excludes
         assert all(names == {"OLD_T", "NEW_T"} for names in world.ls_excludes)
 
-    def test_verify_source_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
+    def test_verify_source_repo_unreachable_fails_the_check(
+        self, world: World, mocker: Any
+    ) -> None:
         assert world.run().success
         mocker.patch("gitbit.migrate._ls", side_effect=GitOperationError("timeout"))
-        with pytest.raises(GitOperationError):
-            migrate.verify_project(world.ctx, world.project)
+        report = migrate.verify_project(world.ctx, world.project)
+        repo = next(c for c in report.checks if c.name == "repo_refs")
+        assert not repo.ok and "cannot list the source refs: timeout" in repo.detail
+        assert not report.ok
 
-    def test_verify_destination_repo_unreachable_raises(self, world: World, mocker: Any) -> None:
+    def test_verify_destination_repo_unreachable_fails_the_check(
+        self, world: World, mocker: Any
+    ) -> None:
         assert world.run().success
 
         def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
@@ -900,8 +906,9 @@ class TestLsAndVerifyBranches:
             return dict(REFS)
 
         mocker.patch("gitbit.migrate._ls", side_effect=ls)
-        with pytest.raises(GitOperationError, match="connection refused"):
-            migrate.verify_project(world.ctx, world.project)
+        report = migrate.verify_project(world.ctx, world.project)
+        repo = next(c for c in report.checks if c.name == "repo_refs")
+        assert not repo.ok and "cannot list the destination refs" in repo.detail
 
     def test_verify_missing_wikis_on_both_sides_is_empty(self, world: World, mocker: Any) -> None:
         assert world.run().success
@@ -940,6 +947,7 @@ class TestEmptySourceRepository:
         world.src_refs = {}
         world.archive.repo_refs = {}
         world.dst_repo_missing = True
+        world.sp.update(empty_repo=True, default_branch=None)  # what GitLab reports
 
     def test_project_without_commits_migrates(self, world: World) -> None:
         self._empty(world)
@@ -962,15 +970,88 @@ class TestEmptySourceRepository:
         assert "destination repository does not exist" in repo.detail
         assert "source has 3 refs" in repo.detail
 
-    def test_missing_source_repository_is_an_error(self, world: World, mocker: Any) -> None:
+    def test_missing_source_repository_fails_the_check(self, world: World, mocker: Any) -> None:
         assert world.run().success
 
         def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
             raise RemoteNotFoundError("repository not found")
 
         mocker.patch("gitbit.migrate._ls", side_effect=ls)
-        with pytest.raises(RemoteNotFoundError):
-            migrate.verify_project(world.ctx, world.project)
+        report = migrate.verify_project(world.ctx, world.project)
+        repo = next(c for c in report.checks if c.name == "repo_refs")
+        assert not repo.ok and "cannot list the source refs" in repo.detail
+
+    def test_empty_source_not_confirmed_by_the_api_fails(self, world: World) -> None:
+        """Security review: zero source refs plus a missing destination repository
+        pass only when the API also says the source repository is empty."""
+        self._empty(world)
+        assert world.run().success
+        world.sp.update(empty_repo=False, default_branch="main")
+        report = migrate.verify_project(world.ctx, world.project)
+        repo = next(c for c in report.checks if c.name == "repo_refs")
+        assert not repo.ok and "not confirmed empty by the API" in repo.detail
+
+    def test_permission_style_error_on_the_destination_is_never_empty(
+        self, world: World, mocker: Any
+    ) -> None:
+        """GitLab's 'could not be found or you don't have permission' is not a
+        confirmed not-found (git_ops keeps it a GitOperationError): never empty."""
+        self._empty(world)
+        assert world.run().success
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url.startswith(DST_URL):
+                raise GitOperationError(
+                    "remote: The project you were looking for could not be found or you "
+                    "don't have permission to view it."
+                )
+            return {}
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        report = migrate.verify_project(world.ctx, world.project)
+        for name in ("repo_refs", "wiki_refs"):
+            check = next(c for c in report.checks if c.name == name)
+            assert not check.ok and "cannot list the destination refs" in check.detail
+
+    def test_missing_source_wiki_with_pages_fails(self, world: World) -> None:
+        assert world.run().success
+        world.wiki_error = True  # no wiki repository on the source...
+        world.dst_wiki_missing = True
+        world.src.set(world.sp, "wikis", [{"slug": "home"}])  # ...but the API lists a page
+        report = migrate.verify_project(world.ctx, world.project)
+        wiki = next(c for c in report.checks if c.name == "wiki_refs")
+        assert not wiki.ok and "cannot list the source refs" in wiki.detail
+
+    @pytest.mark.parametrize(
+        "attrs, ok",
+        [
+            ({"wiki_enabled": False}, True),
+            ({"wiki_access_level": "disabled"}, True),
+            ({"wiki_access_level": "enabled"}, False),
+            ({}, False),
+        ],
+    )
+    def test_missing_wiki_with_wiki_api_404(self, world: World, attrs: dict, ok: bool) -> None:
+        """GET /projects/:id/wikis answering 404 confirms 'empty' only for a
+        project whose wiki is disabled."""
+        assert world.run().success
+        world.wiki_error = True
+        world.dst_wiki_missing = True
+        del world.src.data[world.sp["id"]]["wikis"]  # the fake answers 404 (None)
+        world.sp.update(attrs)
+        report = migrate.verify_project(world.ctx, world.project)
+        wiki = next(c for c in report.checks if c.name == "wiki_refs")
+        assert wiki.ok is ok
+
+    def test_missing_destination_wiki_with_unconfirmed_empty_source_fails(
+        self, world: World
+    ) -> None:
+        assert world.run().success  # the source wiki exists, without refs
+        world.dst_wiki_missing = True
+        world.src.set(world.sp, "wikis", [{"slug": "home"}])
+        report = migrate.verify_project(world.ctx, world.project)
+        wiki = next(c for c in report.checks if c.name == "wiki_refs")
+        assert not wiki.ok and "not confirmed empty" in wiki.detail
 
     def test_wiki_with_pages_but_missing_destination_wiki_fails(self, world: World) -> None:
         world.src_wiki = {"refs/heads/main": "d" * 40}
