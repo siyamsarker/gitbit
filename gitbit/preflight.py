@@ -229,61 +229,97 @@ def _iid(value: Any) -> Optional[int]:
     return None
 
 
+_END = object()
+
+
 @dataclass
 class _Scan:
-    """Result of _contributors()."""
+    """Result of _contributors(). Truncation is what the scan itself saw, never
+    a server-reported total."""
 
     users: dict[Any, str] = field(default_factory=dict)
-    # kind -> (read, total or None if the server does not say)
-    read: dict[str, tuple[int, Optional[int]]] = field(default_factory=dict)
+    read: dict[str, int] = field(default_factory=dict)  # kind -> items read
+    more: dict[str, bool] = field(default_factory=dict)  # kind -> items left unread
     notes_cut: int = 0  # items whose comments stopped at the per-item limit
-    notes_skipped: int = 0  # items whose comments were not read (budget used up)
+    notes_budget_hit: int = 0  # items whose comments were (partly) left: budget used up
     unverifiable: int = 0  # issues / merge requests without a usable iid
 
-    @property
-    def items_capped(self) -> bool:
-        return any(total is None or read < total for read, total in self.read.values())
 
+class _Lister:
+    """A lazily paginated list read in parts, with one item of look-ahead."""
 
-def _item_caps(limit: int, totals: dict[str, Optional[int]]) -> dict[str, int]:
-    """Split the item budget so issues and merge requests each get at least half;
-    what one kind does not need goes to the other."""
-    half = limit // 2
-    issues_total, mrs_total = totals["issues"], totals["merge_requests"]
-    issues_cap = max(limit - half, limit - (mrs_total if mrs_total is not None else half))
-    used = min(issues_cap, issues_total) if issues_total is not None else issues_cap
-    return {"issues": issues_cap, "merge_requests": limit - used}
+    def __init__(self, items: Any) -> None:
+        self._items = iter(items)
+        self._next: Any = _END
+        self.done = False
+
+    def take(self) -> Any:
+        """The next item, or _END (and done) when the list is exhausted."""
+        item, self._next = self._next, _END
+        if item is _END:
+            item = next(self._items, _END)
+        self.done = item is _END
+        return item
+
+    def peek_more(self) -> bool:
+        """True if an item is left (reads at most one more item / page)."""
+        if self._next is _END and not self.done:
+            self._next = next(self._items, _END)
+            self.done = self._next is _END
+        return not self.done
 
 
 def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
     """Users who authored or are assigned to issues and merge requests, or wrote
     their comments.
 
-    Three budgets (MigrationGlobal) keep preflight bounded and fair: the
-    issues and merge requests read (preflight_author_scan_limit, split so
-    each kind gets at least half), the comments read per item
-    (preflight_notes_per_item_limit) and the comments read in all
-    (preflight_notes_limit). The lists are paginated lazily, so no further
-    page is requested once a budget is used up.
+    Three budgets (MigrationGlobal) keep preflight bounded and fair:
+      - preflight_author_scan_limit issues plus merge requests: issues are
+        read up to half of it, then merge requests up to what is left, then
+        more issues if the merge requests needed less;
+      - preflight_notes_per_item_limit comments per item;
+      - preflight_notes_limit comments in all.
+    Lists are paginated lazily (no further page once a budget is used up),
+    and whether something was left unread is decided by the scan itself (one
+    item of look-ahead), never by server-reported totals.
     """
     g = ctx.cfg.global_config
     scan = _Scan()
     params = {"state": "all", "scope": "all"}
-    kinds = ("issues", "merge_requests")
-    totals = {kind: ctx.src.count(f"/projects/{source_id}/{kind}", params) for kind in kinds}
-    caps = _item_caps(g.preflight_author_scan_limit, totals)
-    notes_left = g.preflight_notes_limit
+    listers = {
+        kind: _Lister(ctx.src.paginate(f"/projects/{source_id}/{kind}", params))
+        for kind in ("issues", "merge_requests")
+    }
+    notes_left = [g.preflight_notes_limit]
 
     def add(person: Any) -> None:
         if isinstance(person, dict) and person.get("id") is not None:
             scan.users.setdefault(person["id"], str(person.get("username")))
 
-    for kind in kinds:
-        read = 0
-        for item in ctx.src.paginate(f"/projects/{source_id}/{kind}", params):
-            if read >= caps[kind]:
+    def item_notes(kind: str, iid: int) -> None:
+        if notes_left[0] <= 0:
+            scan.notes_budget_hit += 1
+            return
+        allowed = min(g.preflight_notes_per_item_limit, notes_left[0])
+        taken = 0
+        for note in ctx.src.paginate(f"/projects/{source_id}/{kind}/{iid}/notes"):
+            if taken >= allowed:  # a comment is left unread
+                if allowed < g.preflight_notes_per_item_limit:
+                    scan.notes_budget_hit += 1
+                else:
+                    scan.notes_cut += 1
                 break
-            read += 1
+            taken += 1
+            add(note.get("author"))
+        notes_left[0] -= taken
+
+    def read(kind: str, budget: int) -> int:
+        lister, count = listers[kind], 0
+        while count < budget:
+            item = lister.take()
+            if item is _END:
+                break
+            count += 1
             add(item.get("author"))
             add(item.get("assignee"))
             for person in item.get("assignees") or []:
@@ -291,20 +327,17 @@ def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
             iid = _iid(item.get("iid"))
             if iid is None:
                 scan.unverifiable += 1
-                continue
-            if notes_left <= 0:
-                scan.notes_skipped += 1
-                continue
-            item_limit = min(g.preflight_notes_per_item_limit, notes_left)
-            taken = 0
-            for note in ctx.src.paginate(f"/projects/{source_id}/{kind}/{iid}/notes"):
-                if taken >= item_limit:
-                    scan.notes_cut += 1
-                    break
-                taken += 1
-                add(note.get("author"))
-            notes_left -= taken
-        scan.read[kind] = (read, totals[kind])
+            else:
+                item_notes(kind, iid)
+        scan.read[kind] = scan.read.get(kind, 0) + count
+        return count
+
+    limit = g.preflight_author_scan_limit
+    issues = read("issues", limit - limit // 2)
+    merge_requests = read("merge_requests", limit - issues)
+    read("issues", limit - issues - merge_requests)  # what merge requests did not need
+    for kind, lister in listers.items():
+        scan.more[kind] = lister.peek_more()
     return scan
 
 
@@ -360,10 +393,11 @@ def _contributor_findings(
             )
         )
     capped: list[str] = []
-    if scan.items_capped:
+    if any(scan.more.values()):
         counts = "; ".join(
-            f"{kind.replace('_', ' ')} {read}/{'?' if total is None else total} read"
-            for kind, (read, total) in scan.read.items()
+            f"{kind.replace('_', ' ')}: {scan.read[kind]} read"
+            + (", more not read" if scan.more[kind] else " (all)")
+            for kind in ("issues", "merge_requests")
         )
         capped.append(f"{counts} (preflight_author_scan_limit = {g.preflight_author_scan_limit})")
     if scan.notes_cut:
@@ -371,9 +405,9 @@ def _contributor_findings(
             f"comments cut at {g.preflight_notes_per_item_limit} on {scan.notes_cut} item(s) "
             "(preflight_notes_per_item_limit)"
         )
-    if scan.notes_skipped:
+    if scan.notes_budget_hit:
         capped.append(
-            f"comments not read on {scan.notes_skipped} item(s) after "
+            f"comments of {scan.notes_budget_hit} item(s) not (fully) read: "
             f"preflight_notes_limit = {g.preflight_notes_limit} was used up"
         )
     if capped:

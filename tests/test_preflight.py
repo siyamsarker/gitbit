@@ -276,7 +276,7 @@ class TestContributorMapping:
         findings = run(world)
         assert "bob" in next(m for m in messages(findings, "warning") if "contributor(s)" in m)
         capped = next(m for m in messages(findings, "warning") if "scan capped" in m)
-        assert "issues 2/10 read; merge requests 2/3 read" in capped
+        assert "issues: 2 read, more not read; merge requests: 2 read, more not read" in capped
         assert "preflight_author_scan_limit = 4" in capped
 
     def test_unused_share_goes_to_the_other_kind(self, world: World) -> None:
@@ -287,14 +287,33 @@ class TestContributorMapping:
         world.src.set(world.sp, "merge_requests", [{"iid": 1, "author": alice}])
         assert not any("scan capped" in m for m in messages(run(world), "warning"))
 
-    def test_unknown_totals_count_as_capped(self, world: World) -> None:
+    @pytest.mark.parametrize("total", [0, 10**9, None])
+    def test_server_totals_are_never_used(self, world: World, total: Any) -> None:
+        """A server can lie in X-Total; caps and the report come from the scan."""
         self._users(world)
-        world.src.count = lambda path, params=None: None  # type: ignore[method-assign]
-        world.cfg.global_config.preflight_author_scan_limit = 2
-        world.src.set(world.sp, "issues", [{"iid": 1}])
-        world.src.set(world.sp, "merge_requests", [{"iid": 1}])
+        calls: list[str] = []
+
+        def lying_count(path: str, params: Any = None) -> Any:
+            calls.append(path)
+            return total
+
+        world.src.count = lying_count  # type: ignore[method-assign]
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice = self._user(1, "alice")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in range(1, 7)])
+        world.src.set(world.sp, "merge_requests", [{"iid": 1, "author": alice}])
         capped = next(m for m in messages(run(world), "warning") if "scan capped" in m)
-        assert "issues 1/? read; merge requests 1/? read" in capped
+        # Issues get half (2), merge requests need 1, the spare one goes to issues.
+        assert "issues: 3 read, more not read; merge requests: 1 read (all)" in capped
+        assert not any(c.endswith(("/issues", "/merge_requests")) for c in calls)
+
+    def test_exactly_the_limit_is_not_capped(self, world: World) -> None:
+        self._users(world)
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice = self._user(1, "alice")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in (1, 2)])
+        world.src.set(world.sp, "merge_requests", [{"iid": i, "author": alice} for i in (1, 2)])
+        assert not any("scan capped" in m for m in messages(run(world), "warning"))
 
     def test_limit_setting_is_validated(self, world: World) -> None:
         from pydantic import ValidationError
@@ -375,7 +394,7 @@ class TestContributorScanSafety:
         assert "mrauthor" in warning and "x (" in warning
         capped = next(m for m in messages(findings, "warning") if "scan capped" in m)
         assert "comments cut at 500 on 1 item(s) (preflight_notes_per_item_limit)" in capped
-        assert "issues 1/1 read" not in capped  # the item budget was not hit
+        assert "more not read" not in capped  # the item budget was not hit
 
     def test_overall_comment_budget(self, world: World) -> None:
         world.cfg.global_config.preflight_notes_limit = 3
@@ -386,6 +405,7 @@ class TestContributorScanSafety:
             world.src.set(world.sp, f"issues/{i}/notes", [note, note])
         world.src.set(world.sp, "merge_requests", [{"iid": 1}])
         capped = next(m for m in messages(run(world), "warning") if "scan capped" in m)
-        assert consumed["notes"] <= 4
-        assert "comments cut at 1000 on 1 item(s)" in capped  # issue 2 stopped at the budget
-        assert "comments not read on 2 item(s) after preflight_notes_limit = 3" in capped
+        assert consumed["notes"] <= 4  # 3 read + the one that showed more were left
+        # Issue 2 stopped at the budget; issue 3 and the merge request were not read.
+        assert "comments of 3 item(s) not (fully) read: preflight_notes_limit = 3" in capped
+        assert "comments cut at" not in capped
