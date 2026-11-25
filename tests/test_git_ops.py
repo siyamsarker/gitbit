@@ -16,6 +16,7 @@ from gitbit.config import DEFAULT_EXCLUDED_REFS
 from gitbit.exceptions import (
     AuthError,
     DiskSpaceError,
+    GitMirrorError,
     GitOperationError,
     GitUrlRewriteError,
     PrerequisiteError,
@@ -906,6 +907,94 @@ class TestRunCommandHardening:
             _run_command(["git", "fetch", "origin"])
         assert_clean(str(exc.value))
         assert "remote: linkred\nfatal: x" in str(exc.value)
+
+    def test_huge_stderr_is_capped(self, mocker) -> None:
+        """A server can make git relay any amount of text; only head and tail are kept."""
+        from gitbit.redact import MAX_UNTRUSTED_TEXT
+
+        stderr = "remote: start\n" + "remote: spam\n" * 100_000 + "fatal: the real reason"
+        mocker.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", stderr))
+        with pytest.raises(GitOperationError) as exc:
+            _run_command(["git", "fetch", "origin"])
+        message = str(exc.value)
+        assert len(message) < MAX_UNTRUSTED_TEXT + 500
+        assert "remote: start" in message and message.endswith("fatal: the real reason")
+        assert "characters omitted ...]" in message
+
+    CUT_SECRET = "glpat-CUTsecret-0099"
+
+    @pytest.mark.parametrize("edge", ["head", "tail"])
+    @pytest.mark.parametrize("offset", [1, 2, 3, 5, 10, 17, 19])
+    def test_secret_across_the_cut_is_masked(self, mocker, edge: str, offset: int) -> None:
+        """The cap is applied after cleaning: a cut through a registered secret
+        never leaves a piece of it (not even 4 characters) unmasked."""
+        from gitbit.redact import MAX_UNTRUSTED_TEXT
+        from tests.test_redact import longest_secret_run
+
+        register_secret(self.CUT_SECRET)
+        half = MAX_UNTRUSTED_TEXT // 2
+        total = 3 * MAX_UNTRUSTED_TEXT
+        # Put the secret so that the head (first `half` characters) or the
+        # tail (last `half`) ends `offset` characters into it.
+        at = half - offset if edge == "head" else total - half - offset
+        stderr = "." * at + self.CUT_SECRET + "." * (total - at - len(self.CUT_SECRET))
+        mocker.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", stderr))
+        with pytest.raises(GitOperationError) as exc:
+            _run_command(["git", "fetch", "origin"])
+        message = str(exc.value)
+        assert "characters omitted ...]" in message
+        assert longest_secret_run(message, self.CUT_SECRET) < 4, message
+
+    def test_failure_is_classified_on_the_whole_stderr(self, mocker) -> None:
+        """An auth failure in the middle of huge output is still an AuthError (not retried)."""
+        from gitbit.git_ops import _retryable_run
+
+        noise = "remote: noise\n" * 15_000  # ~200 KB on each side
+        stderr = f"{noise}fatal: Authentication failed for 'https://h/g.git/'\n{noise}"
+        mock_run = mocker.patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess([], 128, "", stderr)
+        )
+        with pytest.raises(AuthError) as exc:
+            _retryable_run(["git", "fetch", "origin"])
+        assert mock_run.call_count == 1
+        assert "characters omitted ...]" in str(exc.value)
+
+    @pytest.mark.parametrize(
+        "line, error",
+        [
+            (" ! [remote rejected] main -> main (pre-receive hook declined)", RemoteRejectedError),
+            ("fatal: transport 'ext' not allowed", PrerequisiteError),
+        ],
+    )
+    def test_other_failures_are_classified_on_the_whole_stderr(
+        self, mocker, line: str, error: type[Exception]
+    ) -> None:
+        noise = "remote: noise\n" * 15_000
+        mocker.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", f"{noise}{line}\n{noise}"),
+        )
+        with pytest.raises(error):
+            _run_command(["git", "push", "origin"])
+
+    @pytest.mark.parametrize("failing", ["config", "grep"])
+    def test_huge_stderr_is_capped_in_lfs_checks(self, mocker, failing: str) -> None:
+        from gitbit.git_ops import check_lfsconfig, uses_lfs
+        from gitbit.redact import MAX_UNTRUSTED_TEXT
+
+        stderr = "x" * (4 * MAX_UNTRUSTED_TEXT) + " the end"
+        failed = subprocess.CompletedProcess([], 2, "", stderr)
+        if failing == "config":
+            mocker.patch("gitbit.git_ops._run_command", side_effect=[_ok(), failed])
+            with pytest.raises(GitMirrorError) as exc:
+                check_lfsconfig("/nonexistent", SRC)
+        else:
+            mocker.patch("gitbit.git_ops._run_command", side_effect=[_ok("abc commit\n"), failed])
+            with pytest.raises(GitOperationError) as exc:
+                uses_lfs("/nonexistent")
+        message = str(exc.value)
+        assert len(message) < MAX_UNTRUSTED_TEXT + 500
+        assert message.endswith(" the end") and "characters omitted ...]" in message
 
     def test_refused_transport_is_not_retried(self, mocker) -> None:
         """git's protocol allowlist never changes between attempts."""

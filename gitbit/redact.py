@@ -11,14 +11,19 @@ is passed through clean() first.
   redact(text)            — replace every registered secret, and the
                             credentials (userinfo) of any scheme:// URL,
                             with '***'.
-  sanitize(text)          — remove terminal control sequences (CSI, OSC, ...)
-                            and control characters except '\\n' and '\\t'.
-  clean(text)             — redact(sanitize(redact(text))): what every sink uses
-                            (console, log, exceptions, state file, reports).
-                            Sanitising first means a token a server splits
-                            with escape codes is reassembled, then masked.
-                            If sanitize() consumed every mask of the first
-                            pass, ' [secret redacted]' is appended.
+  sanitize(text)          — remove terminal control sequences (CSI, OSC, ...),
+                            control characters except '\\n' and '\\t', and
+                            invisible Unicode format characters.
+  clean(text)             — what every sink uses (console, log, exceptions,
+                            state file, reports): masks secrets before and
+                            after sanitize(), also a secret interleaved with
+                            control sequences, and any long piece of one
+                            (see clean() for the guarantee). If no '***' is
+                            left to show that a secret was there,
+                            ' [secret redacted]' is appended.
+  truncate(text)          — keep only the head and tail of cleaned text
+                            longer than MAX_UNTRUSTED_TEXT (64 KiB), where
+                            git or server output enters a message.
   RedactingFilter         — logging.Filter that applies clean() to every
                             record a handler emits, including its arguments
                             and traceback.
@@ -29,13 +34,13 @@ an uncaught exception's traceback through clean() (cli.main).
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
+import sys
 import threading
 import unicodedata
-
-_lock = threading.Lock()
-_secrets: set[str] = set()
+from dataclasses import dataclass
 
 # Matches the userinfo of scheme://userinfo@host URLs: everything between
 # '://' and the LAST '@' before the first '/' or whitespace. git prints
@@ -45,7 +50,18 @@ _secrets: set[str] = set()
 # ssh://git@host becomes ssh://***@host (user names are masked too). A query
 # or fragment after a '/' is never touched; plain-text e-mail addresses have
 # no '://' and are never touched either.
-_URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]*@")
+#
+# The scheme is the whole run of scheme characters before '://' and must
+# contain a letter (what precedes the letter is kept as it is, as before).
+# The lookbehind starts a match only where such a run begins, so every run
+# is scanned once: a bare '[a-zA-Z][a-zA-Z0-9+.-]*' restarted at each letter
+# of a long run and took quadratic time ('a' * 40000 took over a second).
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?<![a-zA-Z0-9+.-])(?P<scheme>[0-9+.-]*[a-zA-Z][a-zA-Z0-9+.-]*)://(?P<userinfo>[^/\s]*)@"
+)
+
+# Introducers of string sequences (OSC, DCS, SOS, PM, APC) as 8-bit C1 controls.
+_C1_STRING_INTRODUCERS = "\x90\x98\x9d\x9e\x9f"
 
 # Terminal control in text from servers or git (see sanitize()). Alternatives
 # are tried in order at each position, so a whole sequence is matched before
@@ -57,12 +73,21 @@ _URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]*
 #          without one only the introducer is removed (by the next two
 #          alternatives) and the text after it is kept, so a server cannot
 #          hide the rest of an error message behind an unterminated sequence.
+#          ESC or another string introducer ends the string too (and then
+#          it is unterminated): the body never runs over the start of
+#          another sequence, so each character is scanned by at most one
+#          body and the expression stays linear ('\x9d' * 40000 took 6 s
+#          when every introducer rescanned the rest of the line).
 #   other  ESC intermediates final                          ESC c (reset), ESC ( B
 #   single any other C0 control except \t and \n, DEL, any other C1 control
+# The final byte of a CSI or other ESC sequence is optional: a sequence cut
+# short (by a control character, a non-ASCII character or the end) is removed
+# with the parameter and intermediate bytes it has, so no part of it is shown.
 _CONTROL_RE = re.compile(
-    r"(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]"
-    r"|(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)"
-    r"|\x1b[\x20-\x2f]*[\x30-\x7e]"
+    r"(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]?"
+    rf"|(?:\x1b[\]PX^_]|[{_C1_STRING_INTRODUCERS}])"
+    rf"[^\x07\x1b\x9c\n{_C1_STRING_INTRODUCERS}]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[\x20-\x2f]*[\x30-\x7e]?"
     r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
 )
 
@@ -70,13 +95,67 @@ _CONTROL_RE = re.compile(
 # would mangle unrelated text, and no real access token is this short.
 _MIN_SECRET_LEN = 4
 
+# clean() masks every piece of a registered secret that is at least
+# max(_MIN_FRAGMENT_LEN, len(secret) // 2) characters long (see clean()).
+_MIN_FRAGMENT_LEN = 8
+
 _MASK = "***"
 
-# Appended by clean() when its first pass masked something but no '***' is
-# left in the result (see clean()), so the output still shows that a secret
-# was there. A fixed suffix: its position never depends on where the
-# secret was.
+# Longest untrusted text (git stderr, GitLab import errors) kept for a message:
+# truncate() keeps the first and last half of it. GitLab error bodies are cut
+# to 500 characters where they are read (gitlab_api).
+MAX_UNTRUSTED_TEXT = 64 * 1024
+
+# Appended by clean() when it masked a secret but none of its '***' is left
+# in the result (see clean()), so the output still shows that one was there.
+# A fixed suffix: its position never depends on where the secret was.
 _REDACTED_MARKER = " [secret redacted]"
+
+
+@dataclass(frozen=True)
+class _Secret:
+    """A registered secret and what clean() needs to find it."""
+
+    value: str
+    # Matches (from the start) any text that contains value's characters in
+    # order: no fuzzy match is possible without that. Atomic groups make it
+    # one linear scan.
+    subsequence: re.Pattern[str]
+    # Every substring of max(_MIN_FRAGMENT_LEN, len(value) // 2) characters
+    # (none for a secret shorter than _MIN_FRAGMENT_LEN).
+    fragments: frozenset[str]
+    # Last character -> lengths of value's proper prefixes ending with it.
+    prefix_ends: dict[str, tuple[int, ...]]
+    # Shift-and tables for _interleaved_spans(): character -> bit c + 1 for
+    # each c where value[c] (forward) or value[-1 - c] (backward) is it.
+    forward: dict[str, int]
+    backward: dict[str, int]
+
+    @classmethod
+    def of(cls, value: str) -> _Secret:
+        """Precompute the matching data for a secret value."""
+        subsequence = "".join(f"(?>[^{re.escape(c)}]*){re.escape(c)}" for c in value)
+        size = max(_MIN_FRAGMENT_LEN, len(value) // 2)
+        ends: dict[str, list[int]] = {}
+        forward: dict[str, int] = {}
+        backward: dict[str, int] = {}
+        for count, char in enumerate(value, start=1):
+            if count < len(value):
+                ends.setdefault(char, []).append(count)
+            forward[char] = forward.get(char, 0) | 1 << count
+            backward[value[-count]] = backward.get(value[-count], 0) | 1 << count
+        return cls(
+            value=value,
+            subsequence=re.compile(subsequence),
+            fragments=frozenset(value[i : i + size] for i in range(len(value) - size + 1)),
+            prefix_ends={c: tuple(counts) for c, counts in ends.items()},
+            forward=forward,
+            backward=backward,
+        )
+
+
+_lock = threading.Lock()
+_secrets: dict[str, _Secret] = {}
 
 
 def register_secret(value: str | None) -> None:
@@ -87,7 +166,14 @@ def register_secret(value: str | None) -> None:
     """
     if value and len(value) >= _MIN_SECRET_LEN:
         with _lock:
-            _secrets.add(value)
+            if value not in _secrets:
+                _secrets[value] = _Secret.of(value)
+
+
+def _registered() -> list[_Secret]:
+    """The registered secrets, longest first (a longer secret may contain a shorter one)."""
+    with _lock:
+        return sorted(_secrets.values(), key=lambda s: len(s.value), reverse=True)
 
 
 def redact(text: str) -> str:
@@ -100,19 +186,47 @@ def redact(text: str) -> str:
         The string with each registered secret replaced by '***' and the
         userinfo of every 'scheme://userinfo@host' URL replaced by '***'.
     """
-    return _redact_counting(text)[0]
+    return _redact_counting(text, _registered())[0]
 
 
-def _redact_counting(text: str) -> tuple[str, int]:
+def _redact_counting(text: str, secrets: list[_Secret]) -> tuple[str, int]:
     """redact(), also returning how many secrets and URL credentials it masked."""
-    with _lock:
-        secrets = sorted(_secrets, key=len, reverse=True)
     masked = 0
     for secret in secrets:
-        masked += text.count(secret)
-        text = text.replace(secret, _MASK)
-    text, urls = _URL_CREDENTIALS_RE.subn(rf"\g<scheme>{_MASK}@", text)
-    return text, masked + urls
+        masked += text.count(secret.value)
+        text = text.replace(secret.value, _MASK)
+    credentials = 0
+
+    def mask(match: re.Match[str]) -> str:
+        nonlocal credentials
+        userinfo = match["userinfo"]
+        # Counted as a secret: a password ('user:pw'), or an http(s) user name
+        # (GitLab takes a token there). Not counted: an ssh-style user name
+        # ('git') and userinfo that is already the mask.
+        if userinfo != _MASK and (
+            ":" in userinfo or match["scheme"].lower().endswith(("http", "https"))
+        ):
+            credentials += 1
+        return f"{match['scheme']}://{_MASK}@"
+
+    text = _URL_CREDENTIALS_RE.sub(mask, text)
+    return text, masked + credentials
+
+
+@functools.cache
+def _invisible_table() -> dict[int, None]:
+    """str.translate() table deleting Unicode format characters (category Cf)
+    and U+2028 / U+2029. Built once, on first use (~0.1 s)."""
+    return {
+        code: None
+        for code in range(0x80, sys.maxunicode + 1)
+        if code in (0x2028, 0x2029) or unicodedata.category(chr(code)) == "Cf"
+    }
+
+
+def _strip_invisible(text: str) -> str:
+    """text without the invisible characters sanitize() removes."""
+    return text if text.isascii() else text.translate(_invisible_table())
 
 
 def sanitize(text: str) -> str:
@@ -127,8 +241,9 @@ def sanitize(text: str) -> str:
     escape sequences), not just its introducer. Unicode format characters
     (category Cf: bidi overrides and isolates as in "Trojan Source",
     zero-width characters, BOM, soft hyphen) and the line/paragraph
-    separators U+2028 / U+2029 are removed too, so text cannot be reordered
-    or hidden on screen. Other printable non-ASCII text is kept.
+    separators U+2028 / U+2029 are removed too, first, so text cannot be
+    reordered or hidden on screen and they cannot break up a sequence. Other
+    printable non-ASCII text is kept.
 
     Args:
         text: Any string that may contain terminal control sequences.
@@ -136,33 +251,210 @@ def sanitize(text: str) -> str:
     Returns:
         The string with them removed.
     """
-    text = _CONTROL_RE.sub("", text)
-    return "".join(c for c in text if not _is_invisible(c))
+    return _CONTROL_RE.sub("", _strip_invisible(text))
 
 
-def _is_invisible(char: str) -> bool:
-    """True for a Unicode format character (Cf) or U+2028 / U+2029 (see sanitize())."""
-    return char in "  " or (char > "\x7f" and unicodedata.category(char) == "Cf")
+def _tokens(text: str) -> list[tuple[int, int, bool]]:
+    """Split text the way sanitize() parses it: (start, end, removed) for each
+    sequence or control character it removes and each run of text it keeps."""
+    tokens: list[tuple[int, int, bool]] = []
+    pos = 0
+    for match in _CONTROL_RE.finditer(text):
+        if match.start() > pos:
+            tokens.append((pos, match.start(), False))
+        tokens.append((match.start(), match.end(), True))
+        pos = match.end()
+    if pos < len(text):
+        tokens.append((pos, len(text), False))
+    return tokens
+
+
+def _interleaved_spans(
+    text: str, tokens: list[tuple[int, int, bool]], secret: _Secret
+) -> list[tuple[int, int]]:
+    """Spans of text that are the secret interleaved with what sanitize() removes.
+
+    A span matches when its characters are the secret's, in order, plus any
+    number of characters that sanitize() removes from text (tokens marked
+    removed). A removed character may itself be one of the secret's: an
+    introducer right before a secret character makes sanitize() remove that
+    character as the sequence's final byte ('\\x1b[' + 'g' + 'lpat-...'), and
+    an OSC body can hold some of them. Kept characters must all be the
+    secret's. A match that begins with whole kept or removed tokens also
+    takes the removed tokens right before it, so no introducer is left to
+    take the mask that replaces it.
+
+    A non-deterministic automaton run bit-parallel (shift-and): bit c of
+    `state` is set when the secret's first c characters are matched. Each
+    character costs a few integer operations, whatever the number of active
+    states; kept runs are skipped at C speed while no state is active. Where
+    a match ends, _span_start() finds where it begins. No backtracking: a
+    server cannot make this slow with ambiguous input.
+    """
+    value = secret.value
+    size = len(value)
+    done = 1 << size
+    forward = secret.forward
+    spans: list[tuple[int, int]] = []
+    state = 0
+    for index, (start, end, removed) in enumerate(tokens):
+        if removed:
+            state |= 1  # a match may start anywhere in a removed token
+            for char in text[start:end]:
+                state |= (state << 1) & forward.get(char, 0)
+            state &= ~1
+            if state & done:
+                spans.append((_span_start(text, tokens, index, end, secret, spans), end))
+                state &= ~done
+        else:
+            pos = start
+            while state and pos < end:  # kept characters must all be taken
+                state = (state << 1) & forward.get(text[pos], 0)
+                pos += 1
+                if state & done:
+                    spans.append((_span_start(text, tokens, index, pos, secret, spans), pos))
+                    state &= ~done
+            for count in secret.prefix_ends.get(text[end - 1], ()):
+                if text.endswith(value[:count], start, end):  # a match may start here
+                    state |= 1 << count
+    return spans
+
+
+def _span_start(
+    text: str,
+    tokens: list[tuple[int, int, bool]],
+    index: int,
+    end: int,
+    secret: _Secret,
+    spans: list[tuple[int, int]],
+) -> int:
+    """Where the latest match ending at `end` (in tokens[index]) begins.
+
+    The automaton of _interleaved_spans() run backwards from `end`. A match
+    that begins in a removed token begins at that token's start; one that
+    begins at the start of a token takes the removed tokens before it too.
+    Once the scan reaches the previous span's end, the two spans overlap and
+    are merged, so the previous span's start is returned: no character is
+    scanned backwards twice.
+    """
+    done = 1 << len(secret.value)
+    backward = secret.backward
+    limit = spans[-1][1] if spans else -1
+    state = 1
+    stop = end
+    while True:
+        start, _, removed = tokens[index]
+        if stop <= limit:
+            return spans[-1][0]
+        if removed:
+            for char in reversed(text[start:stop]):
+                state |= (state << 1) & backward.get(char, 0)
+            found = start if state & done else -1
+        else:
+            pos = stop
+            while not state & done and pos > start:
+                pos -= 1
+                state = (state << 1) & backward.get(text[pos], 0)
+            found = pos if state & done else -1
+        if found == start:
+            while index > 0 and tokens[index - 1][2] and tokens[index - 1][1] > limit:
+                index -= 1
+            return tokens[index][0]
+        if found >= 0:
+            return found
+        index -= 1
+        stop = tokens[index][1]
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> tuple[str, int]:
+    """Replace each span (overlapping or touching spans merged) with one mask."""
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    pieces: list[str] = []
+    pos = 0
+    for start, end in merged:
+        pieces += [text[pos:start], _MASK]
+        pos = end
+    pieces.append(text[pos:])
+    return "".join(pieces), len(merged)
+
+
+def _mask_interleaved(text: str, secrets: list[_Secret]) -> tuple[str, int]:
+    """Mask every secret interleaved with control sequences (_interleaved_spans())."""
+    if _CONTROL_RE.search(text) is None:
+        return text, 0  # nothing is removed: redact() already found every secret
+    masked = 0
+    tokens = None
+    for secret in secrets:
+        if secret.subsequence.match(text) is None:
+            continue
+        if tokens is None:
+            tokens = _tokens(text)
+        spans = _interleaved_spans(text, tokens, secret)
+        if spans:
+            text, count = _mask_spans(text, spans)
+            masked += count
+            tokens = None
+    return text, masked
+
+
+def _mask_fragments(text: str, secrets: list[_Secret]) -> tuple[str, int]:
+    """Mask every piece of a secret that is at least its fragment length long."""
+    masked = 0
+    for secret in secrets:
+        found = [fragment for fragment in secret.fragments if fragment in text]
+        spans: list[tuple[int, int]] = []
+        for fragment in found:
+            pos = text.find(fragment)
+            while pos >= 0:
+                spans.append((pos, pos + len(fragment)))
+                pos = text.find(fragment, pos + 1)
+        if spans:
+            text, count = _mask_spans(text, spans)
+            masked += count
+    return text, masked
 
 
 def clean(text: str) -> str:
-    """Make untrusted text safe to print or store: redact(sanitize(redact(text))).
+    """Make untrusted text safe to print or store. Use this at every sink
+    (console, log, exceptions, state file, reports).
 
-    Both passes are needed. A server can split a registered token with
-    control sequences ('glp<ESC>[0mat-...'), which only the redact() after
-    sanitize() matches. And an introducer right before a token ('<ESC>[' +
-    token) makes sanitize() take the token's first character as the
-    sequence's final byte, leaving a fragment the second redact() no longer
-    recognises; the first redact() masks the intact token before that. Use
-    this at every sink (console, log, exceptions, state file, reports).
+    Guarantee (tested with seeded random interleavings in test_redact.py):
+    for every registered secret, no run of max(8, len(secret) // 2) or more
+    consecutive characters of it appears in the result, whatever control,
+    escape or format characters a server interleaved with it; and when
+    anything was masked, the result shows '***' or ends with
+    ' [secret redacted]'. Shorter pieces of a secret that is not there in
+    full can remain (hence truncate() only after clean()).
 
-    The first pass's '***' is ordinary text to sanitize(), and '*' (like ' ')
-    is an intermediate byte of ESC and CSI sequences, so a mask right after
-    an introducer can be consumed with it ('token=<ESC>[' + token + ' end'
-    gives 'token=nd'); a mask inside an OSC/DCS string is removed with the
-    string. No part of the secret is shown, but the evidence that one was
-    there would be lost. So when the first pass masked anything and no
-    '***' is left at the end, ' [secret redacted]' is appended.
+    Steps, after removing invisible format characters:
+      1. redact(): every intact secret and URL credential.
+      2. A secret interleaved with what sanitize() removes, including
+         characters an introducer makes sanitize() remove as part of a
+         sequence: '<ESC>[' + 'glp' + '<ESC>[0m' + 'at-...' shows
+         'lpat-...', which neither redact() before nor after sanitize()
+         matches (_interleaved_spans(); linear time).
+      3. sanitize(), then redact() again: a token split by whole sequences
+         ('glp<ESC>[0mat-...') is joined by sanitize() and masked here; so
+         is one whose halves surround another secret's mask ('A[:k] +
+         <ESC>[*** m + A[k:]').
+      4. Every remaining piece of a secret of the length above.
+
+    The masks of steps 1 and 2 are ordinary text to sanitize(), and '*'
+    (like ' ') is an intermediate byte of ESC and CSI sequences, so a mask
+    right after an introducer can be consumed with it ('token=<ESC>[' +
+    token + ' end' gives 'token=nd'); a mask inside an OSC/DCS string is
+    removed with the string. No part of the secret is shown, but the
+    evidence that one was there would be lost. So when a secret was masked
+    and the result shows no more '***' than the input itself would after
+    sanitize() (a server can send '***' too), ' [secret redacted]' is
+    appended. Counted as secrets: registered secrets, URL passwords and
+    http(s) user names; not ssh-style user names ('ssh://git@host') or
+    userinfo that is already '***'.
 
     Rejected alternative: masking with a placeholder character that
     sanitize() keeps, turned into '***' afterwards. A placeholder left where
@@ -170,11 +462,39 @@ def clean(text: str) -> str:
     that sequence (A[:k] + '<ESC>[' + B + 'm' + A[k:]) from re-joining, so
     the final redact() could not mask A and its halves would leak.
     """
-    text, masked = _redact_counting(text)
-    text = redact(sanitize(text))
-    if masked and _MASK not in text:
+    secrets = _registered()
+    text = _strip_invisible(text)
+    shown = _CONTROL_RE.sub("", text).count(_MASK)  # masks the input itself shows
+    text, masked = _redact_counting(text, secrets)
+    text, interleaved = _mask_interleaved(text, secrets)
+    text, again = _redact_counting(_CONTROL_RE.sub("", text), secrets)
+    text, pieces = _mask_fragments(text, secrets)
+    if masked + interleaved + again + pieces and text.count(_MASK) <= shown:
         text += _REDACTED_MARKER
     return text
+
+
+def truncate(text: str, limit: int = MAX_UNTRUSTED_TEXT) -> str:
+    """Return text cut to its first and last limit // 2 characters if it is longer.
+
+    Applied to the clean()ed text where server or git output enters a message,
+    so a server cannot make gitbit log or store megabytes of text. Always cut
+    after clean(), never before: a cut through a secret would leave pieces
+    clean() no longer recognises (clean() is linear-time on any input). The
+    removed middle is replaced by a line saying how many characters it had.
+
+    Args:
+        text:  Untrusted text of any length.
+        limit: Longest text returned unchanged.
+
+    Returns:
+        text itself, or its head and tail around '[... N characters omitted ...]'.
+    """
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    omitted = len(text) - 2 * half
+    return f"{text[:half]}\n[... {omitted} characters omitted ...]\n{text[-half:]}"
 
 
 class RedactingFilter(logging.Filter):

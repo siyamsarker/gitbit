@@ -24,6 +24,9 @@ Security guarantees
       goes through redact.clean(): terminal control sequences (CSI, OSC,
       ...) and control characters are removed first, then secrets masked
       (in that order, so a token split by escape codes is still masked).
+      The cleaned stderr is then cut to redact.MAX_UNTRUSTED_TEXT (head and
+      tail kept) for the message, since a server can make git relay any
+      amount of text; failures are classified on all of it.
 
   No option injection
       Every URL or path that comes from configuration or a server is passed
@@ -137,7 +140,7 @@ import logging
 import os
 import re
 import shutil
-import subprocess  # nosec B404 # gitbit drives git and git-lfs; see run_git()
+import subprocess  # nosec B404 # gitbit drives git and git-lfs; see _run_command()
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
@@ -165,7 +168,7 @@ from .exceptions import (
     UnsafeLfsConfigError,
 )
 from .fsutil import secure_mkdir
-from .redact import clean
+from .redact import clean, truncate
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +281,16 @@ def _with_retry(fn: Callable[[], _T]) -> _T:
     return Retrying(**_RETRY_POLICY)(fn)
 
 
+def _stderr_text(result: subprocess.CompletedProcess[str]) -> str:
+    """A failed command's stderr, safe for a message: terminal control removed,
+    secrets masked, then capped (git relays any amount of server text).
+
+    Cleaned before it is cut, so the cut can never split a secret into pieces
+    that clean() would no longer recognise (clean() is linear-time).
+    """
+    return truncate(clean(result.stderr.strip()))
+
+
 def _run_command(
     cmd: list[str],
     *,
@@ -356,9 +369,11 @@ def _run_command(
         raise GitOperationError(f"Executable not found: {cmd[0]}") from e
 
     if result.returncode != 0 and check:
+        # Classify on all of stderr (a pattern may be in the part the message
+        # leaves out); only the message is capped.
         stderr = clean(result.stderr.strip())
         stderr_lower = stderr.lower()
-        detail = f"(exit {result.returncode}): {display}\nstderr: {stderr}"
+        detail = f"(exit {result.returncode}): {display}\nstderr: {truncate(stderr)}"
         # AuthError and RemoteRejectedError are siblings of GitOperationError
         # (not subclasses), so the retry policy does NOT catch them — they
         # propagate immediately, skipping all retry attempts.
@@ -756,7 +771,7 @@ def check_lfsconfig(local_dir: str, remote_url: str) -> None:
     )
     if listed.returncode != 0:
         raise UnsafeLfsConfigError(
-            f"cannot read the repository's .lfsconfig: {clean(listed.stderr.strip())}"
+            f"cannot read the repository's .lfsconfig: {_stderr_text(listed)}"
         )
     endpoints = {lfs_endpoint(remote_url), _discovery_endpoint(remote_url)}
     for entry in filter(None, listed.stdout.split("\0")):
@@ -1158,7 +1173,7 @@ def uses_lfs(local_dir: str) -> bool:
             return True
         if result.returncode != 1:  # 1 = no match; anything else is an error
             raise GitOperationError(
-                f"git grep failed (exit {result.returncode}): {clean(result.stderr.strip())}"
+                f"git grep failed (exit {result.returncode}): {_stderr_text(result)}"
             )
     return False
 

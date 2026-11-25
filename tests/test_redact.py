@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import logging
+import random
 import sys
+import time
+from typing import Callable
 
 import pytest
 
-from gitbit.redact import RedactingFilter, clean, redact, register_secret, sanitize
+from gitbit.redact import (
+    MAX_UNTRUSTED_TEXT,
+    RedactingFilter,
+    clean,
+    redact,
+    register_secret,
+    sanitize,
+    truncate,
+)
 
 
 class TestRedact:
@@ -51,6 +62,14 @@ class TestRedact:
                 "two https://a:b@h1/x and https://c@h2/y",
                 "two https://***@h1/x and https://***@h2/y",
             ),
+            # The scheme is the run of scheme characters before '://'; it only
+            # needs a letter somewhere (what is before the letter stays as it is).
+            ("1abc://u:p@h", "1abc://***@h"),
+            ("...https://u:p@h/x", "...https://***@h/x"),
+            ("git+https://u:p@h", "git+https://***@h"),
+            ("a" * 50 + "://u:p@h", "a" * 50 + "://***@h"),
+            ("x" + "1" * 40 + "://u:p@h", "x" + "1" * 40 + "://***@h"),
+            ("x@y.z://u:p@h", "x@y.z://***@h"),
         ],
     )
     def test_userinfo_forms_are_masked(self, text: str, expected: str) -> None:
@@ -66,6 +85,7 @@ class TestRedact:
             "https://h/users/@me",
             "git@github.com:org/repo.git",  # scp-like: no credentials, nothing to mask
             "https://example.com and a@b.com",
+            "1://u:p@h",  # no letter before '://': not a scheme
         ],
     )
     def test_no_over_masking(self, text: str) -> None:
@@ -132,6 +152,11 @@ class TestSanitize:
             ("a\x1bPdcs data\x1b\\b", "ab"),  # DCS
             ("a\x1b_apc\x1b\\b", "ab"),  # APC
             ("a\x9d0;title\x9cb", "ab"),  # 8-bit OSC ... 8-bit ST
+            # Another string introducer ends the string (like ESC does): the
+            # first one is unterminated, so only it is removed.
+            ("a\x9dX\x9d0;t\x9cb", "aXb"),
+            ("a\x90X\x1b]0;t\x07b", "aXb"),
+            ("a\x1b]X\x9f0;t\x9cb", "aXb"),
             ("a\x1bcb", "ab"),  # ESC c (reset terminal)
             ("a\x1b(Bb", "ab"),  # charset designation
             # Unterminated string sequences: only the introducer goes, text stays.
@@ -141,6 +166,14 @@ class TestSanitize:
             ("before\x9dno end", "beforeno end"),
             ("before\x1b]0;title\x07after", "beforeafter"),
             ("a\x1b", "a"),  # lone ESC at the end
+            # A CSI or ESC sequence cut short (no final byte) is removed with
+            # the parameter and intermediate bytes it has, so none of it shows.
+            ("a\x1b#\nb", "a\nb"),
+            ("a\x1b[12\nb", "a\nb"),
+            ("a\x9b1;\x9db", "ab"),
+            # Format characters are removed first: they cannot break up a sequence.
+            ("a\x1b[​31mb", "ab"),
+            ("a\x1b​[0mb", "ab"),
             ("tab\tand\nnewline", "tab\tand\nnewline"),  # kept
             # Unicode format characters (Trojan Source reordering, invisible
             # characters) and the Unicode line/paragraph separators.
@@ -252,6 +285,36 @@ class TestClean:
         result = clean(f"a \x1b[{token} b {token}")
         assert result.endswith("***") and MARKER not in result  # one mask is still visible
 
+    def test_marker_when_the_input_already_shows_a_mask(self) -> None:
+        """A '***' the server sent is not evidence of the secret clean() removed."""
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        assert clean(f"a *** b \x1b]0;{token}\x07 c") == "a *** b  c" + MARKER
+        assert clean(f"*** token=\x1b[{token} end") == "*** token=nd" + MARKER
+        assert clean("*** \x1b]0;https://u:pw@h/x\x07 b") == "***  b" + MARKER
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "x \x1b]0;ssh://git@h/x\x07 y",  # an ssh user name is not a secret
+            "x \x1b]0;git+ssh://git@h/x\x07 y",
+            "x \x1b]0;https://***@h/x\x07 y",  # already masked
+            "x \x1b]0;https://***@h/x and ssh://git@h\x07 y",
+        ],
+    )
+    def test_no_marker_when_only_non_secrets_were_masked(self, text: str) -> None:
+        assert clean(text) == "x  y"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "a \x1b]0;https://glpat-unregistered@h/x\x07 b",  # a token as https user name
+            "a \x1b]0;ssh://git:pw@h/x\x07 b",  # a password, whatever the scheme
+        ],
+    )
+    def test_marker_for_url_credentials(self, text: str) -> None:
+        assert clean(text) == "a  b" + MARKER
+
     @pytest.mark.parametrize(
         "text",
         [
@@ -309,3 +372,256 @@ class TestClean:
         assert_no_token(record.getMessage())
         assert record.exc_text is not None
         assert_no_token(record.exc_text)
+
+
+def fragment_len(secret: str) -> int:
+    """The shortest piece of a registered secret that clean() never shows."""
+    return max(8, len(secret) // 2)
+
+
+def longest_secret_run(text: str, secret: str) -> int:
+    """Length of the longest substring of secret that appears in text."""
+    shown = text.removesuffix(MARKER)  # the marker's own 'secret' is not a leak
+    best = 0
+    for i in range(len(secret)):
+        j = i + best + 1
+        while j <= len(secret) and secret[i:j] in shown:
+            best = j - i
+            j += 1
+    return best
+
+
+def assert_secret_hidden(text: str, secret: str) -> None:
+    """clean()'s guarantee: no piece of fragment_len(secret) characters is shown,
+    and the output still says that a secret was there."""
+    assert longest_secret_run(text, secret) < fragment_len(secret), repr(text)
+    assert "***" in text or text.endswith(MARKER), repr(text)
+    assert_clean(text)
+
+
+ATTACK = "glpat-ATTACKsecret-77"
+
+# Escape introducers and splits combined, from the review (D1): clean() used to
+# return 'x lpat-ATTACKsecret-77 y' or 'x glpatTTACKsecret-77 y' for these.
+INTRODUCER_AND_SPLIT = {
+    "CSI + split": "x \x1b[" + ATTACK[:3] + "\x1b[0m" + ATTACK[3:] + " y",
+    "8-bit CSI + split": "x \x9b" + ATTACK[:3] + "\x1b[0m" + ATTACK[3:] + " y",
+    "charset ESC + split": "x \x1b(" + ATTACK[:3] + "\x1b[0m" + ATTACK[3:] + " y",
+    "CSI + BEL split": "x \x1b[" + ATTACK[:3] + "\x07" + ATTACK[3:] + " y",
+    "split + CSI eating a char": "x " + ATTACK[:5] + "\x1b[m\x1b[" + ATTACK[5:] + " y",
+    "CSI before every other char": "x "
+    + "".join(("\x1b[" if i % 2 else "") + c for i, c in enumerate(ATTACK))
+    + " y",
+}
+
+# Secrets for the interleaving tests (shapes of GitLab and GitHub tokens, a
+# password, and a 12-character secret whose fragment length is the minimum 8).
+SECRETS = [ATTACK, "ghp_0123456789abcdefABCDEF0123456789ab", "s3cr3t-P4ss_w0rd", "abcd1234WXYZ"]
+
+# Characters and sequences sanitize() removes: lone introducers (which take the
+# next characters as parameters, intermediates or final byte), whole sequences,
+# string introducers and terminators on their own, single controls, and Unicode
+# format characters.
+PIECES = [
+    "\x1b",
+    "\x1b[",
+    "\x1b(",
+    "\x1b#",
+    "\x1b[1;",
+    "\x1b[?",
+    "\x9b",
+    "\x9d",
+    "\x90",
+    "\x1b]",
+    "\x1b]0;title\x07",
+    "\x9d0;t\x9c",
+    "\x1b]8;;https://e.example/\x1b\\",
+    "\x1b[0m",
+    "\x1b[1;31m",
+    "\x07",
+    "\x00",
+    "\x7f",
+    "\x85",
+    "​",
+    "‮",
+    "﻿",
+    " ",
+]
+
+
+class TestCleanInterleavings:
+    """D1: no interleaving of control, escape and format characters shows a secret."""
+
+    @pytest.mark.parametrize("name", sorted(INTRODUCER_AND_SPLIT))
+    def test_introducer_and_split_are_masked(self, name: str) -> None:
+        register_secret(ATTACK)
+        result = clean(INTRODUCER_AND_SPLIT[name])
+        if name == "CSI before every other char":
+            # The last introducer takes '7', '7' and ' ' as parameters and
+            # intermediate and 'y' as its final byte: all removed with it.
+            assert result == "x ***"
+        else:
+            assert result == "x *** y"
+        assert_secret_hidden(result, ATTACK)
+
+    def test_introducer_and_zero_width_split(self) -> None:
+        register_secret(ATTACK)
+        # The format character goes first; the token is then masked whole, and
+        # the introducer takes the mask: the marker says a secret was there.
+        result = clean("x \x1b[" + ATTACK[:4] + "​" + ATTACK[4:] + " y")
+        assert result == "x " + MARKER
+        assert_secret_hidden(result, ATTACK)
+
+    @pytest.mark.parametrize("secret", SECRETS)
+    def test_one_piece_at_every_position(self, secret: str) -> None:
+        register_secret(secret)
+        for piece in PIECES:
+            for k in range(len(secret) + 1):
+                text = f"x {secret[:k]}{piece}{secret[k:]} y"
+                assert_secret_hidden(clean(text), secret)
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_random_interleavings(self, seed: int) -> None:
+        """Seeded random insertions of up to eight pieces anywhere in the secret."""
+        rng = random.Random(seed)
+        for secret in SECRETS:
+            register_secret(secret)
+        for _ in range(150):
+            secret = rng.choice(SECRETS)
+            parts = list(secret)
+            for _ in range(rng.randint(1, 8)):
+                parts.insert(rng.randint(0, len(parts)), rng.choice(PIECES))
+            before = rng.choice(["", "x ", "token=", "remote: error: "])
+            after = rng.choice(["", " y", " end", "\n"])
+            text = before + "".join(parts) + after
+            assert_secret_hidden(clean(text), secret)
+
+    def test_two_secrets_interleaved(self) -> None:
+        one, two = "glpat-FIRSTsecret-111", "glpat-SECONDsecret-22"
+        register_secret(one)
+        register_secret(two)
+        text = "".join(f"\x1b[{a}\x9d{b}" for a, b in zip(one, two)) + " end"
+        result = clean(text)
+        for secret in (one, two):
+            assert_secret_hidden(result, secret)
+
+    def test_secret_inside_a_removed_string_is_masked(self) -> None:
+        """Characters inside an OSC body are removed, but are still the secret's."""
+        register_secret(ATTACK)
+        text = "x " + ATTACK[:10] + "\x1b]0;" + ATTACK[10:14] + "\x07" + ATTACK[14:] + " y"
+        assert clean(text) == "x *** y"
+
+
+class TestCleanFragments:
+    """Pieces of a registered secret of fragment_len() characters or more are masked."""
+
+    SECRET = "glpat-FRAGMENTsecret-0042"  # 25 characters: fragments of 12
+
+    def test_fragment_of_minimum_length_is_masked(self) -> None:
+        register_secret(self.SECRET)
+        assert fragment_len(self.SECRET) == 12
+        assert clean(f"x {self.SECRET[:12]} y") == "x *** y"
+        assert clean(f"x {self.SECRET[7:25]} y") == "x *** y"
+        assert clean(f"x {self.SECRET[3:15]}{self.SECRET[3:15]} y") == "x *** y"
+
+    def test_shorter_piece_is_shown(self) -> None:
+        """The guarantee's bound: a piece one character shorter is ordinary text."""
+        register_secret(self.SECRET)
+        assert clean(f"x {self.SECRET[:11]} y") == f"x {self.SECRET[:11]} y"
+
+    def test_secret_with_a_character_replaced(self) -> None:
+        """Not the secret any more: only its long pieces are masked."""
+        register_secret(ATTACK)
+        text = "x " + ATTACK[:12] + "?" + ATTACK[13:] + " y"
+        assert clean(text) == "x ***?" + ATTACK[13:] + " y"
+        assert_secret_hidden(clean(text), ATTACK)
+
+    def test_short_secret_is_masked_only_whole(self) -> None:
+        register_secret("Zq7#wP")
+        assert clean("Zq7#w and Zq7#wP") == "Zq7#w and ***"
+
+    def test_fragments_of_two_secrets(self) -> None:
+        one, two = "glpat-FRAGone-0000000", "glpat-FRAGtwo-9999999"
+        register_secret(one)
+        register_secret(two)
+        assert clean(f"{one[:-2]} and {two[2:]}") == "*** and ***"
+
+
+MB = 1 << 20
+
+# Inputs a server could send that made the old regular expressions quadratic
+# (the time grew ~4x with each doubling: 40 000 characters took seconds). Each
+# must now be handled in linear time; 1 s for 1 MB leaves a wide margin.
+PATHOLOGICAL: dict[str, tuple[Callable[[str], str], Callable[[], str]]] = {
+    "redact: long alphanumeric run": (redact, lambda: "a" * MB),
+    "redact: scheme characters without '://'": (redact, lambda: "a1+" * (MB // 3)),
+    "redact: URL without '@'": (redact, lambda: "https://" + "b" * MB),
+    "redact: many short schemes": (redact, lambda: "a://" * (MB // 4)),
+    "redact: '@' without a scheme": (redact, lambda: "x@" * (MB // 2)),
+    "sanitize: 8-bit OSC introducers": (sanitize, lambda: "\x9d" * MB),
+    "sanitize: 8-bit DCS/SOS/PM/APC introducers": (
+        sanitize,
+        lambda: "\x90\x98\x9e\x9f" * (MB // 4),
+    ),
+    "sanitize: unterminated OSC": (sanitize, lambda: "\x1b]" + "a" * MB),
+    "sanitize: CSI parameters without a final byte": (sanitize, lambda: "\x1b[" + "0" * MB),
+    "clean: unterminated OSC": (clean, lambda: "\x1b]" + "a" * MB),
+    "clean: 8-bit OSC introducers": (clean, lambda: "\x9d" * MB),
+    "clean: long alphanumeric run": (clean, lambda: "a" * MB),
+}
+
+
+class TestTruncate:
+    def test_text_up_to_the_limit_is_unchanged(self) -> None:
+        assert truncate("") == ""
+        assert truncate("x" * MAX_UNTRUSTED_TEXT) == "x" * MAX_UNTRUSTED_TEXT
+        assert truncate("abcdef", limit=6) == "abcdef"
+
+    def test_long_text_keeps_head_and_tail(self) -> None:
+        text = "HEAD" + "x" * (3 * MAX_UNTRUSTED_TEXT) + "TAIL"
+        result = truncate(text)
+        assert result.startswith("HEAD") and result.endswith("TAIL")
+        omitted = len(text) - MAX_UNTRUSTED_TEXT
+        assert f"\n[... {omitted} characters omitted ...]\n" in result
+        assert len(result) == MAX_UNTRUSTED_TEXT + len(
+            f"\n[... {omitted} characters omitted ...]\n"
+        )
+
+    def test_small_limit(self) -> None:
+        assert truncate("abcdefghij", limit=4) == "ab\n[... 6 characters omitted ...]\nij"
+        assert truncate("abcdefghij", limit=5) == "ab\n[... 6 characters omitted ...]\nij"
+
+
+class TestLinearTime:
+    @pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
+    def test_pathological_input_is_fast(self, name: str) -> None:
+        func, make = PATHOLOGICAL[name]
+        text = make()
+        assert len(text) >= MB - 4
+        start = time.perf_counter()
+        func(text)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.0, f"{name}: {elapsed:.2f}s"
+
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            "".join("\x1b[" + c for c in ATTACK),  # every character taken by an introducer
+            "\x9d" + ATTACK[:-1] + "\x07",  # almost the whole token in an OSC body
+            "\x07".join(ATTACK) + "\x07",
+            ATTACK[:10] + "\x07",
+        ],
+        ids=["introducers", "osc-bodies", "bel-split", "prefixes"],
+    )
+    def test_interleaving_search_is_linear(self, unit: str) -> None:
+        """Worst cases for _interleaved_spans(): the token's characters in order,
+        over and over, with removed characters between them. 256 KiB here so
+        the bound holds under coverage tracing too; without it 1 MB of each
+        takes under 0.5 s (linear)."""
+        register_secret(ATTACK)
+        text = unit * ((MB // 4) // len(unit))
+        start = time.perf_counter()
+        result = clean(text)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.0, f"{elapsed:.2f}s"
+        assert_secret_hidden(result, ATTACK)
