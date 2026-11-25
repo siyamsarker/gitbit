@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
+from typing import Callable
 
 import pytest
 
@@ -51,6 +53,14 @@ class TestRedact:
                 "two https://a:b@h1/x and https://c@h2/y",
                 "two https://***@h1/x and https://***@h2/y",
             ),
+            # The scheme is the run of scheme characters before '://'; it only
+            # needs a letter somewhere (what is before the letter stays as it is).
+            ("1abc://u:p@h", "1abc://***@h"),
+            ("...https://u:p@h/x", "...https://***@h/x"),
+            ("git+https://u:p@h", "git+https://***@h"),
+            ("a" * 50 + "://u:p@h", "a" * 50 + "://***@h"),
+            ("x" + "1" * 40 + "://u:p@h", "x" + "1" * 40 + "://***@h"),
+            ("x@y.z://u:p@h", "x@y.z://***@h"),
         ],
     )
     def test_userinfo_forms_are_masked(self, text: str, expected: str) -> None:
@@ -66,6 +76,7 @@ class TestRedact:
             "https://h/users/@me",
             "git@github.com:org/repo.git",  # scp-like: no credentials, nothing to mask
             "https://example.com and a@b.com",
+            "1://u:p@h",  # no letter before '://': not a scheme
         ],
     )
     def test_no_over_masking(self, text: str) -> None:
@@ -132,6 +143,11 @@ class TestSanitize:
             ("a\x1bPdcs data\x1b\\b", "ab"),  # DCS
             ("a\x1b_apc\x1b\\b", "ab"),  # APC
             ("a\x9d0;title\x9cb", "ab"),  # 8-bit OSC ... 8-bit ST
+            # Another string introducer ends the string (like ESC does): the
+            # first one is unterminated, so only it is removed.
+            ("a\x9dX\x9d0;t\x9cb", "aXb"),
+            ("a\x90X\x1b]0;t\x07b", "aXb"),
+            ("a\x1b]X\x9f0;t\x9cb", "aXb"),
             ("a\x1bcb", "ab"),  # ESC c (reset terminal)
             ("a\x1b(Bb", "ab"),  # charset designation
             # Unterminated string sequences: only the introducer goes, text stays.
@@ -309,3 +325,39 @@ class TestClean:
         assert_no_token(record.getMessage())
         assert record.exc_text is not None
         assert_no_token(record.exc_text)
+
+
+MB = 1 << 20
+
+# Inputs a server could send that made the old regular expressions quadratic
+# (the time grew ~4x with each doubling: 40 000 characters took seconds). Each
+# must now be handled in linear time; 1 s for 1 MB leaves a wide margin.
+PATHOLOGICAL: dict[str, tuple[Callable[[str], str], Callable[[], str]]] = {
+    "redact: long alphanumeric run": (redact, lambda: "a" * MB),
+    "redact: scheme characters without '://'": (redact, lambda: "a1+" * (MB // 3)),
+    "redact: URL without '@'": (redact, lambda: "https://" + "b" * MB),
+    "redact: many short schemes": (redact, lambda: "a://" * (MB // 4)),
+    "redact: '@' without a scheme": (redact, lambda: "x@" * (MB // 2)),
+    "sanitize: 8-bit OSC introducers": (sanitize, lambda: "\x9d" * MB),
+    "sanitize: 8-bit DCS/SOS/PM/APC introducers": (
+        sanitize,
+        lambda: "\x90\x98\x9e\x9f" * (MB // 4),
+    ),
+    "sanitize: unterminated OSC": (sanitize, lambda: "\x1b]" + "a" * MB),
+    "sanitize: CSI parameters without a final byte": (sanitize, lambda: "\x1b[" + "0" * MB),
+    "clean: unterminated OSC": (clean, lambda: "\x1b]" + "a" * MB),
+    "clean: 8-bit OSC introducers": (clean, lambda: "\x9d" * MB),
+    "clean: long alphanumeric run": (clean, lambda: "a" * MB),
+}
+
+
+class TestLinearTime:
+    @pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
+    def test_pathological_input_is_fast(self, name: str) -> None:
+        func, make = PATHOLOGICAL[name]
+        text = make()
+        assert len(text) >= MB - 4
+        start = time.perf_counter()
+        func(text)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.0, f"{name}: {elapsed:.2f}s"

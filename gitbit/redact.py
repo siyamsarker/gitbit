@@ -45,7 +45,18 @@ _secrets: set[str] = set()
 # ssh://git@host becomes ssh://***@host (user names are masked too). A query
 # or fragment after a '/' is never touched; plain-text e-mail addresses have
 # no '://' and are never touched either.
-_URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]*@")
+#
+# The scheme is the whole run of scheme characters before '://' and must
+# contain a letter (what precedes the letter is kept as it is, as before).
+# The lookbehind starts a match only where such a run begins, so every run
+# is scanned once: a bare '[a-zA-Z][a-zA-Z0-9+.-]*' restarted at each letter
+# of a long run and took quadratic time ('a' * 40000 took over a second).
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?<![a-zA-Z0-9+.-])(?P<scheme>[0-9+.-]*[a-zA-Z][a-zA-Z0-9+.-]*)://(?P<userinfo>[^/\s]*)@"
+)
+
+# Introducers of string sequences (OSC, DCS, SOS, PM, APC) as 8-bit C1 controls.
+_C1_STRING_INTRODUCERS = "\x90\x98\x9d\x9e\x9f"
 
 # Terminal control in text from servers or git (see sanitize()). Alternatives
 # are tried in order at each position, so a whole sequence is matched before
@@ -57,11 +68,17 @@ _URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]*
 #          without one only the introducer is removed (by the next two
 #          alternatives) and the text after it is kept, so a server cannot
 #          hide the rest of an error message behind an unterminated sequence.
+#          ESC or another string introducer ends the string too (and then
+#          it is unterminated): the body never runs over the start of
+#          another sequence, so each character is scanned by at most one
+#          body and the expression stays linear ('\x9d' * 40000 took 6 s
+#          when every introducer rescanned the rest of the line).
 #   other  ESC intermediates final                          ESC c (reset), ESC ( B
 #   single any other C0 control except \t and \n, DEL, any other C1 control
 _CONTROL_RE = re.compile(
     r"(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]"
-    r"|(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)"
+    rf"|(?:\x1b[\]PX^_]|[{_C1_STRING_INTRODUCERS}])"
+    rf"[^\x07\x1b\x9c\n{_C1_STRING_INTRODUCERS}]*(?:\x07|\x1b\\|\x9c)"
     r"|\x1b[\x20-\x2f]*[\x30-\x7e]"
     r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
 )
@@ -111,7 +128,7 @@ def _redact_counting(text: str) -> tuple[str, int]:
     for secret in secrets:
         masked += text.count(secret)
         text = text.replace(secret, _MASK)
-    text, urls = _URL_CREDENTIALS_RE.subn(rf"\g<scheme>{_MASK}@", text)
+    text, urls = _URL_CREDENTIALS_RE.subn(rf"\g<scheme>://{_MASK}@", text)
     return text, masked + urls
 
 
