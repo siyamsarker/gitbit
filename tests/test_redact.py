@@ -592,6 +592,14 @@ class TestTruncate:
         assert truncate("abcdefghij", limit=5) == "ab\n[... 6 characters omitted ...]\nij"
 
 
+def _traced() -> bool:
+    """True while a tracer or coverage's sys.monitoring tool runs (slows Python ~5x)."""
+    monitoring = getattr(sys, "monitoring", None)
+    return sys.gettrace() is not None or (
+        monitoring is not None and monitoring.get_tool(monitoring.COVERAGE_ID) is not None
+    )
+
+
 class TestLinearTime:
     @pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
     def test_pathological_input_is_fast(self, name: str) -> None:
@@ -625,3 +633,27 @@ class TestLinearTime:
         elapsed = time.perf_counter() - start
         assert elapsed < 1.0, f"{elapsed:.2f}s"
         assert_secret_hidden(result, ATTACK)
+
+    @pytest.mark.parametrize(
+        "unit",
+        ["a" * 255 + "\x07", "a\x07", "a" * 10 + "\x07", "a" * 255 + "\x07b"],
+        ids=["long-runs", "single-chars", "short-runs", "broken-runs"],
+    )
+    def test_periodic_secret_is_linear(self, monkeypatch: pytest.MonkeyPatch, unit: str) -> None:
+        """WP-SEC2 review: a periodic secret ('a' * 256) has a proper prefix ending
+        at almost every position, so checking each one at every kept run, and
+        scanning each overlapping match back to its start, cost O(N * L).
+        1 MB of each must be cleaned in under a second (256 KiB while coverage
+        traces every line, as in test_interleaving_search_is_linear)."""
+        from gitbit import redact as redact_module
+
+        monkeypatch.setattr(redact_module, "_secrets", {})  # 'a' * 256 only for this test
+        secret = "a" * 256
+        register_secret(secret)
+        size = MB // 4 if _traced() else MB
+        text = unit * (size // len(unit))
+        start = time.perf_counter()
+        result = clean(text)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.0, f"{elapsed:.2f}s"
+        assert_secret_hidden(result, secret)

@@ -202,6 +202,28 @@ class TestTransport:
             client.current_user()
         assert_no_token(str(exc.value))
 
+    @responses.activate
+    @pytest.mark.parametrize("offset", [1, 5, 9, 15])
+    def test_error_body_is_cleaned_before_it_is_cut(
+        self, client: GitLabClient, offset: int
+    ) -> None:
+        """WP-SEC2 review: the body was cut at 500 characters and then cleaned, so
+        a secret across the cut lost its tail and only its head was shown. Now the
+        whole body is cleaned first, then cut (redact.truncate) to 500 characters."""
+        from gitbit.redact import register_secret
+        from tests.test_redact import longest_secret_run
+
+        secret = "glpat-BODYcutQ7wz-0042"
+        register_secret(secret)
+        at = 250 - offset  # the kept head ends `offset` characters into the secret
+        body = "." * at + secret + "." * 2000 + "TAIL"
+        responses.get(f"{API}/user", status=403, body=body)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        message = str(exc.value)
+        assert longest_secret_run(message, secret) < 4, message
+        assert "characters omitted ...]" in message and message.endswith("TAIL")
+
     @pytest.mark.parametrize("url", ["https://gl.exa\tmple.com", "https://[gl/"])
     def test_unparseable_base_url_is_an_api_error(self, url: str) -> None:
         """No raw urllib3/requests traceback for a URL the parsers reject."""

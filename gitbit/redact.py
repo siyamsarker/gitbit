@@ -22,7 +22,7 @@ is passed through clean() first.
                             left to show that a secret was there,
                             ' [secret redacted]' is appended.
   truncate(text)          — keep only the head and tail of cleaned text
-                            longer than MAX_UNTRUSTED_TEXT (64 KiB), where
+                            longer than MAX_UNTRUSTED_TEXT (65,536 characters), where
                             git or server output enters a message.
   RedactingFilter         — logging.Filter that applies clean() to every
                             record a handler emits, including its arguments
@@ -102,8 +102,8 @@ _MIN_FRAGMENT_LEN = 8
 _MASK = "***"
 
 # Longest untrusted text (git stderr, GitLab import errors) kept for a message:
-# truncate() keeps the first and last half of it. GitLab error bodies are cut
-# to 500 characters where they are read (gitlab_api).
+# truncate() keeps the first and last half of it. GitLab error bodies are
+# cleaned, then truncate()d to 500 characters where they are read (gitlab_api).
 MAX_UNTRUSTED_TEXT = 64 * 1024
 
 # Appended by clean() when it masked a secret but none of its '***' is left
@@ -314,8 +314,14 @@ def _interleaved_spans(
                 if state & done:
                     spans.append((_span_start(text, tokens, index, pos, secret, spans), pos))
                     state &= ~done
+            # A match may start inside this run with one of value's proper
+            # prefixes. One no longer than the run can end it, so at most
+            # end - start candidates are checked (ascending): the work is
+            # bounded by the run's length, not by the secret's.
             for count in secret.prefix_ends.get(text[end - 1], ()):
-                if text.endswith(value[:count], start, end):  # a match may start here
+                if count > end - start:
+                    break
+                if text.endswith(value[:count], start, end):
                     state |= 1 << count
     return spans
 
@@ -351,10 +357,17 @@ def _span_start(
                 state |= (state << 1) & backward.get(char, 0)
             found = start if state & done else -1
         else:
+            # Never scan below the previous span's end: a match that starts
+            # before it overlaps that span and is merged with it. Without
+            # this bound, overlapping matches of a periodic secret ('aaaa…')
+            # would each be scanned back in full (O(N * L)).
+            floor = max(start, limit)
             pos = stop
-            while not state & done and pos > start:
+            while not state & done and pos > floor:
                 pos -= 1
                 state = (state << 1) & backward.get(text[pos], 0)
+            if not state & done and floor > start:
+                return spans[-1][0]
             found = pos if state & done else -1
         if found == start:
             while index > 0 and tokens[index - 1][2] and tokens[index - 1][1] > limit:

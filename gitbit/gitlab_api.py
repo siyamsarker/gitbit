@@ -20,7 +20,9 @@ Only the endpoints the migration needs are implemented. Every request:
     guarantees the request was not processed,
   - raises GitLabAPIError with a message passed through redact.clean():
     terminal control sequences in server text (an error body) are removed
-    and secrets masked, so neither reaches the console or the log.
+    and secrets masked, so neither reaches the console or the log. An error
+    body is cleaned whole, then cut to its first and last 250 characters
+    (redact.truncate), never the other way round.
 
 Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
@@ -86,7 +88,7 @@ from urllib3.util import parse_url
 
 from .exceptions import GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file
-from .redact import clean, register_secret
+from .redact import clean, register_secret, truncate
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +101,8 @@ _VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+# Characters of an HTTP error body kept in a GitLabAPIError (head and tail).
+_ERROR_BODY_LIMIT = 500
 
 # (scheme, host, port) — two URLs with the same origin talk to the same server.
 _Origin = tuple[str, str, int]
@@ -343,8 +347,10 @@ class GitLabClient:
                     status=resp.status_code,
                 )
                 continue
-            # The body is server text: secrets masked, terminal control removed.
-            body = clean(resp.text[:500])
+            # The body is server text: secrets masked and terminal control removed
+            # from all of it first, then cut (cutting first could split a secret
+            # into pieces clean() no longer recognises).
+            body = truncate(clean(resp.text), _ERROR_BODY_LIMIT)
             raise GitLabAPIError(
                 f"{method} {path} returned HTTP {resp.status_code}: {body}",
                 status=resp.status_code,
