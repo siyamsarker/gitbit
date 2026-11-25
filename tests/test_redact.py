@@ -657,3 +657,157 @@ class TestLinearTime:
         elapsed = time.perf_counter() - start
         assert elapsed < 1.0, f"{elapsed:.2f}s"
         assert_secret_hidden(result, secret)
+
+
+def _reference_spans(text: str, secret: str) -> list[tuple[int, int]]:
+    """_interleaved_spans() with every backward scan run to its end: each match's
+    own latest start, no shortcut through the previous span (the reference)."""
+    from unittest.mock import patch
+
+    from gitbit import redact as r
+
+    full = r._span_start
+
+    def unbounded(text, tokens, index, end, secret, spans, **kw):  # type: ignore[no-untyped-def]
+        return full(text, tokens, index, end, secret, [], **kw)
+
+    with patch.object(r, "_span_start", unbounded):
+        return r._interleaved_spans(text, r._tokens(text), r._Secret.of(secret))
+
+
+def _covered(spans: list[tuple[int, int]]) -> set[int]:
+    return {i for start, end in spans for i in range(start, end)}
+
+
+# Text pieces for the fuzz: secret characters kept, alone in removed tokens
+# (CSI final bytes, OSC bodies, ESC + byte) and removed tokens without any.
+_FUZZ_PIECES = (
+    "a",
+    "b",
+    "c",
+    "\x07",
+    "\x1b[a",
+    "\x1b[b",
+    "\x1b[c",
+    "\x1b]a\x07",
+    "\x1b]ab\x07",
+    "\x1b]bc\x07",
+    "\x1bb",
+    "\x1b",
+)
+_FUZZ_SECRETS = ("aaaa", "aaaaa", "abab", "aaba", "abaab", "ababa", "abcab", "abacaba", "abcd")
+
+
+class TestOverlappingMatches:
+    """Security review of the periodic-secret bound: a backward scan that stops at
+    the previous span's end must still return a start covering the new match."""
+
+    @pytest.mark.parametrize(
+        "secret, text",
+        [
+            ("aaaa", "a\x07aaaaa"),  # periodic, overlapping, mostly one kept run
+            ("aaaa", "aaa\x07aaa\x07aaa"),  # periodic, overlapping across removed tokens
+            ("aaaa", "aaaa\x07aaaa"),  # abutting at the limit
+            ("abab", "a\x07babab"),  # self-overlapping
+            ("abab", "ab\x1b]ab\x07ab"),  # overlap through an OSC body
+            ("abcab", "a\x07bcabcab"),  # border "ab"
+            ("abcab", "ab\x07cab\x07ab\x07cab"),  # abutting, separated by a removed token
+            ("abacaba", "a\x07bacabacaba"),
+            ("abcd", "ab\x07cdab\x07cd"),  # no self-overlap: two disjoint matches
+        ],
+    )
+    def test_spans_cover_every_match(self, secret: str, text: str) -> None:
+        from gitbit import redact as r
+
+        spans = r._interleaved_spans(text, r._tokens(text), r._Secret.of(secret))
+        reference = _reference_spans(text, secret)
+        assert reference, "the text must contain the secret"
+        assert _covered(reference) <= _covered(spans), (spans, reference)
+
+    def test_shortcut_never_starts_after_the_true_start(self) -> None:
+        """Whatever the previous span says, the returned start is at or before
+        the match's own latest start (here a fake previous span starting
+        inside the match: the old code returned its start, 3, leaving 1-2
+        unmasked)."""
+        from gitbit import redact as r
+
+        text, secret = "aaaaa", r._Secret.of("aaaa")
+        tokens = r._tokens(text)
+        start = r._span_start(text, tokens, 0, 5, secret, [(3, 4)], epoch=0)
+        assert start <= 1
+
+    def test_seeded_fuzz_spans_cover_every_match(self) -> None:
+        from gitbit import redact as r
+
+        rng = random.Random(20261125)
+        cases = 0
+        for _ in range(4000):
+            secret = rng.choice(_FUZZ_SECRETS)
+            text = "".join(rng.choice(_FUZZ_PIECES) for _ in range(rng.randint(1, 30)))
+            spans = r._interleaved_spans(text, r._tokens(text), r._Secret.of(secret))
+            reference = _reference_spans(text, secret)
+            assert _covered(reference) <= _covered(spans), (secret, text)
+            cases += bool(reference)
+        assert cases > 500  # most cases really contain the secret
+
+    def test_seeded_fuzz_shortcut_bound(self) -> None:
+        """With an arbitrary previous span ending inside the match and any valid
+        epoch, the returned span and the previous one together cover the match
+        (its own latest start, removed tokens before it included)."""
+        from gitbit import redact as r
+
+        rng = random.Random(7)
+        checked = 0
+        for _ in range(3000):
+            value = rng.choice(_FUZZ_SECRETS)
+            secret = r._Secret.of(value)
+            text = "".join(rng.choice(_FUZZ_PIECES) for _ in range(rng.randint(1, 30)))
+            tokens = r._tokens(text)
+            for start, end in _reference_spans(text, value):
+                index = next(i for i, t in enumerate(tokens) if t[0] < end <= t[1])
+                # A previous span as _interleaved_spans() makes them: it ends after a
+                # removed token or at a kept character, starts at a kept character
+                # or a token start, with the removed tokens before that taken.
+                ends = [b for a, b, gone in tokens if gone] + [
+                    p for a, b, gone in tokens if not gone for p in range(a + 1, b + 1)
+                ]
+                limit = rng.choice([p for p in ends if start <= p <= end])
+                starts = [a for a, b, gone in tokens if gone] + [
+                    p for a, b, gone in tokens if not gone for p in range(a, b)
+                ]
+                first = r._token_start(tokens, rng.choice([p for p in starts if p < limit]))
+                fake = [(first, limit)]
+                epoch = rng.randint(0, start)  # any lower bound the forward scan may hold
+                got = r._span_start(text, tokens, index, end, secret, fake, epoch=epoch)
+                covered = set(range(got, end)) | set(range(*fake[0]))
+                assert set(range(start, end)) <= covered, (
+                    value,
+                    text,
+                    start,
+                    end,
+                    fake,
+                    epoch,
+                    got,
+                )
+                checked += 1
+        assert checked > 500
+
+    @pytest.mark.parametrize("seed", range(3))
+    def test_seeded_fuzz_no_secret_run_survives_clean(
+        self, monkeypatch: pytest.MonkeyPatch, seed: int
+    ) -> None:
+        from gitbit import redact as r
+
+        rng = random.Random(seed)
+        for _ in range(400):
+            monkeypatch.setattr(r, "_secrets", {})
+            secret = "".join(rng.choice("abc") for _ in range(rng.randint(8, 24)))
+            if rng.random() < 0.3:
+                secret = (secret[: rng.randint(1, 3)] * 24)[: len(secret)]  # periodic
+            register_secret(secret)
+            pieces = [secret[i : i + rng.randint(1, 4)] for i in range(0, len(secret), 3)]
+            noise = list(_FUZZ_PIECES) + pieces
+            text = "".join(rng.choice(noise) for _ in range(rng.randint(5, 60)))
+            text += "".join(c + rng.choice(("", "\x07", "\x1b[")) for c in secret)
+            result = clean(text)
+            assert longest_secret_run(result, secret) < fragment_len(secret), (secret, text)

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 import requests
@@ -223,6 +223,95 @@ class TestTransport:
         message = str(exc.value)
         assert longest_secret_run(message, secret) < 4, message
         assert "characters omitted ...]" in message and message.endswith("TAIL")
+
+    @responses.activate
+    @pytest.mark.parametrize("method", ["GET", "POST"])
+    def test_huge_error_body_is_read_only_up_to_the_cap(
+        self, client: GitLabClient, method: str
+    ) -> None:
+        """Security review: the whole error body was read and cleaned. Only the
+        first _ERROR_BODY_READ bytes are read now (then cleaned whole, then cut)."""
+        import io
+        import time
+
+        from gitbit.gitlab_api import _ERROR_BODY_READ
+
+        class Endless(io.RawIOBase):
+            """50 MB of 'x' that counts how much of it was read."""
+
+            size, sent = 50 * 1024 * 1024, 0
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                n = min(len(buffer), self.size - self.sent)
+                buffer[:n] = b"x" * n
+                self.sent += n
+                return n
+
+        raw = Endless()
+        url = f"{API}/user" if method == "GET" else f"{API}/projects/1/export"
+        responses.add(method, url, status=400, body=io.BufferedReader(raw))
+        start = time.perf_counter()
+        with pytest.raises(GitLabAPIError, match="HTTP 400") as exc:
+            if method == "GET":
+                client.current_user()
+            else:
+                client.schedule_export(1)
+        assert time.perf_counter() - start < 1.0
+        assert raw.sent <= _ERROR_BODY_READ + 256 * 1024, raw.sent
+        assert "characters omitted ...]" in str(exc.value)
+
+    @responses.activate
+    @pytest.mark.parametrize("offset", [1, 5, 9, 15])
+    def test_secret_across_the_tail_cut_of_an_error_body_is_masked(
+        self, client: GitLabClient, offset: int
+    ) -> None:
+        from gitbit.redact import register_secret
+        from tests.test_redact import longest_secret_run
+
+        secret = "glpat-TAILcutQ7wz-0042"
+        register_secret(secret)
+        # The kept tail (last 250 characters) starts `offset` characters before
+        # the secret ends.
+        body = "HEAD" + "." * 2000 + secret + "." * (250 - offset)
+        responses.get(f"{API}/user", status=403, body=body)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert longest_secret_run(str(exc.value), secret) < 4, str(exc.value)
+
+    @responses.activate
+    def test_error_body_that_breaks_off_is_still_an_api_error(self, client: GitLabClient) -> None:
+        import io
+
+        class Broken(io.RawIOBase):
+            done = False
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                if self.done:
+                    raise OSError("connection reset")
+                self.done = True
+                buffer[:12] = b"partial body"
+                return 12
+
+        responses.post(f"{API}/projects/1/export", status=400, body=io.BufferedReader(Broken(), 12))
+        with pytest.raises(GitLabAPIError, match="returned HTTP 400"):
+            client.schedule_export(1)
+
+    @responses.activate
+    def test_error_body_in_an_unknown_charset_is_decoded_safely(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/user",
+            status=403,
+            body=b"denied \xff\xfe",
+            content_type="text/plain; charset=no-such-codec",
+        )
+        with pytest.raises(GitLabAPIError, match="HTTP 403: denied"):
+            client.current_user()
 
     @pytest.mark.parametrize("url", ["https://gl.exa\tmple.com", "https://[gl/"])
     def test_unparseable_base_url_is_an_api_error(self, url: str) -> None:

@@ -21,8 +21,9 @@ Only the endpoints the migration needs are implemented. Every request:
   - raises GitLabAPIError with a message passed through redact.clean():
     terminal control sequences in server text (an error body) are removed
     and secrets masked, so neither reaches the console or the log. An error
-    body is cleaned whole, then cut to its first and last 250 characters
-    (redact.truncate), never the other way round.
+    body is read only up to 1 MiB (requests are streamed, so the rest never
+    arrives), cleaned whole, then cut to its first and last 250 characters
+    (redact.truncate) — never cut before it is cleaned.
 
 Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
@@ -103,6 +104,10 @@ _MAX_REDIRECTS = 5
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Characters of an HTTP error body kept in a GitLabAPIError (head and tail).
 _ERROR_BODY_LIMIT = 500
+# Bytes of an HTTP error body read at most: a server can send any amount, and
+# redact.clean() is linear-time (1 MiB in well under a second).
+_ERROR_BODY_READ = 1024 * 1024
+_ERROR_BODY_CHUNK = 16 * 1024
 
 # (scheme, host, port) — two URLs with the same origin talk to the same server.
 _Origin = tuple[str, str, int]
@@ -207,6 +212,30 @@ def _required(resp: Optional[requests.Response], label: str) -> requests.Respons
     if resp is None:
         raise GitLabAPIError(f"{label}: no response (internal error)")
     return resp
+
+
+def _error_text(resp: requests.Response) -> str:
+    """The first _ERROR_BODY_READ bytes of a streamed error response, decoded.
+
+    The rest is never read; the connection is closed. Undecodable bytes (or
+    an unknown charset) are replaced, never raised; a body that breaks off
+    yields what arrived.
+    """
+    data = bytearray()
+    try:
+        for chunk in resp.iter_content(chunk_size=_ERROR_BODY_CHUNK):
+            data += chunk
+            if len(data) >= _ERROR_BODY_READ:
+                break
+    except requests.RequestException:
+        pass  # show what arrived
+    finally:
+        resp.close()
+    raw = bytes(data[:_ERROR_BODY_READ])
+    try:
+        return raw.decode(resp.encoding or "utf-8", errors="replace")
+    except LookupError:  # the server named a charset Python does not know
+        return raw.decode("utf-8", errors="replace")
 
 
 def _origin_str(origin: _Origin) -> str:
@@ -316,6 +345,9 @@ class GitLabClient:
             if body_factory is not None:
                 data, headers = body_factory()
             try:
+                # Always streamed, so an error body is never read whole (see
+                # _error_text); a successful body is read here unless the
+                # caller streams it, so read errors are retried as before.
                 resp = self._send(
                     method,
                     url,
@@ -323,9 +355,11 @@ class GitLabClient:
                     params=params,
                     data=data,
                     headers=headers,
-                    stream=stream,
+                    stream=True,
                     body_factory=body_factory,
                 )
+                if resp.status_code in ok and not stream:
+                    resp.content  # noqa: B018 # read the body now
             except requests.RequestException as e:
                 if idempotent and attempt < _MAX_ATTEMPTS:
                     self._backoff(attempt, None, f"{method} {path}: {e}")
@@ -335,11 +369,13 @@ class GitLabClient:
             if resp.status_code in ok:
                 return resp
             if resp.status_code == 404 and allow_404:
+                resp.close()
                 return None
             retryable = resp.status_code == 429 or (
                 idempotent and resp.status_code in _RETRY_STATUSES
             )
             if retryable and attempt < _MAX_ATTEMPTS:
+                resp.close()
                 self._backoff(
                     attempt,
                     resp.headers.get("Retry-After"),
@@ -347,10 +383,11 @@ class GitLabClient:
                     status=resp.status_code,
                 )
                 continue
-            # The body is server text: secrets masked and terminal control removed
-            # from all of it first, then cut (cutting first could split a secret
-            # into pieces clean() no longer recognises).
-            body = truncate(clean(resp.text), _ERROR_BODY_LIMIT)
+            # The body is server text: at most _ERROR_BODY_READ bytes are read,
+            # secrets masked and terminal control removed from all of that, and
+            # only then cut (cutting first could split a secret into pieces
+            # clean() no longer recognises).
+            body = truncate(clean(_error_text(resp)), _ERROR_BODY_LIMIT)
             raise GitLabAPIError(
                 f"{method} {path} returned HTTP {resp.status_code}: {body}",
                 status=resp.status_code,
