@@ -1317,28 +1317,39 @@ class TestInterruption:
 
 
 class TestAdversarialPagination:
-    """Review: paginate followed X-Next-Page forever (empty pages, repeated page
-    numbers) and a junk header raised ValueError."""
+    """Review: paginate followed X-Next-Page forever, and later ended silently on
+    anomalies — a truncated list can make a verify comparison pass. Only a page
+    without X-Next-Page ends a list; every anomaly is a (non-retried) error that
+    names the endpoint path, never a URL or query."""
 
     @responses.activate
-    def test_empty_page_ends_the_list(self, client: GitLabClient) -> None:
+    def test_last_page_without_next_page_ends_the_list(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": "2"})
+        responses.get(f"{API}/users", json=[], headers={"X-Next-Page": ""})
+        assert list(client.paginate("/users")) == [{"id": 1}]
+
+    @responses.activate
+    def test_empty_page_announcing_more_is_an_error(self, client: GitLabClient) -> None:
         responses.get(f"{API}/users", json=[], headers={"X-Next-Page": "2"})
-        assert list(client.paginate("/users")) == []
-        assert len(responses.calls) == 1
+        with pytest.raises(GitLabAPIError, match="GET /users: empty page 1") as exc:
+            list(client.paginate("/users"))
+        assert "per_page" not in str(exc.value) and len(responses.calls) == 1
 
     @responses.activate
     @pytest.mark.parametrize("next_page", ["1", "0"])
     def test_next_page_must_move_forward(self, client: GitLabClient, next_page: str) -> None:
         responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": next_page})
-        assert list(client.paginate("/users")) == [{"id": 1}]
+        with pytest.raises(GitLabAPIError, match="does not move forward"):
+            list(client.paginate("/users"))
         assert len(responses.calls) == 1
 
     @responses.activate
-    @pytest.mark.parametrize("junk", ["2a", "-3", "２", "1e3", " 4"])
+    @pytest.mark.parametrize("junk", ["2a", "-3", "\uff12", "1e3", " 4", "9" * 5000, "1234567890"])
     def test_junk_next_page_is_an_api_error(self, client: GitLabClient, junk: str) -> None:
         responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": junk})
-        with pytest.raises(GitLabAPIError, match="invalid X-Next-Page"):
+        with pytest.raises(GitLabAPIError, match="invalid X-Next-Page") as exc:
             list(client.paginate("/users"))
+        assert len(str(exc.value)) < 200
 
     @responses.activate
     def test_page_cap_is_an_api_error(self, sleeps: list) -> None:
@@ -1352,10 +1363,55 @@ class TestAdversarialPagination:
         assert len(responses.calls) == 3
 
     @responses.activate
+    def test_count_disagreeing_with_x_total_is_an_error(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Total": "5"})
+        with pytest.raises(GitLabAPIError, match="1 items listed but X-Total says 5"):
+            list(client.paginate("/users"))
+
+    @responses.activate
+    def test_matching_x_total_passes(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/users", json=[{"id": 1}], headers={"X-Total": "2", "X-Next-Page": "2"}
+        )
+        responses.get(f"{API}/users", json=[{"id": 2}], headers={"X-Total": "2"})
+        assert len(list(client.paginate("/users"))) == 2
+
+    @responses.activate
     def test_a_list_body_is_required(self, client: GitLabClient) -> None:
         responses.get(f"{API}/users", json={"not": "a list"})
         with pytest.raises(GitLabAPIError, match="not a list"):
             list(client.paginate("/users"))
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "pages",
+        [
+            [([], {"X-Next-Page": "2"})],  # empty page announcing more
+            [([{"name": "bug"}], {"X-Next-Page": "1"})],  # repeated page
+            [([{"name": "bug"}], {"X-Total": "3"})],  # truncated
+            [([{"name": "bug"}], {"X-Next-Page": "x"})],  # junk
+        ],
+        ids=["empty-with-next", "repeat", "x-total", "junk"],
+    )
+    def test_verify_never_passes_on_a_truncated_list(
+        self, client: GitLabClient, pages: list
+    ) -> None:
+        """Through verify: the destination label list is cut short by the
+        server; the comparison must not pass."""
+        from gitbit.verify import api_checks
+        from tests.fake_gitlab import FakeGitLab
+
+        src = FakeGitLab()
+        sp = src.add_project("g/a")
+        src.set(sp, "labels", [{"name": "bug"}, {"name": "feature"}, {"name": "ui"}])
+        for name in ("issues", "merge_requests", "releases", "snippets", "milestones"):
+            responses.get(f"{API}/projects/5/{name}", json=[], headers={"X-Total": "0"})
+        responses.get(f"{API}/projects/5/wikis", json=[])
+        for body, headers in pages:
+            responses.get(f"{API}/projects/5/labels", json=body, headers=headers)
+        dp = {"id": 5, "name": "a", "default_branch": "main", "description": ""}
+        with pytest.raises(GitLabAPIError):
+            api_checks(src, client, sp, dp)  # type: ignore[arg-type]
 
     def test_client_for_passes_the_page_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TOK", "glpat-client-for")

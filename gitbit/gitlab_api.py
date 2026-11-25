@@ -690,36 +690,49 @@ class GitLabClient:
     def paginate(self, path: str, params: Optional[dict[str, Any]] = None) -> Iterator[Any]:
         """Yield every item of a paginated list endpoint (offset pagination).
 
-        Bounded whatever the server sends: an empty page ends the list, so
-        does an X-Next-Page that does not move forward, and more than
-        max_pages pages is an error (as is a non-numeric X-Next-Page or a
-        body that is not a list).
-
-        Raises:
-            GitLabAPIError: On a request error, a junk X-Next-Page, a body
-                            that is not a list, or more than max_pages pages.
+        Fail-closed whatever the server sends: only a page without an
+        X-Next-Page header ends the list. An empty page that announces more,
+        an X-Next-Page that does not move forward or is not a plain number of
+        at most 9 digits, a body that is not a list, more than max_pages
+        pages, or — when the list was read to its end — a count that
+        disagrees with X-Total all raise GitLabAPIError (not retried; the
+        message names the endpoint path, never a URL or query). A truncated
+        list can therefore never make a comparison pass.
         """
         query = dict(params or {}, per_page=100, page=1)
+        listed = 0
+        total: Optional[int] = None
         for _ in range(self._max_pages):
+            page = query["page"]
             resp = self._request("GET", path, params=query)
             resp = _required(resp, f"GET {path}")
             items = resp.json()
             if not isinstance(items, list):
                 raise GitLabAPIError(f"GET {path}: the response is not a list")
-            if not items:
-                return
-            yield from items
-            next_page = resp.headers.get("X-Next-Page", "")
-            if not next_page:
-                return
-            if not (next_page.isascii() and next_page.isdigit()):
+            header = resp.headers.get("X-Next-Page", "")
+            if header and not (header.isascii() and header.isdigit() and len(header) <= 9):
+                raise GitLabAPIError(f"GET {path}: invalid X-Next-Page header on page {page}")
+            reported = resp.headers.get("X-Total", "")
+            if reported.isascii() and reported.isdigit() and len(reported) <= 12:
+                total = int(reported)
+            if not items and header:
                 raise GitLabAPIError(
-                    f"GET {path}: invalid X-Next-Page header {clean(next_page[:40])!r}"
+                    f"GET {path}: empty page {page} although X-Next-Page announces page {header}"
                 )
-            if int(next_page) <= query["page"]:
-                logger.warning("GET %s: X-Next-Page does not move forward; stopping", path)
+            listed += len(items)
+            yield from items
+            if not header:
+                if total is not None and listed != total:
+                    raise GitLabAPIError(
+                        f"GET {path}: {listed} items listed but X-Total says {total}; the "
+                        "list changed or was cut short — run it again"
+                    )
                 return
-            query["page"] = int(next_page)
+            if int(header) <= page:
+                raise GitLabAPIError(
+                    f"GET {path}: X-Next-Page {header} does not move forward from page {page}"
+                )
+            query["page"] = int(header)
         raise GitLabAPIError(
             f"GET {path}: more than {self._max_pages} pages (api_max_pages); refusing to "
             "page on — raise api_max_pages in migrate.json if the list is really that long"
