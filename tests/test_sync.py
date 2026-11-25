@@ -595,3 +595,68 @@ class TestRunParallelFailFast:
         assert len(results) == 3
         skipped = [r for r in results if "skipped" in r.message]
         assert len(skipped) == 0  # no skips when fail_fast=False
+
+
+class TestRunParallelInterrupted:
+    """Lab: with --parallel 1, Ctrl-C during project 1 still ran project 1 AND the
+    queued project 2 to the end. After cancel.request() nothing new starts."""
+
+    def test_nothing_starts_after_an_interruption(self, tmp_path: Path) -> None:
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        started: list[str] = []
+
+        def op(repo, mirrors_dir, *, timeout=300, dry_run=False):
+            started.append(repo.name)
+            cancel.request(signal.SIGINT)  # Ctrl-C while the first repo runs
+            try:
+                cancel.check("during the test step")
+            except OperationCancelled as e:
+                return RepoResult(repo.name, False, str(e), interrupted=True)
+            return RepoResult(repo.name, True, "ok")  # pragma: no cover
+
+        repos = [_make_repo(n) for n in ("RepoA", "RepoB", "RepoC")]
+        results = run_parallel(op, repos, str(tmp_path), workers=1, timeout=60, dry_run=False)
+        assert started == ["RepoA"]
+        assert [r.name for r in results] == ["RepoA", "RepoB", "RepoC"]
+        assert all(r.interrupted and not r.success for r in results)
+        assert results[1].message == "interrupted (SIGINT) before it started"
+
+    def test_workers_limit_what_is_in_flight(self, tmp_path: Path) -> None:
+        import threading
+
+        running, peak = [0], [0]
+        lock = threading.Lock()
+
+        def op(repo, mirrors_dir, *, timeout=300, dry_run=False):
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            import time as _t
+
+            _t.sleep(0.02)
+            with lock:
+                running[0] -= 1
+            return RepoResult(repo.name, True, "ok")
+
+        repos = [_make_repo(f"Repo{i}") for i in range(8)]
+        results = run_parallel(op, repos, str(tmp_path), workers=3, timeout=60, dry_run=False)
+        assert len(results) == 8 and all(r.success for r in results) and peak[0] <= 3
+
+    def test_interrupted_git_step_marks_the_result(self, tmp_path: Path, mocker) -> None:
+        from gitbit.exceptions import OperationCancelled
+
+        mocker.patch(
+            "gitbit.sync.git_ops.clone_mirror", side_effect=OperationCancelled("interrupted")
+        )
+        result = import_repo(_make_repo("RepoA"), str(tmp_path), timeout=60, dry_run=False)
+        assert not result.success and result.interrupted
+        (tmp_path / "RepoA").mkdir()
+        mocker.patch(
+            "gitbit.sync.git_ops.push_mirror", side_effect=OperationCancelled("interrupted")
+        )
+        result = export_repo(_make_repo("RepoA"), str(tmp_path), timeout=60, dry_run=False)
+        assert not result.success and result.interrupted

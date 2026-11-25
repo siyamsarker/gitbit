@@ -49,7 +49,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from pydantic import ValidationError
 
-from . import git_ops
+from . import cancel, git_ops
 from .archive import check_archive
 from .auth import build_auth_env, child_env, safe_url
 from .config import (
@@ -109,7 +109,7 @@ class MigrationContext:
     src_version: Version
     dst_version: Version
     force_overwrite: bool = False
-    sleep: Callable[[float], None] = time.sleep
+    sleep: Callable[[float], None] = cancel.sleep  # stops at Ctrl-C / SIGTERM
     clock: Callable[[], float] = time.monotonic
     # The config file as the user named it, for the exact commands in messages.
     config_path: str = "migrate.json"
@@ -283,6 +283,7 @@ def _wait(
     start = ctx.clock()
     interval = ctx.cfg.global_config.poll_interval
     while True:
+        cancel.check(f"while waiting for the {label}")
         status = poll()
         elapsed = ctx.clock() - start
         reason = failed(status, elapsed)
@@ -822,6 +823,12 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str) -> str:
     command = _command(ctx, "--retry-failed")
     if not journal.imported:
         return f"; to retry: {command}"
+    if journal.status == "interrupted" and stage == "import" and not journal.done("import"):
+        return (
+            f"; to resume: {command} - it waits for the import GitLab is still running (or "
+            "imports again if it failed). The destination is gitbit's own import (journal), "
+            "so --force-overwrite is not needed"
+        )
     if stage == "freeze":
         what = "it exports and imports the project again (the source changed)"
     elif journal.done("import"):
@@ -898,6 +905,7 @@ def migrate_project(
         journal.status, journal.failed_stage, journal.error = "running", None, None
 
         stage = "snapshot"
+        cancel.check()
         before = snapshot(ctx, project)
         if journal.snapshot != asdict(before):
             journal.restart()  # new or changed source: export again
@@ -908,6 +916,7 @@ def migrate_project(
 
         if start == "export":
             stage = "export"
+            cancel.check("before the export")
             logger.info("[%s] Exporting from source", name)
             archive, scheduled_at = export_project(ctx, project, int(plan.source["id"]))
             check_export(archive, before, scheduled_at)
@@ -916,6 +925,7 @@ def migrate_project(
             _save(ctx, journal)
         if start in ("export", "import"):
             stage = "import"
+            cancel.check("before the import")
             logger.info("[%s] Importing into destination (%s)", name, action)
             dest = import_project(ctx, project, plan, str(journal.archive), journal)
         journal.record_import(dest)
@@ -923,12 +933,14 @@ def migrate_project(
         _save(ctx, journal)
 
         stage = "parity"
+        cancel.check("before the git parity step")
         logger.info("[%s] Git parity sync", name)
         parity_sync(ctx, project, before)
         journal.complete("parity")
         _save(ctx, journal)
 
         stage = "verify"
+        cancel.check("before verification")
         logger.info("[%s] Verifying", name)
         report = verify_project(ctx, project, dest=dest, dest_precreated=journal.dest_precreated)
         write_report([report], ctx.path("reports", f"{name}.json"))
@@ -938,6 +950,7 @@ def migrate_project(
         _save(ctx, journal)
 
         stage = "freeze"
+        cancel.check("before the freeze check")
         freeze_check(before, snapshot(ctx, project))
         journal.complete("freeze")
         journal.status = "succeeded"

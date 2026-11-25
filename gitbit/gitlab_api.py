@@ -94,6 +94,7 @@ import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from urllib3.util import parse_url
 
+from . import cancel
 from .exceptions import GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file
 from .redact import clean, register_secret, truncate
@@ -220,6 +221,24 @@ def _required(resp: Optional[requests.Response], label: str) -> requests.Respons
     if resp is None:
         raise GitLabAPIError(f"{label}: no response (internal error)")
     return resp
+
+
+class _CancellableReader:
+    """A binary file whose read() stops the upload at Ctrl-C / SIGTERM (cancel.py).
+
+    The interruption surfaces from inside requests as OperationCancelled, so
+    an archive upload stops at the next chunk instead of running to the end.
+    """
+
+    def __init__(self, fh: Any) -> None:
+        self._fh = fh
+
+    def read(self, size: int = -1) -> bytes:
+        cancel.check("during the archive upload")
+        return bytes(self._fh.read(size))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fh, name)
 
 
 def _error_text(resp: requests.Response) -> str:
@@ -818,6 +837,7 @@ class GitLabClient:
             try:
                 with fh:
                     for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK):
+                        cancel.check("during the export download")
                         fh.write(chunk)
                         written += len(chunk)
             except (OSError, requests.RequestException) as e:
@@ -868,7 +888,7 @@ class GitLabClient:
         opened: list[Any] = []
 
         def body() -> tuple[Any, dict[str, str]]:
-            fh = open(archive, "rb")
+            fh = _CancellableReader(open(archive, "rb"))
             opened.append(fh)
             fields: dict[str, Any] = {ns_field: namespace, "path": path}
             if name is not None:

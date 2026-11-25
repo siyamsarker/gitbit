@@ -8,9 +8,16 @@ and reliability invariants that must hold for every git operation.
 Security guarantees
 -------------------
   shell=False always
-      Every subprocess.run() call receives a list of arguments, never a string
-      with shell=True. This prevents shell injection attacks even if a URL or
+      Every git child receives a list of arguments, never a string with
+      shell=True. This prevents shell injection attacks even if a URL or
       path contains shell metacharacters.
+
+  Interruptible, no orphans
+      Every git child runs in its own session (_execute via cancel.spawn), so
+      Ctrl-C / SIGTERM is handled by gitbit (cancel.py): the child's whole
+      process group gets SIGTERM, then SIGKILL after a grace period, and the
+      command raises OperationCancelled (never retried). A timeout kills the
+      whole group too.
 
   No credentials in URLs
       Tokens are supplied through an env-scoped credential helper (auth.py),
@@ -156,6 +163,7 @@ from tenacity import (
     wait_random,
 )
 
+from . import cancel
 from .auth import add_git_config, forced_git_config, redirect_policy
 from .config import DEFAULT_EXCLUDED_REFS
 from .exceptions import (
@@ -163,6 +171,7 @@ from .exceptions import (
     DiskSpaceError,
     GitOperationError,
     GitUrlRewriteError,
+    OperationCancelled,
     PrerequisiteError,
     RemoteNotFoundError,
     RemoteRejectedError,
@@ -316,6 +325,48 @@ def _stderr_text(result: subprocess.CompletedProcess[str]) -> str:
     return truncate(clean(result.stderr.strip()))
 
 
+def _execute(
+    cmd: list[str],
+    *,
+    cwd: str | None,
+    env: dict[str, str] | None,
+    stdin: int,
+    capture_output: bool,
+    text: bool,
+    errors: str,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run() for git, with the child in its own session (cancel.spawn).
+
+    Same arguments and result as subprocess.run(). The child (and every
+    process it starts: git-remote-https, ssh, upload-pack, git-lfs, ...) is a
+    process group of its own, so cancel.request() can stop the whole group
+    on Ctrl-C / SIGTERM, and a timeout or any exception here kills the whole
+    group, not only git itself.
+
+    Raises:
+        OperationCancelled:        An interruption was requested before the start.
+        subprocess.TimeoutExpired: The command ran longer than `timeout`.
+        FileNotFoundError:         The executable does not exist.
+    """
+    pipe = subprocess.PIPE if capture_output else None
+    process = cancel.spawn(
+        cmd, cwd=cwd, env=env, stdin=stdin, stdout=pipe, stderr=pipe, text=text, errors=errors
+    )
+    try:
+        if cancel.requested():  # requested while it was starting
+            cancel.kill_group(process)
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:  # timeout, KeyboardInterrupt (commands without handlers), ...
+            cancel.kill_group(process)
+            process.communicate()
+            raise
+    finally:
+        cancel.release(process)
+    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
 def _run_command(
     cmd: list[str],
     *,
@@ -379,7 +430,7 @@ def _run_command(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     try:
-        result = subprocess.run(  # nosec B603 # argv list, never a shell; config values after --
+        result = _execute(
             cmd,
             cwd=cwd,
             env=env,
@@ -393,6 +444,9 @@ def _run_command(
         raise GitOperationError(f"Command timed out after {timeout}s: {display}") from e
     except FileNotFoundError as e:
         raise GitOperationError(f"Executable not found: {cmd[0]}") from e
+    if result.returncode != 0 and cancel.requested():
+        # Stopped by the interruption (cancel.request() signals its group).
+        raise OperationCancelled(f"interrupted ({cancel.signal_name()}): {display}")
 
     if result.returncode != 0 and check:
         # Classify on all of stderr (a pattern may be in the part the message

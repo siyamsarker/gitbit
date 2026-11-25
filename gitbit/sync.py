@@ -48,15 +48,15 @@ from __future__ import annotations
 
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, Sequence
 
-from . import git_ops
+from . import cancel, git_ops
 from .auth import build_auth_env, child_env, safe_url
 from .config import DEFAULT_EXCLUDED_REFS, AuthConfig, RepoConfig
-from .exceptions import GitMirrorError, PrerequisiteError
+from .exceptions import GitMirrorError, OperationCancelled, PrerequisiteError
 from .fsutil import secure_mkdir
 
 logger = logging.getLogger(__name__)
@@ -305,7 +305,12 @@ def import_repo(
 
     except GitMirrorError as e:
         logger.error("[%s] Import failed: %s", repo.name, e)
-        return RepoResult(name=repo.name, success=False, message=str(e))
+        return RepoResult(
+            name=repo.name,
+            success=False,
+            message=str(e),
+            interrupted=isinstance(e, OperationCancelled),
+        )
 
 
 def export_repo(
@@ -384,7 +389,12 @@ def export_repo(
 
     except GitMirrorError as e:
         logger.error("[%s] Export failed: %s", repo.name, e)
-        return RepoResult(name=repo.name, success=False, message=str(e))
+        return RepoResult(
+            name=repo.name,
+            success=False,
+            message=str(e),
+            interrupted=isinstance(e, OperationCancelled),
+        )
 
 
 def sync_repo(
@@ -454,16 +464,18 @@ def run_parallel(
     Git operations are network/disk I/O bound, so threading gives real
     concurrency even with CPython's GIL.
 
-    Results arrive in completion order (not submission order) because
-    as_completed() is used — faster repos appear in the results list first.
-    By default all repos are processed regardless of individual failures;
-    one repo's failure does not cancel or skip others.
+    Repos are submitted lazily, at most `workers` at a time, and results
+    arrive in completion order. By default all repos are processed
+    regardless of individual failures.
 
-    When fail_fast=True, processing stops after the first failure. Futures
-    that have not yet started are cancelled and appear in the result list
-    with a "skipped — fail-fast triggered" message. Already-running futures
-    are allowed to complete naturally (they cannot be interrupted mid-git)
-    and their real results are still collected and reported.
+    When fail_fast=True, no repo starts after the first failure; the ones
+    never started appear with a "skipped — fail-fast triggered" message.
+    Repos already running finish and their real results are reported.
+
+    After Ctrl-C / SIGTERM (cancel.request()) no repo starts either: the ones
+    never started get an interrupted result ("interrupted (SIGINT) before it
+    started"); the running ones stop at their next git command or stage
+    (cancel.py) and return their own interrupted result.
 
     Unexpected exceptions from futures (bugs in operation code, not git
     failures — those are captured inside import/export_repo) are caught and
@@ -487,62 +499,73 @@ def run_parallel(
                      operation call (e.g. exclude_refs for export/sync).
 
     Returns:
-        List of RepoResult, exactly one per repo, in completion order (not
-        input order). The list always has the same length as repos.
+        List of RepoResult, exactly one per repo: the started ones in
+        completion order, then the ones never started. The list always has
+        the same length as repos.
     """
     results: list[RepoResult] = []
     extra = extra_kwargs or {}
     failed_repo: str | None = None  # name of the first repo that triggered fail-fast
+    queue = iter(repos)
+    running: dict[Future[RepoResult], _Named] = {}
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        # Submit all repos immediately and keep a future→repo mapping so we can
-        # attribute results (and exceptions) to the correct repo name even after
-        # the futures complete out of order.
-        futures = {
-            pool.submit(
+
+        def start_next() -> bool:
+            """Submit the next repo unless the run is stopping; False when none was."""
+            if cancel.requested() or failed_repo is not None:
+                return False
+            repo = next(queue, None)
+            if repo is None:
+                return False
+            future = pool.submit(
                 operation, repo, mirrors_dir, timeout=timeout, dry_run=dry_run, **extra
-            ): repo
-            for repo in repos
-        }
-        for future in as_completed(futures):
-            if future.cancelled():
-                continue  # Already recorded as "skipped" when it was cancelled.
-            repo = futures[future]
-            try:
-                result = future.result()
-            except Exception as e:
-                # This branch handles unexpected programming errors that escaped
-                # the operation's own try/except. GitMirrorError subclasses are
-                # captured inside import_repo/export_repo and returned as
-                # RepoResult(success=False), so they do not reach here normally.
-                logger.error("[%s] Unexpected error: %s", repo.name, e)
-                result = RepoResult(name=repo.name, success=False, message=str(e))
+            )
+            running[future] = repo
+            return True
 
-            results.append(result)
+        # Submitted lazily, at most `workers` at a time: after Ctrl-C / SIGTERM
+        # (cancel.requested()) or a fail-fast failure nothing new starts.
+        for _ in range(workers):
+            if not start_next():
+                break
+        while running:
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                repo = running.pop(future)
+                try:
+                    result = future.result()
+                except Exception as e:
+                    # A bug in the operation (GitMirrorError subclasses are
+                    # captured inside it and returned as RepoResult).
+                    logger.error("[%s] Unexpected error: %s", repo.name, e)
+                    result = RepoResult(name=repo.name, success=False, message=str(e))
+                results.append(result)
+                if fail_fast and not result.success and failed_repo is None:
+                    failed_repo = result.name
+                    logger.warning(
+                        "Fail-fast triggered by [%s] — cancelling remaining repos.", failed_repo
+                    )
+                start_next()
 
-            if fail_fast and not result.success and failed_repo is None:
-                # First failure while fail-fast is active: cancel all pending
-                # futures (those not yet picked up by a worker thread) and add
-                # a "skipped" result for each one. Futures already running
-                # cannot be cancelled — the loop keeps going so their real
-                # results are still recorded.
-                failed_repo = result.name
-                logger.warning(
-                    "Fail-fast triggered by [%s] — cancelling remaining repos.",
-                    failed_repo,
+    for repo in queue:  # never started
+        if cancel.requested():
+            results.append(
+                RepoResult(
+                    name=repo.name,
+                    success=False,
+                    message=f"interrupted ({cancel.signal_name()}) before it started",
+                    interrupted=True,
                 )
-                for pending_future, pending_repo in futures.items():
-                    if pending_future.cancel():
-                        # cancel() returns True only when the future had not
-                        # yet started — exactly the ones we want to skip.
-                        results.append(
-                            RepoResult(
-                                name=pending_repo.name,
-                                success=False,
-                                message=f"skipped — fail-fast triggered by [{failed_repo}]",
-                            )
-                        )
-
+            )
+        else:
+            results.append(
+                RepoResult(
+                    name=repo.name,
+                    success=False,
+                    message=f"skipped — fail-fast triggered by [{failed_repo}]",
+                )
+            )
     return results
 
 

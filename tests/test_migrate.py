@@ -1302,3 +1302,107 @@ class TestJournalAndRetry:
         ]
         assert world.run().success
         assert world.src.calls.count("download") == 2
+
+
+class TestInterruption:
+    """Ctrl-C / SIGTERM (cancel.request()) stops a project at the next stage or poll."""
+
+    def _journal(self, world: World) -> dict:
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        return json.loads(path.read_text())
+
+    def test_interrupted_during_export_polling(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        polls = {"n": 0}
+        original = world.src.export_status
+
+        def export_status(project_id: int) -> str:
+            polls["n"] += 1
+            if polls["n"] == 2:
+                cancel.request(signal.SIGINT)
+            return original(project_id) if polls["n"] == 1 else "started"
+
+        world.src.export_status = export_status  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and result.interrupted
+        assert "interrupted (SIGINT) while waiting for the export of g/app" in result.message
+        assert polls["n"] == 2 and "download" not in world.src.calls
+        assert world.dst.calls == []
+        data = self._journal(world)
+        assert data["status"] == "interrupted" and data["failed_stage"] == "export"
+
+    def test_interrupted_while_gitlab_imports_says_how_to_resume(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        def import_status(project_id: int) -> dict:
+            cancel.request(signal.SIGTERM)
+            return {"import_status": "started"}
+
+        world.dst.import_status = import_status  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and result.interrupted
+        assert "to resume: gitbit migrate -c migrate.json --retry-failed - it waits for" in (
+            result.message
+        )
+        data = self._journal(world)
+        assert data["status"] == "interrupted" and "import_started" in data["stages"]
+        # The resume waits for GitLab's import instead of importing again.
+        cancel.reset()
+        world.dst.import_status = lambda pid: {"import_status": "finished"}  # type: ignore
+        assert world.run().success
+        assert world.dst.calls == ["import"]
+
+    @pytest.mark.parametrize("stage", ["parity", "verify", "freeze"])
+    def test_stage_boundaries_check_for_an_interruption(self, world: World, stage: str) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        hooks = {
+            "parity": "gitbit.migrate.import_project",
+            "verify": "gitbit.migrate.parity_sync",
+            "freeze": "gitbit.migrate.write_report",
+        }
+        import importlib
+
+        module_name, attr = hooks[stage].rsplit(".", 1)
+        module = importlib.import_module(module_name)
+        real = getattr(module, attr)
+
+        def then_interrupt(*a: Any, **k: Any) -> Any:
+            value = real(*a, **k)
+            cancel.request(signal.SIGINT)
+            return value
+
+        setattr(module, attr, then_interrupt)
+        try:
+            result = world.run()
+        finally:
+            setattr(module, attr, real)
+        assert result.interrupted and self._journal(world)["failed_stage"] == stage
+
+    def test_interrupted_before_anything_ran(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        cancel.request(signal.SIGINT)
+        result = world.run()
+        assert result.interrupted and world.src.calls == []
+        assert self._journal(world)["failed_stage"] == "snapshot"
+
+    def test_default_sleep_stops_at_an_interruption(self) -> None:
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        assert MigrationContext.__dataclass_fields__["sleep"].default is cancel.sleep
+        cancel.request(signal.SIGINT)
+        with pytest.raises(OperationCancelled):
+            cancel.sleep(30)

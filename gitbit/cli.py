@@ -59,6 +59,10 @@ Architecture notes
   Exit codes:
     0 — all repos succeeded (or no errors found for validate).
     1 — one or more repos failed, config is invalid, or errors were found.
+    130 / 143 — sync-all, import-all, export-all or migrate was interrupted by
+          SIGINT (Ctrl-C) / SIGTERM: no new repo or project started, running
+          git commands were stopped (cancel.py), and the results so far were
+          saved, with the interrupted ones recorded as 'interrupted'.
 """
 
 from __future__ import annotations
@@ -81,7 +85,7 @@ from typing import Any, Callable, Protocol, TypeVar, cast
 import click
 from pydantic import ValidationError
 
-from . import __version__, git_ops
+from . import __version__, cancel, git_ops
 from .config import (
     Config,
     MigrationConfig,
@@ -672,8 +676,35 @@ def _run_batch(
         _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
+    _exit_if_interrupted(f"gitbit {command} -c {shlex.quote(config_path)} --retry-failed")
     if any(not r.success for r in results):
         sys.exit(1)
+
+
+def _run_interruptible(run: Callable[[], list[RepoResult]]) -> list[RepoResult]:
+    """Run a batch with SIGINT / SIGTERM routed to cancel.request() (see cancel.py).
+
+    The handlers are installed only around the batch, in the main thread:
+    Ctrl-C before it (e.g. at the confirmation prompt) still aborts as usual.
+    """
+    cancel.reset()
+    restore = cancel.install_handlers()
+    try:
+        return run()
+    finally:
+        restore()
+
+
+def _exit_if_interrupted(retry_command: str) -> None:
+    """After an interrupted batch (state already saved): say so, exit 130 / 143."""
+    if cancel.requested():
+        _echo(
+            f"Interrupted ({cancel.signal_name()}): finished results were saved; the "
+            f"interrupted and never-started ones are recorded as such. Resume with: "
+            f"{retry_command}",
+            err=True,
+        )
+        sys.exit(cancel.exit_code())
 
 
 def _run_selected(
@@ -704,15 +735,17 @@ def _run_selected(
     if operation is not import_repo:
         extra["exclude_refs"] = cfg.global_config.exclude_refs
 
-    results = run_parallel(
-        operation,
-        selected,
-        cfg.global_config.mirrors_dir,
-        workers=workers,
-        timeout=secs,
-        dry_run=dry_run,
-        fail_fast=fail_fast,
-        extra_kwargs=extra,
+    results = _run_interruptible(
+        lambda: run_parallel(
+            operation,
+            selected,
+            cfg.global_config.mirrors_dir,
+            workers=workers,
+            timeout=secs,
+            dry_run=dry_run,
+            fail_fast=fail_fast,
+            extra_kwargs=extra,
+        )
     )
     print_summary(results)
     record_results(state, results, command)
@@ -1128,15 +1161,17 @@ def migrate_cmd(
                     "overwritten, and the source must be frozen",
                     abort=True,
                 )
-            results = run_parallel(
-                migrate_project,
-                selected,
-                cfg.global_config.mirrors_dir,
-                workers=parallel or cfg.global_config.parallel,
-                timeout=cfg.global_config.timeout,
-                dry_run=dry_run,
-                fail_fast=fail_fast,
-                extra_kwargs={"ctx": ctx},
+            results = _run_interruptible(
+                lambda: run_parallel(
+                    migrate_project,
+                    selected,
+                    cfg.global_config.mirrors_dir,
+                    workers=parallel or cfg.global_config.parallel,
+                    timeout=cfg.global_config.timeout,
+                    dry_run=dry_run,
+                    fail_fast=fail_fast,
+                    extra_kwargs={"ctx": ctx},
+                )
             )
             print_summary(results)
             if not dry_run:
@@ -1147,6 +1182,7 @@ def migrate_cmd(
         sys.exit(1)
     if not dry_run:
         _echo(f"Reports, journals and export archives: {work_dir}")
+    _exit_if_interrupted(f"gitbit migrate -c {shlex.quote(config_path)} --retry-failed")
     if any(not r.success for r in results):
         if not dry_run:
             _echo(

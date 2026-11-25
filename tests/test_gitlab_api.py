@@ -1249,3 +1249,68 @@ class TestNoSignedUrlInMessages:
         assert len(sleeps) == 1
         assert "https://gl.example.com:443" in caplog.text
         assert "SECRETSIG" not in caplog.text
+
+
+class TestInterruption:
+    @responses.activate
+    def test_download_stops_at_the_next_chunk(
+        self, client: GitLabClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import signal
+
+        from gitbit import cancel, gitlab_api
+        from gitbit.exceptions import OperationCancelled
+
+        monkeypatch.setattr(gitlab_api, "_DOWNLOAD_CHUNK", 4)
+        responses.get(f"{API}/projects/7/export/download", body=b"0123456789abcdef")
+        real_check = cancel.check
+        chunks = {"n": 0}
+
+        def check(where: str = "") -> None:
+            chunks["n"] += 1
+            if chunks["n"] == 2:
+                cancel.request(signal.SIGINT)
+            real_check(where)
+
+        monkeypatch.setattr(cancel, "check", check)
+        dest = tmp_path / "a.tar.gz"
+        with pytest.raises(OperationCancelled, match="during the export download"):
+            client.download_export(7, str(dest))
+        assert not dest.exists() and not (tmp_path / "a.tar.gz.part").exists()
+
+    def test_upload_reader_stops_at_an_interruption(self, tmp_path: Path) -> None:
+        import io
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+        from gitbit.gitlab_api import _CancellableReader
+
+        reader = _CancellableReader(io.BytesIO(b"archive-bytes"))
+        assert reader.read(7) == b"archive" and reader.tell() == 7
+        cancel.request(signal.SIGTERM)
+        with pytest.raises(OperationCancelled, match="during the archive upload"):
+            reader.read(4)
+
+    @responses.activate
+    def test_upload_is_not_sent_after_an_interruption(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        archive = tmp_path / "e.tar.gz"
+        archive.write_bytes(b"archive-bytes")
+        responses.post(f"{API}/projects/import", status=201, json={"id": 1})
+        cancel.request(signal.SIGINT)
+        with pytest.raises(OperationCancelled):
+            client.import_project(
+                str(archive),
+                namespace="g",
+                path="a",
+                name=None,
+                overwrite=True,
+                server_version=Version(19, 6),
+            )

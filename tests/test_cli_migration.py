@@ -219,3 +219,25 @@ class TestRetryAfterLateFailure:
         world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
         result = invoke("migrate", "-c", config, "--yes")
         assert f"gitbit migrate -c {config} --retry-failed - it" in result.output
+
+
+class TestInterruptedMigration:
+    def test_sigint_during_export_saves_state_and_exits_130(
+        self, world: World, config: str
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        def export_status(project_id: int) -> str:
+            cancel.request(signal.SIGINT)
+            return "started"
+
+        world.src.export_status = export_status  # type: ignore[method-assign]
+        result = invoke("migrate", "-c", config, "--yes")
+        assert result.exit_code == 130, result.output
+        assert "Interrupted (SIGINT)" in result.output
+        assert f"gitbit migrate -c {config} --retry-failed" in result.output
+        state = json.loads(cli.STATE_FILE.read_text())
+        assert state["repos"]["g__app"]["last_sync_status"] == "interrupted"
+        assert world.dst.calls == []
