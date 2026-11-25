@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from gitbit import migrate
+from gitbit import journal, migrate
 from gitbit.archive import ArchiveInfo
 from gitbit.config import MigrationConfig
 from gitbit.exceptions import (
@@ -1069,3 +1069,236 @@ class TestEmptySourceRepository:
         report = migrate.verify_project(world.ctx, world.project)
         wiki = next(c for c in report.checks if c.name == "wiki_refs")
         assert wiki.ok and wiki.detail == "0 refs identical"
+
+
+class TestJournalAndRetry:
+    """Lab: after a failure late in a project (verify, freeze) the message said
+    'run gitbit migrate --retry-failed', but the rerun was refused because the
+    destination now held data. The journal records gitbit's own import, so a
+    retry resumes without --force-overwrite where that is safe."""
+
+    def _journal(self, world: World) -> dict:
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        return json.loads(path.read_text())
+
+    def test_success_is_journaled_privately(self, world: World) -> None:
+        old = os.umask(0o022)
+        try:
+            assert world.run().success
+        finally:
+            os.umask(old)
+        journal_dir = Path(world.cfg.global_config.work_dir) / "journal"
+        assert stat.S_IMODE(journal_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((journal_dir / "g__app.json").stat().st_mode) == 0o600
+        data = self._journal(world)
+        assert data["status"] == "succeeded" and data["failed_stage"] is None
+        assert data["stages"] == list(journal.STAGES)
+        dest = world.dst.project("g/app")
+        assert data["imported"] == {str(dest["id"]): dest["created_at"]}
+        assert data["archive"].endswith(".tar.gz") and len(data["archive_sha256"]) == 64
+        assert data["snapshot"]["repo_refs"] == REFS
+        assert data["dest_precreated"] is False
+
+    def test_parity_failure_retry_resumes_at_parity(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        result = world.run()
+        assert not result.success
+        assert "--retry-failed - it resumes at the git parity step" in result.message
+        assert "--force-overwrite is not needed" in result.message
+        data = self._journal(world)
+        assert data["status"] == "failed" and data["failed_stage"] == "parity"
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, True, "ok")
+        result = world.run()  # no --force-overwrite although the destination has data
+        assert result.success, result.message
+        assert world.src.calls == ["schedule", "download"]  # not exported again
+        assert world.dst.calls == ["import"]  # not imported again
+        assert self._journal(world)["status"] == "succeeded"
+
+    def test_verify_failure_retry_resumes_at_parity(self, world: World) -> None:
+        original = world.dst.import_project
+
+        def lose_a_label(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.dst.data[created["id"]]["labels"] = []
+            return created
+
+        world.dst.import_project = lose_a_label  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "verification failed" in result.message
+        assert self._journal(world)["failed_stage"] == "verify"
+        dest = world.dst.project("g/app")
+        world.dst.data[dest["id"]]["labels"] = [{"name": "bug"}]  # the cause is fixed
+        assert world.run().success
+        assert world.dst.calls == ["import"]
+
+    def test_freeze_failure_retry_exports_and_imports_again(self, world: World) -> None:
+        original = world.dst.import_project
+        pushed = {"done": False}
+
+        def push_during_import(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            if not pushed["done"]:
+                pushed["done"] = True
+                world.src_refs["refs/heads/main"] = "e" * 40
+                world.dst_refs["refs/heads/main"] = "e" * 40  # parity sync would copy it
+            return created
+
+        world.dst.import_project = push_during_import  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "source modified during migration" in result.message
+        assert "it exports and imports the project again (the source changed)" in result.message
+        world.archive.repo_refs = dict(world.src_refs)  # the new export has the new commit
+        result = world.run()
+        assert result.success, result.message
+        assert world.src.calls.count("schedule") == 2
+        assert world.dst.calls == ["import", "import"]
+        assert world.dst.imports[1]["overwrite"] is True and world.dst.imports[1]["name"] is None
+
+    def test_import_still_running_is_awaited_not_repeated(self, world: World) -> None:
+        world.dst.import_statuses = [{"import_status": "started"}]
+        world.cfg.global_config.stage_timeout = 60
+        result = world.run()
+        assert not result.success and "did not finish" in result.message
+        data = self._journal(world)
+        assert data["failed_stage"] == "import" and "import_started" in data["stages"]
+        assert "import" not in data["stages"]
+        world.dst.import_statuses = [{"import_status": "finished"}]
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import"] and world.src.calls == ["schedule", "download"]
+
+    def test_failed_import_is_retried_from_the_same_archive(self, world: World) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        assert not world.run().success
+        world.dst.import_statuses = [
+            {"import_status": "failed", "import_error": "boom"},  # the earlier import
+            {"import_status": "finished"},
+        ]
+        result = world.run()
+        assert result.success, result.message
+        assert world.src.calls == ["schedule", "download"]  # the archive is re-used
+        assert world.dst.calls == ["import", "import"]
+        assert world.dst.imports[0]["archive"] == world.dst.imports[1]["archive"]
+
+    def test_upload_failure_reuses_the_archive(self, world: World) -> None:
+        original = world.dst.import_project
+        world.dst.import_project = lambda archive, **kw: (_ for _ in ()).throw(  # type: ignore
+            GitLabAPIError("POST /projects/import failed: read timed out")
+        )
+        result = world.run()
+        assert not result.success
+        assert "--only g/app --force-overwrite" in result.message
+        assert "gitbit migrate -c migrate.json --retry-failed" in result.message
+        world.dst.import_project = original  # type: ignore[method-assign]
+        assert world.run().success
+        assert world.src.calls == ["schedule", "download"]
+
+    def test_changed_archive_is_exported_again(self, world: World) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        assert not world.run().success
+        Path(self._journal(world)["archive"]).write_bytes(b"tampered")
+        world.dst.import_statuses = [
+            {"import_status": "failed", "import_error": "boom"},
+            {"import_status": "finished"},
+        ]
+        assert world.run().success
+        assert world.src.calls.count("download") == 2
+
+    def test_archive_outside_exports_is_never_reused(self, world: World, tmp_path: Path) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        assert not world.run().success
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        data = json.loads(path.read_text())
+        outside = tmp_path / "elsewhere.tar.gz"
+        outside.write_bytes(Path(data["archive"]).read_bytes())
+        data["archive"] = str(outside)
+        path.write_text(json.dumps(data))
+        world.dst.import_statuses = [
+            {"import_status": "failed", "import_error": "boom"},
+            {"import_status": "finished"},
+        ]
+        assert world.run().success
+        assert world.src.calls.count("download") == 2
+
+    def test_destination_replaced_by_someone_else_is_refused(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        # Someone deletes gitbit's import and creates another project with data.
+        world.dst.projects.clear()
+        other = world.dst.add_project("g/app")
+        world.dst.set(other, "issues", [{}])
+        result = world.run()
+        assert not result.success
+        assert "gitbit did not import (no matching journal)" in result.message
+        assert "gitbit migrate -c migrate.json --only g/app --force-overwrite" in result.message
+        assert world.dst.calls == ["import"]
+
+    def test_same_id_with_other_created_at_is_not_gitbits(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        world.dst._find("g/app")["created_at"] = "2030-01-01T00:00:00Z"
+        result = world.run()
+        assert not result.success and "no matching journal" in result.message
+
+    def test_succeeded_migration_is_not_overwritten_again(self, world: World) -> None:
+        assert world.run().success
+        result = world.run()
+        assert not result.success
+        assert "was already migrated by gitbit" in result.message
+        assert "--only g/app --force-overwrite" in result.message
+        assert world.dst.calls == ["import"]
+
+    def test_unreadable_journal_is_ignored(self, world: World, caplog) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        path.write_text("{not json")
+        result = world.run()
+        assert not result.success and "no matching journal" in result.message
+        assert "Ignoring unreadable migration journal" in caplog.text
+
+    def test_dry_run_mentions_the_resume_and_writes_nothing(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        before = self._journal(world)
+        result = world.run(dry_run=True)
+        assert result.success and "resuming gitbit's earlier, unfinished import" in result.message
+        assert self._journal(world) == before
+
+    def test_commands_quote_the_config_path(self, world: World) -> None:
+        world.ctx.config_path = "my configs/migrate.json"
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        result = world.run()
+        assert "gitbit migrate -c 'my configs/migrate.json' --retry-failed" in result.message
+
+    def test_verify_takes_the_precreated_flag_from_the_journal(self, world: World) -> None:
+        world.dst.add_project("g/app", name="Chosen", empty_repo=True)
+        assert world.run().success
+        report = migrate.verify_project(world.ctx, world.project)  # as `gitbit verify` does
+        name = next(c for c in report.checks if c.name == "name")
+        assert not name.ok and name.severity == "warning" and report.ok
+
+    def test_journal_write_failure_fails_the_project_and_is_logged(
+        self, world: World, tmp_path: Path, caplog
+    ) -> None:
+        work = Path(world.cfg.global_config.work_dir)
+        (work / "journal").mkdir(parents=True)
+        work.chmod(0o700)
+        outside = tmp_path / "outside.json"
+        outside.write_text("{}")
+        (work / "journal" / "g__app.json").symlink_to(outside)
+        result = world.run()
+        assert not result.success and "symbolic link" in result.message
+        assert "Cannot write the migration journal" in caplog.text
+        assert outside.read_text() == "{}"
+
+    def test_deleted_archive_is_exported_again(self, world: World) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        assert not world.run().success
+        Path(self._journal(world)["archive"]).unlink()
+        world.dst.import_statuses = [
+            {"import_status": "failed", "import_error": "boom"},
+            {"import_status": "finished"},
+        ]
+        assert world.run().success
+        assert world.src.calls.count("download") == 2

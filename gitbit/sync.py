@@ -104,11 +104,14 @@ class RepoResult:
                  was caught by run_parallel).
         message: Human-readable status string. 'import ok' or 'export ok' on
                  success. The exception message (str(e)) on failure.
+        interrupted: True if the run was interrupted (SIGINT / SIGTERM) before
+                 this repo finished, or before it started.
     """
 
     name: str
     success: bool
     message: str = ""
+    interrupted: bool = False
 
 
 @dataclass

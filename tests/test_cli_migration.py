@@ -184,3 +184,38 @@ class TestVerifyCommand:
 
     def test_unknown_only(self, config: str) -> None:
         assert invoke("verify", "-c", config, "--only", "x/y").exit_code == 1
+
+
+class TestRetryAfterLateFailure:
+    """Lab: after a failure after the import, the advertised
+    'gitbit migrate --retry-failed' was refused (the destination had data)."""
+
+    def test_retry_failed_resumes_without_force_overwrite(self, world: World, config: str) -> None:
+        from gitbit.sync import RepoResult
+
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        first = invoke("migrate", "-c", config, "--yes")
+        assert first.exit_code == 1
+        assert (
+            f"Re-run the failed or interrupted projects with: gitbit migrate -c {config} "
+            "--retry-failed" in first.output
+        )
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, True, "ok")
+        second = invoke("migrate", "-c", config, "--yes", "--retry-failed")
+        assert second.exit_code == 0, second.output
+        assert "holds gitbit's own unfinished import" in second.output  # preflight: info
+        assert world.dst.calls == ["import"]
+        state = json.loads(cli.STATE_FILE.read_text())
+        assert state["repos"]["g__app"]["last_sync_status"] == "success"
+
+    def test_preflight_refuses_a_finished_migration(self, world: World, config: str) -> None:
+        assert invoke("migrate", "-c", config, "--yes").exit_code == 0
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 1 and "was already migrated by gitbit" in result.output
+
+    def test_messages_name_the_config_file_given(self, world: World, config: str) -> None:
+        from gitbit.sync import RepoResult
+
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        result = invoke("migrate", "-c", config, "--yes")
+        assert f"gitbit migrate -c {config} --retry-failed - it" in result.output

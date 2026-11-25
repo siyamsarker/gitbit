@@ -352,3 +352,23 @@ class TestGetFailedRepos:
         }
         failed = get_failed_repos(state)
         assert failed == ["C", "A", "B"]
+
+
+class TestInterrupted:
+    def test_interrupted_results_are_recorded_and_retried(self) -> None:
+        from gitbit.state import get_failed_repos, record_results
+        from gitbit.sync import RepoResult
+
+        state: dict = {"repos": {}}
+        record_results(
+            state,
+            [
+                RepoResult("a", True, "ok"),
+                RepoResult("b", False, "boom"),
+                RepoResult("c", False, "interrupted", interrupted=True),
+            ],
+            "migrate",
+        )
+        statuses = {k: v["last_sync_status"] for k, v in state["repos"].items()}
+        assert statuses == {"a": "success", "b": "failed", "c": "interrupted"}
+        assert get_failed_repos(state) == ["b", "c"]

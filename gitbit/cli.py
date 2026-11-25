@@ -67,6 +67,7 @@ import io
 import logging
 import os
 import re
+import shlex
 import sys
 import threading
 import time
@@ -1002,7 +1003,9 @@ def _load_migration(
     """Load migrate.json and connect to both servers; exit 1 on any error."""
     try:
         cfg = load_migration_config(config_path)
-        return cfg, build_context(cfg, force_overwrite=force_overwrite)
+        ctx = build_context(cfg, force_overwrite=force_overwrite, config_path=config_path)
+        ctx.config_path = config_path  # for the exact commands in messages
+        return cfg, ctx
     except GitMirrorError as e:
         _echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -1143,8 +1146,14 @@ def migrate_cmd(
         _echo(f"Error: {e}", err=True)
         sys.exit(1)
     if not dry_run:
-        _echo(f"Reports and export archives: {work_dir}")
+        _echo(f"Reports, journals and export archives: {work_dir}")
     if any(not r.success for r in results):
+        if not dry_run:
+            _echo(
+                "Re-run the failed or interrupted projects with: "
+                f"gitbit migrate -c {shlex.quote(config_path)} --retry-failed "
+                "(each project's message above says what that run will do)"
+            )
         sys.exit(1)
 
 

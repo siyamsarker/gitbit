@@ -24,6 +24,7 @@ Each subclass represents a distinct failure category with different handling:
   UnsafePathError   — A path gitbit writes to is a symlink, not owned by the
                       user, or of the wrong type. NOT retried.
   GitLabAPIError    — A GitLab REST API call failed or returned bad data.
+  OperationCancelled — The run was interrupted (SIGINT / SIGTERM). NOT retried.
   MigrationError    — A GitLab project migration step failed a safety check.
 
 Exception hierarchy:
@@ -43,6 +44,7 @@ Exception hierarchy:
     ├── LockError
     ├── UnsafePathError
     ├── GitLabAPIError
+    ├── OperationCancelled
     └── MigrationError
 """
 
@@ -242,6 +244,15 @@ class GitLabAPIError(GitMirrorError):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+class OperationCancelled(GitMirrorError):
+    """Raised when the run was interrupted (SIGINT / SIGTERM) and work must stop.
+
+    Raised between stages, while waiting, and by a git command that was
+    stopped or never started because of the interruption (see cancel.py).
+    Never retried; the project is recorded as interrupted.
+    """
 
 
 class MigrationError(GitMirrorError):

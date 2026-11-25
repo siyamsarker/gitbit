@@ -31,6 +31,7 @@ from . import git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError
+from .journal import load_journal
 from .migrate import MigrationContext, ProjectPlan, resolve
 from .redact import clean
 from .verify import not_exported_attributes
@@ -354,6 +355,37 @@ def _contributor_findings(
     return out
 
 
+def _existing_data_finding(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+) -> Finding:
+    """The destination holds data and --force-overwrite was not given.
+
+    Fine (info) when the project's journal shows it is gitbit's own,
+    unfinished import: migrate resumes it. Otherwise an error.
+    """
+    journal = load_journal(ctx.work_dir, project.name)
+    if journal is not None and journal.owns(plan.dest):
+        if journal.status != "succeeded":
+            return Finding(
+                "info",
+                project.name,
+                f"{project.target_path} holds gitbit's own unfinished import (journal: "
+                f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
+                "resumes it",
+            )
+        return Finding(
+            "error",
+            project.name,
+            f"{project.target_path} was already migrated by gitbit ({journal.updated_at}); "
+            "refusing to overwrite it",
+        )
+    return Finding(
+        "error",
+        project.name,
+        f"{project.target_path} already contains data; refusing to overwrite",
+    )
+
+
 def _project_checks(
     ctx: MigrationContext,
     project: MigrationProject,
@@ -386,13 +418,7 @@ def _project_checks(
             )
         )
     else:
-        out.append(
-            Finding(
-                "error",
-                project.name,
-                f"{project.target_path} already contains data; refusing to overwrite",
-            )
-        )
+        out.append(_existing_data_finding(ctx, project, plan))
 
     if max_import_bytes and size > max_import_bytes:
         out.append(

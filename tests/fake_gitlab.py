@@ -50,6 +50,7 @@ class FakeGitLab:
             "archived": False,
             "empty_repo": False,
             "last_activity_at": "2026-10-01T00:00:00Z",
+            "created_at": f"2026-11-25T00:{self._next_id // 60:02d}:{self._next_id % 60:02d}Z",
             "statistics": {"lfs_objects_size": 0, "storage_size": 1000},
         }
         project.update(attrs)
