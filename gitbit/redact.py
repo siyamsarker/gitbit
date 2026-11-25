@@ -17,8 +17,6 @@ is passed through clean() first.
                             (console, log, exceptions, state file, reports).
                             Sanitising first means a token a server splits
                             with escape codes is reassembled, then masked.
-                            The first pass masks with a placeholder that
-                            sanitize() cannot consume, so the '***' survives.
   RedactingFilter         — logging.Filter that applies clean() to every
                             record a handler emits, including its arguments
                             and traceback.
@@ -70,17 +68,6 @@ _CONTROL_RE = re.compile(
 # would mangle unrelated text, and no real access token is this short.
 _MIN_SECRET_LEN = 4
 
-_MASK = "***"
-
-# Placeholder for a mask during clean()'s first pass. '*' is a CSI
-# intermediate byte, so a '***' written right after an escape introducer
-# could be swallowed by sanitize() together with it ('<ESC>[***d' -> 'd').
-# U+E000 is a private-use character (category Co): no control-sequence
-# pattern matches it and sanitize() keeps it, so it survives as a marker and
-# becomes '***' afterwards. It is removed from the input first, so only
-# clean()'s own placeholders turn into masks.
-_PLACEHOLDER = "\ue000"
-
 
 def register_secret(value: str | None) -> None:
     """Remember a secret value so redact() masks it everywhere.
@@ -103,16 +90,11 @@ def redact(text: str) -> str:
         The string with each registered secret replaced by '***' and the
         userinfo of every 'scheme://userinfo@host' URL replaced by '***'.
     """
-    return _mask_secrets(text, _MASK)
-
-
-def _mask_secrets(text: str, mask: str) -> str:
-    """Replace every registered secret and URL credential in text with mask (see redact())."""
     with _lock:
         secrets = sorted(_secrets, key=len, reverse=True)
     for secret in secrets:
-        text = text.replace(secret, mask)
-    return _URL_CREDENTIALS_RE.sub(lambda m: f"{m.group('scheme')}{mask}@", text)
+        text = text.replace(secret, "***")
+    return _URL_CREDENTIALS_RE.sub(r"\g<scheme>***@", text)
 
 
 def sanitize(text: str) -> str:
@@ -136,21 +118,7 @@ def sanitize(text: str) -> str:
     Returns:
         The string with them removed.
     """
-    return _sanitize(text, keep_placeholders=False)
-
-
-def _sanitize(text: str, keep_placeholders: bool) -> str:
-    """sanitize(); with keep_placeholders, a removed sequence leaves its placeholders behind.
-
-    A secret inside a sequence that is removed as a whole (an OSC window
-    title, a DCS string) would otherwise vanish with it, and with it the
-    sign that a secret was there. The placeholder itself is never part of a
-    control sequence's syntax, so keeping it cannot leave terminal control.
-    """
-    if keep_placeholders:
-        text = _CONTROL_RE.sub(lambda m: _PLACEHOLDER * m.group().count(_PLACEHOLDER), text)
-    else:
-        text = _CONTROL_RE.sub("", text)
+    text = _CONTROL_RE.sub("", text)
     return "".join(c for c in text if not _is_invisible(c))
 
 
@@ -169,16 +137,8 @@ def clean(text: str) -> str:
     sequence's final byte, leaving a fragment the second redact() no longer
     recognises; the first redact() masks the intact token before that. Use
     this at every sink (console, log, exceptions, state file, reports).
-
-    The first pass masks with _PLACEHOLDER, not '***': '*' is a valid CSI
-    intermediate byte, so '<ESC>[***' could be consumed as one sequence and
-    the mask, the only trace that a secret was there, would be lost. The
-    placeholders become '***' after sanitize(), then the final redact()
-    masks what sanitize() reassembled.
     """
-    text = _mask_secrets(text.replace(_PLACEHOLDER, ""), _PLACEHOLDER)
-    text = _sanitize(text, keep_placeholders=True)
-    return redact(text.replace(_PLACEHOLDER, _MASK))
+    return redact(sanitize(redact(text)))
 
 
 class RedactingFilter(logging.Filter):
