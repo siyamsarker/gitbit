@@ -16,6 +16,7 @@ from gitbit.config import DEFAULT_EXCLUDED_REFS
 from gitbit.exceptions import (
     AuthError,
     DiskSpaceError,
+    GitMirrorError,
     GitOperationError,
     GitUrlRewriteError,
     PrerequisiteError,
@@ -906,6 +907,38 @@ class TestRunCommandHardening:
             _run_command(["git", "fetch", "origin"])
         assert_clean(str(exc.value))
         assert "remote: linkred\nfatal: x" in str(exc.value)
+
+    def test_huge_stderr_is_capped(self, mocker) -> None:
+        """A server can make git relay any amount of text; only head and tail are kept."""
+        from gitbit.redact import MAX_UNTRUSTED_TEXT
+
+        stderr = "remote: start\n" + "remote: spam\n" * 100_000 + "fatal: the real reason"
+        mocker.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", stderr))
+        with pytest.raises(GitOperationError) as exc:
+            _run_command(["git", "fetch", "origin"])
+        message = str(exc.value)
+        assert len(message) < MAX_UNTRUSTED_TEXT + 500
+        assert "remote: start" in message and message.endswith("fatal: the real reason")
+        assert "characters omitted ...]" in message
+
+    @pytest.mark.parametrize("failing", ["config", "grep"])
+    def test_huge_stderr_is_capped_in_lfs_checks(self, mocker, failing: str) -> None:
+        from gitbit.git_ops import check_lfsconfig, uses_lfs
+        from gitbit.redact import MAX_UNTRUSTED_TEXT
+
+        stderr = "x" * (4 * MAX_UNTRUSTED_TEXT) + " the end"
+        failed = subprocess.CompletedProcess([], 2, "", stderr)
+        if failing == "config":
+            mocker.patch("gitbit.git_ops._run_command", side_effect=[_ok(), failed])
+            with pytest.raises(GitMirrorError) as exc:
+                check_lfsconfig("/nonexistent", SRC)
+        else:
+            mocker.patch("gitbit.git_ops._run_command", side_effect=[_ok("abc commit\n"), failed])
+            with pytest.raises(GitOperationError) as exc:
+                uses_lfs("/nonexistent")
+        message = str(exc.value)
+        assert len(message) < MAX_UNTRUSTED_TEXT + 500
+        assert message.endswith(" the end") and "characters omitted ...]" in message
 
     def test_refused_transport_is_not_retried(self, mocker) -> None:
         """git's protocol allowlist never changes between attempts."""

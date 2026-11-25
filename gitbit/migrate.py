@@ -60,7 +60,7 @@ from .config import (
 from .exceptions import GitLabAPIError, GitMirrorError, GitOperationError, MigrationError
 from .fsutil import restrict_file, secure_mkdir
 from .gitlab_api import GitLabClient, Version
-from .redact import clean
+from .redact import clean, truncate
 from .sync import RepoResult, sync_repo
 from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
 
@@ -147,8 +147,9 @@ class ProjectPlan:
 
 def _server_text(value: object) -> str:
     """Text a GitLab server sent (statuses, import_error, failed_relations), made safe
-    for messages: secrets masked and terminal control sequences removed."""
-    return clean(str(value))
+    for messages: capped at redact.MAX_UNTRUSTED_TEXT, secrets masked and terminal
+    control sequences removed."""
+    return clean(truncate(str(value)))
 
 
 def _heads_and_tags(refs: dict[str, str]) -> dict[str, str]:

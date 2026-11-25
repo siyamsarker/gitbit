@@ -9,7 +9,15 @@ from typing import Callable
 
 import pytest
 
-from gitbit.redact import RedactingFilter, clean, redact, register_secret, sanitize
+from gitbit.redact import (
+    MAX_UNTRUSTED_TEXT,
+    RedactingFilter,
+    clean,
+    redact,
+    register_secret,
+    sanitize,
+    truncate,
+)
 
 
 class TestRedact:
@@ -349,6 +357,27 @@ PATHOLOGICAL: dict[str, tuple[Callable[[str], str], Callable[[], str]]] = {
     "clean: 8-bit OSC introducers": (clean, lambda: "\x9d" * MB),
     "clean: long alphanumeric run": (clean, lambda: "a" * MB),
 }
+
+
+class TestTruncate:
+    def test_text_up_to_the_limit_is_unchanged(self) -> None:
+        assert truncate("") == ""
+        assert truncate("x" * MAX_UNTRUSTED_TEXT) == "x" * MAX_UNTRUSTED_TEXT
+        assert truncate("abcdef", limit=6) == "abcdef"
+
+    def test_long_text_keeps_head_and_tail(self) -> None:
+        text = "HEAD" + "x" * (3 * MAX_UNTRUSTED_TEXT) + "TAIL"
+        result = truncate(text)
+        assert result.startswith("HEAD") and result.endswith("TAIL")
+        omitted = len(text) - MAX_UNTRUSTED_TEXT
+        assert f"\n[... {omitted} characters omitted ...]\n" in result
+        assert len(result) == MAX_UNTRUSTED_TEXT + len(
+            f"\n[... {omitted} characters omitted ...]\n"
+        )
+
+    def test_small_limit(self) -> None:
+        assert truncate("abcdefghij", limit=4) == "ab\n[... 6 characters omitted ...]\nij"
+        assert truncate("abcdefghij", limit=5) == "ab\n[... 6 characters omitted ...]\nij"
 
 
 class TestLinearTime:

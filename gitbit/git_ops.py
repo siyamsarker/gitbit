@@ -24,6 +24,8 @@ Security guarantees
       goes through redact.clean(): terminal control sequences (CSI, OSC,
       ...) and control characters are removed first, then secrets masked
       (in that order, so a token split by escape codes is still masked).
+      stderr is first cut to redact.MAX_UNTRUSTED_TEXT (head and tail kept),
+      since a server can make git relay any amount of text.
 
   No option injection
       Every URL or path that comes from configuration or a server is passed
@@ -165,7 +167,7 @@ from .exceptions import (
     UnsafeLfsConfigError,
 )
 from .fsutil import secure_mkdir
-from .redact import clean
+from .redact import clean, truncate
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +280,12 @@ def _with_retry(fn: Callable[[], _T]) -> _T:
     return Retrying(**_RETRY_POLICY)(fn)
 
 
+def _stderr_text(result: subprocess.CompletedProcess[str]) -> str:
+    """A failed command's stderr, safe for a message: capped (git relays any
+    amount of server text), terminal control removed, secrets masked."""
+    return clean(truncate(result.stderr.strip()))
+
+
 def _run_command(
     cmd: list[str],
     *,
@@ -356,7 +364,7 @@ def _run_command(
         raise GitOperationError(f"Executable not found: {cmd[0]}") from e
 
     if result.returncode != 0 and check:
-        stderr = clean(result.stderr.strip())
+        stderr = _stderr_text(result)
         stderr_lower = stderr.lower()
         detail = f"(exit {result.returncode}): {display}\nstderr: {stderr}"
         # AuthError and RemoteRejectedError are siblings of GitOperationError
@@ -756,7 +764,7 @@ def check_lfsconfig(local_dir: str, remote_url: str) -> None:
     )
     if listed.returncode != 0:
         raise UnsafeLfsConfigError(
-            f"cannot read the repository's .lfsconfig: {clean(listed.stderr.strip())}"
+            f"cannot read the repository's .lfsconfig: {_stderr_text(listed)}"
         )
     endpoints = {lfs_endpoint(remote_url), _discovery_endpoint(remote_url)}
     for entry in filter(None, listed.stdout.split("\0")):
@@ -1158,7 +1166,7 @@ def uses_lfs(local_dir: str) -> bool:
             return True
         if result.returncode != 1:  # 1 = no match; anything else is an error
             raise GitOperationError(
-                f"git grep failed (exit {result.returncode}): {clean(result.stderr.strip())}"
+                f"git grep failed (exit {result.returncode}): {_stderr_text(result)}"
             )
     return False
 

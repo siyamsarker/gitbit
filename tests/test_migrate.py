@@ -324,6 +324,18 @@ class TestImportFailures:
         assert not result.success and "linkred" in result.message
         assert_clean(result.message)
 
+    def test_huge_import_error_is_capped(self, world: World) -> None:
+        """import_error is server text of any length; only its head and tail are kept."""
+        from gitbit.redact import MAX_UNTRUSTED_TEXT
+
+        error = "first line\n" + "spam " * 100_000 + "last words"
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": error}]
+        result = world.run()
+        assert not result.success
+        assert len(result.message) < MAX_UNTRUSTED_TEXT + 500
+        assert "first line" in result.message and "last words" in result.message
+        assert "characters omitted ...]" in result.message
+
     def test_split_token_in_import_error_is_masked(self, world: World) -> None:
         from gitbit.redact import register_secret
         from tests.test_redact import SPLIT_TOKEN, SPLITS, assert_no_token

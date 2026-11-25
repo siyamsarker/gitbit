@@ -19,6 +19,9 @@ is passed through clean() first.
                             with escape codes is reassembled, then masked.
                             If sanitize() consumed every mask of the first
                             pass, ' [secret redacted]' is appended.
+  truncate(text)          — keep only the head and tail of untrusted text
+                            longer than MAX_UNTRUSTED_TEXT (64 KiB), where
+                            git or server output enters a message.
   RedactingFilter         — logging.Filter that applies clean() to every
                             record a handler emits, including its arguments
                             and traceback.
@@ -88,6 +91,11 @@ _CONTROL_RE = re.compile(
 _MIN_SECRET_LEN = 4
 
 _MASK = "***"
+
+# Longest untrusted text (git stderr, GitLab import errors) kept for a message:
+# truncate() keeps the first and last half of it. GitLab error bodies are cut
+# to 500 characters where they are read (gitlab_api).
+MAX_UNTRUSTED_TEXT = 64 * 1024
 
 # Appended by clean() when its first pass masked something but no '***' is
 # left in the result (see clean()), so the output still shows that a secret
@@ -192,6 +200,27 @@ def clean(text: str) -> str:
     if masked and _MASK not in text:
         text += _REDACTED_MARKER
     return text
+
+
+def truncate(text: str, limit: int = MAX_UNTRUSTED_TEXT) -> str:
+    """Return text cut to its first and last limit // 2 characters if it is longer.
+
+    Applied where server or git output enters a message (before clean()), so
+    a server cannot make gitbit log, store or process megabytes of text. The
+    removed middle is replaced by a line saying how many characters it had.
+
+    Args:
+        text:  Untrusted text of any length.
+        limit: Longest text returned unchanged.
+
+    Returns:
+        text itself, or its head and tail around '[... N characters omitted ...]'.
+    """
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    omitted = len(text) - 2 * half
+    return f"{text[:half]}\n[... {omitted} characters omitted ...]\n{text[-half:]}"
 
 
 class RedactingFilter(logging.Filter):
