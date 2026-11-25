@@ -140,7 +140,7 @@ import logging
 import os
 import re
 import shutil
-import subprocess  # nosec B404 # gitbit drives git and git-lfs; see run_git()
+import subprocess  # nosec B404 # gitbit drives git and git-lfs; see _run_command()
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
