@@ -11,8 +11,12 @@ every check with severity 'error' passes. Checks performed:
     mirror fsck — `git fsck --full` on the local mirror, when present.
 
   GitLab data (via the REST API):
-    default branch, name, description          (error on mismatch)
+    default branch, name, description          (error on mismatch; name is a
+                                                warning for a pre-created
+                                                destination project)
     visibility, archived                       (warning: GitLab may cap them)
+    topics, ci_config_path                     (warning: not in GitLab's export,
+                                                not migrated)
     issues, merge requests, releases, snippets,
     wiki pages                                 (counts must be equal)
     labels, milestones                         (every source title must exist;
@@ -121,6 +125,32 @@ def compare_refs(
     return Check(name, False, "; ".join(parts))
 
 
+def project_topics(project: dict[str, Any]) -> list[str]:
+    """A project's topics, sorted ('tag_list' on GitLab < 14.0)."""
+    return sorted(str(t) for t in (project.get("topics") or project.get("tag_list") or []))
+
+
+def not_exported_attributes(
+    src_project: dict[str, Any], dst_project: Optional[dict[str, Any]] = None
+) -> list[tuple[str, Any, Any]]:
+    """(attribute, source value, destination value) for each project attribute that
+    GitLab's export leaves out and gitbit does not migrate.
+
+    Verified in a real export archive (GitLab 18.11 and 19.4): the project's
+    topics and its CI/CD configuration file path (ci_config_path) are not in
+    it. Unset values are normalised ([] and ''), so 'unset' equals 'empty'.
+    """
+    dst_project = dst_project or {}
+    return [
+        ("topics", project_topics(src_project), project_topics(dst_project)),
+        (
+            "ci_config_path",
+            src_project.get("ci_config_path") or "",
+            dst_project.get("ci_config_path") or "",
+        ),
+    ]
+
+
 def _count_check(name: str, src: Optional[int], dst: Optional[int]) -> Check:
     if src is None and dst is None:
         return Check(name, True, "not available on either server")
@@ -187,6 +217,22 @@ def api_checks(
         if not same and attr == "name" and dest_precreated:
             detail += " (the destination project existed before the import; GitLab kept its name)"
         checks.append(Check(attr, same, detail, severity=severity))
+
+    for attr, src_value, dst_value in not_exported_attributes(src_project, dst_project):
+        same = src_value == dst_value
+        checks.append(
+            Check(
+                attr,
+                same,
+                (
+                    ""
+                    if same
+                    else f"source {src_value!r}, destination {dst_value!r} (not in GitLab's "
+                    "export: set it on the destination by hand if it is needed)"
+                ),
+                severity="warning",
+            )
+        )
 
     sid, did = src_project["id"], dst_project["id"]
     counted = (

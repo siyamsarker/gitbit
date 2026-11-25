@@ -317,3 +317,27 @@ class TestGroupLabels:
         dst.set(dp, "labels", [{"name": "bug"}])
         labels = next(c for c in api_checks(src, dst, sp, dp) if c.name == "labels")  # type: ignore
         assert not labels.ok and labels.detail == "1 missing: legacy"
+
+
+class TestAttributesNotExported:
+    def test_topics_and_ci_config_path_are_warnings(self) -> None:
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp = src.add_project("g/a", topics=["b", "a"], ci_config_path="ci/x.yml")
+        dp = dst.add_project("g/a", topics=[], ci_config_path=None)
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        for name in ("topics", "ci_config_path"):
+            assert not checks[name].ok and checks[name].severity == "warning"
+            assert "not in GitLab's export" in checks[name].detail
+        assert "['a', 'b']" in checks["topics"].detail
+        dp.update(topics=["a", "b"], ci_config_path="ci/x.yml")
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert checks["topics"].ok and checks["ci_config_path"].ok
+
+    def test_unset_on_both_sides_passes(self) -> None:
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp, dp = src.add_project("g/a"), dst.add_project("g/a", ci_config_path="")
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert checks["topics"].ok and checks["ci_config_path"].ok
+        sp["tag_list"] = ["old"]  # GitLab < 14.0 calls them tag_list
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert not checks["topics"].ok

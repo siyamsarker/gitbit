@@ -11,8 +11,9 @@ EE → CE data loss warning; local git and git-lfs; free disk space.
 
 Project checks: source project exists; destination group exists; destination
 project absent / empty / non-empty; LFS usage versus the 'lfs' setting;
-import size limit; data GitLab does not export (counted where the API allows);
-project members who will not be mapped to the same user on the destination.
+import size limit; data GitLab does not export (counted where the API allows)
+and project attributes it leaves out (topics, ci_config_path); project
+members who will not be mapped to the same user on the destination.
 """
 
 from __future__ import annotations
@@ -29,12 +30,17 @@ from .config import MigrationProject
 from .exceptions import GitMirrorError
 from .migrate import MigrationContext, ProjectPlan, resolve
 from .redact import clean
+from .verify import not_exported_attributes
 
 logger = logging.getLogger(__name__)
 
 # Data that GitLab's project export does not include, per GitLab's docs
-# (https://docs.gitlab.com/user/project/settings/import_export/), with the
-# API endpoint used to count it where one exists.
+# (https://docs.gitlab.com/user/project/settings/import_export/, "Project
+# items that are not exported"), with the API endpoint used to count it where
+# one exists. The docs list "Links between issues and linked items" and
+# "Links to related merge requests"; GitLab has no project-wide endpoint for
+# issue links (only GET /projects/:id/issues/:iid/links, one request per
+# issue), so they are named without a count.
 NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
     ("CI/CD variables", "/variables"),
     ("webhooks", "/hooks"),
@@ -46,7 +52,8 @@ NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
     ("project access tokens", "/access_tokens"),
     ("pipeline schedules (variables are not exported)", "/pipeline_schedules"),
     ("CI/CD job artifacts and traces", None),
-    ("links between issues and merge requests", None),
+    ("links between issues and linked items", None),
+    ("links to related merge requests", None),
 )
 
 
@@ -259,6 +266,16 @@ def _project_checks(
                 project.name,
                 "NOT included in GitLab exports — recreate manually on the destination: "
                 + ", ".join(not_exported),
+            )
+        )
+    lost = [f"{attr} {value!r}" for attr, value, _ in not_exported_attributes(plan.source) if value]
+    if lost:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                "NOT carried by GitLab's export and not migrated (set them on the destination "
+                "by hand if needed): " + ", ".join(lost),
             )
         )
     out.extend(_members_findings(ctx, project, plan.source, src_users, dst_emails))

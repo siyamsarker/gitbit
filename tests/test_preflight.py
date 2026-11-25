@@ -178,3 +178,34 @@ class TestDestinationName:
         assert messages(findings, "error") == []
         assert any("will overwrite empty project g/app" in m for m in messages(findings, "info"))
         assert world.dst.searches == []
+
+
+class TestAttributesNotExported:
+    """Lab: topics and ci_config_path are not in GitLab's export archive. They are
+    not migrated (user decision); preflight lists the values that will be lost."""
+
+    def test_non_empty_values_are_listed(self, world: World) -> None:
+        world.sp["topics"] = ["payments", "backend"]
+        world.sp["ci_config_path"] = "ci/main.yml"
+        warning = next(m for m in messages(run(world), "warning") if "topics" in m)
+        assert "NOT carried by GitLab's export" in warning
+        assert "topics ['backend', 'payments']" in warning
+        assert "ci_config_path 'ci/main.yml'" in warning
+
+    def test_old_servers_tag_list_counts_as_topics(self, world: World) -> None:
+        world.sp["tag_list"] = ["legacy"]
+        assert any("topics ['legacy']" in m for m in messages(run(world), "warning"))
+
+    def test_empty_values_are_not_reported(self, world: World) -> None:
+        world.sp["topics"] = []
+        world.sp["ci_config_path"] = ""
+        assert not any("topics" in m for m in messages(run(world), "warning"))
+        assert not any("ci_config_path" in m for m in messages(run(world), "warning"))
+
+
+class TestNeverExportedWording:
+    def test_issue_links_are_named_as_gitlab_documents_them(self, world: World) -> None:
+        info = next(m for m in messages(run(world), "info") if "never exported" in m)
+        assert "links between issues and linked items" in info
+        assert "links to related merge requests" in info
+        assert "links between issues and merge requests" not in info
