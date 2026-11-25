@@ -183,6 +183,21 @@ SPLITS = [
 ]
 
 
+# Escape introducers that sanitize() could combine with the character after them.
+INTRODUCERS = ["\x1b[", "\x1b", "\x9b", "\x1b(", "\x1b#", "\x1b[1;", "\x1b[?"]
+
+# clean()'s internal mask placeholder (a private-use character).
+PUA = chr(0xE000)
+
+
+def assert_no_intro_token(text: str) -> None:
+    """No piece of 'glpat-INTROsecret-55' longer than one character survives."""
+    token = "glpat-INTROsecret-55"
+    pieces = {token[i : i + 2] for i in range(len(token) - 1)}
+    assert not any(piece in text for piece in pieces - {"**"}), repr(text)
+    assert_clean(text)
+
+
 def assert_no_token(text: str) -> None:
     """Neither the registered SPLIT_TOKEN nor any control character survives."""
     assert SPLIT_TOKEN not in text and "SPLITsecret" not in text, repr(text)
@@ -200,7 +215,7 @@ class TestClean:
         assert_no_token(clean(f"error: {split} end"))
         assert "***" in clean(split)
 
-    @pytest.mark.parametrize("intro", ["\x1b[", "\x1b", "\x9b", "\x1b(", "\x1b[1;"])
+    @pytest.mark.parametrize("intro", INTRODUCERS)
     def test_introducer_right_before_a_token_cannot_eat_its_first_char(self, intro: str) -> None:
         """D2: sanitize() alone would swallow 'g' as a final byte, leaving 'lpat-...'."""
         token = "glpat-INTROsecret-55"
@@ -208,10 +223,46 @@ class TestClean:
         text = f"token={intro}{token} end"
         assert "INTROsecret" in redact(sanitize(text))  # the threat (any order without a pre-pass)
         result = clean(text)
-        # The mask may itself be taken into the sequence ('*' is a CSI
-        # intermediate byte); what matters is that no part of the token shows.
         assert "INTROsecret" not in result and "lpat-" not in result
         assert_clean(result)
+
+    @pytest.mark.parametrize("intro", INTRODUCERS)
+    def test_mask_survives_an_introducer_right_before_a_token(self, intro: str) -> None:
+        """'*' is a CSI intermediate byte: the mask itself must not be eaten ('token=d')."""
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        result = clean(f"token={intro}{token} end")
+        assert result.endswith("*** end") and result.startswith("token="), repr(result)
+        # Only what sanitize() leaves of the introducer itself stands between
+        # 'token=' and the mask ('1;' of 'ESC[1;', '?' of 'ESC[?'): no token character.
+        leftover = result[len("token=") : -len("*** end")]
+        assert leftover == sanitize(intro + PUA).replace(PUA, ""), repr(result)
+        assert leftover in ("", "(", "#", "1;", "?"), repr(result)
+        assert_no_intro_token(result)
+
+    @pytest.mark.parametrize("intro", ["\x1b[", "\x9b", "\x1b[1;", "\x1b[?"])
+    def test_a_plain_mask_after_a_csi_introducer_is_consumed(self, intro: str) -> None:
+        """Why clean() masks with a placeholder first: '***' are CSI intermediate bytes."""
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        text = f"token={intro}{token} end"
+        assert redact(sanitize(redact(text))) == "token=nd"  # mask and ' e' eaten as one CSI
+        assert clean(text).endswith("*** end")
+
+    def test_mask_survives_a_sequence_removed_as_a_whole(self) -> None:
+        token = "glpat-INTROsecret-55"
+        register_secret(token)
+        assert clean(f"a \x1b]0;{token}\x07 b") == "a *** b"  # OSC window title
+        assert clean(f"a \x1bP{token}x\x1b\\ b") == "a *** b"  # DCS
+        assert clean("a \x1b]0;title\x07 b") == "a  b"  # no secret: nothing is left behind
+
+    def test_placeholder_in_the_input_never_becomes_a_mask(self) -> None:
+        assert clean(f"a{PUA}b \x1b]0;{PUA}\x07c") == "ab c"
+        assert sanitize(f"a{PUA}b") == f"a{PUA}b"  # sanitize() alone keeps private-use text
+        assert redact(f"a{PUA}b") == f"a{PUA}b"
+
+    def test_url_credentials_after_an_introducer_keep_the_mask(self) -> None:
+        assert clean("x \x1b[https://u:pw@h/r") == "x ttps://***@h/r"
 
     @pytest.mark.parametrize("char", ["​", "‎", "‏", "‪", "‮", "⁦", "⁩", "﻿"])
     def test_format_characters_cannot_split_a_token(self, char: str) -> None:
