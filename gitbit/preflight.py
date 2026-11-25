@@ -13,7 +13,10 @@ Project checks: source project exists; destination group exists; destination
 project absent / empty / non-empty; LFS usage versus the 'lfs' setting;
 import size limit; data GitLab does not export (counted where the API allows)
 and project attributes it leaves out (topics, ci_config_path); project
-members who will not be mapped to the same user on the destination.
+members, and authors / assignees / commenters of issues and merge requests,
+who will not be mapped to the same user on the destination (see
+_contributor_findings for GitLab's rule; preflight_author_scan_limit caps
+the scan per project).
 """
 
 from __future__ import annotations
@@ -144,13 +147,12 @@ def _members_findings(
 ) -> list[Finding]:
     out: list[Finding] = []
     unmapped: list[str] = []
+    member_ids: set[Any] = set()
     for member in ctx.src.paginate(f"/projects/{source['id']}/members/all"):
-        user = src_users.get(member["id"], {})
-        public_email = (user.get("public_email") or "").strip().lower()
-        if not public_email:
-            unmapped.append(f"{member.get('username')} (no public email on source)")
-        elif public_email not in dst_emails:
-            unmapped.append(f"{member.get('username')} ({public_email} not found on destination)")
+        member_ids.add(member["id"])
+        problem = _mapping_problem(member["id"], src_users, dst_emails)
+        if problem:
+            unmapped.append(f"{member.get('username')} ({problem})")
     if unmapped:
         out.append(
             Finding(
@@ -162,6 +164,7 @@ def _members_findings(
                 + (" …" if len(unmapped) > 20 else ""),
             )
         )
+    out.extend(_contributor_findings(ctx, project, source, member_ids, src_users, dst_emails))
     return out
 
 
@@ -193,6 +196,118 @@ def _name_clash(
             "it and GitLab keeps its name)",
         )
     ]
+
+
+def _mapping_problem(
+    user_id: Any, src_users: dict[int, dict[str, Any]], dst_emails: set[str]
+) -> Optional[str]:
+    """Why GitLab will not map this source user to a destination user, or None."""
+    user = src_users.get(user_id)
+    if user is None:
+        return "unknown user on source"
+    public_email = (user.get("public_email") or "").strip().lower()
+    if not public_email:
+        return "no public email on source"
+    if public_email not in dst_emails:
+        return f"{public_email} not found on destination"
+    return None
+
+
+def _contributors(
+    ctx: MigrationContext, source_id: int, limit: int
+) -> tuple[dict[Any, str], int, bool]:
+    """Users who authored or are assigned to issues and merge requests, or wrote
+    their comments: ({user id: username}, items scanned, limit reached).
+
+    At most `limit` issues plus merge requests are scanned (their comments
+    cost one request each).
+    """
+    users: dict[Any, str] = {}
+
+    def add(person: Any) -> None:
+        if isinstance(person, dict) and person.get("id") is not None:
+            users.setdefault(person["id"], str(person.get("username")))
+
+    scanned = 0
+    for kind in ("issues", "merge_requests"):
+        for item in ctx.src.paginate(
+            f"/projects/{source_id}/{kind}", {"state": "all", "scope": "all"}
+        ):
+            if scanned >= limit:
+                return users, scanned, True
+            scanned += 1
+            add(item.get("author"))
+            add(item.get("assignee"))
+            for person in item.get("assignees") or []:
+                add(person)
+            if item.get("iid") is not None:
+                for note in ctx.src.paginate(f"/projects/{source_id}/{kind}/{item['iid']}/notes"):
+                    add(note.get("author"))
+    return users, scanned, False
+
+
+def _contributor_findings(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    source: dict[str, Any],
+    member_ids: set[Any],
+    src_users: dict[int, dict[str, Any]],
+    dst_emails: set[str],
+) -> list[Finding]:
+    """Contributors whose issues, merge requests or comments will not be mapped.
+
+    GitLab's import maps a contribution to a destination user only through
+    the export's member list (tree/project/project_members.ndjson), and only
+    when, per https://docs.gitlab.com/user/project/settings/import_export/:
+    "Required users must exist on the destination GitLab instance" and
+    "Users must set a public email in their profiles on the source GitLab
+    instance that matches their confirmed primary email address on the
+    destination GitLab instance" — "If any of the previous conditions are not
+    met, user contributions are not mapped correctly. Instead, all GitLab
+    user associations are changed to the user who performed the import." An
+    export made with administrator access includes inherited members ("Inherited
+    project members as direct project members (if you have ... administrator
+    access to the instance)"), so the member list is GET .../members/all. The
+    lab confirmed that a non-member's issue and comment went to the importing
+    admin.
+    """
+    limit = ctx.cfg.global_config.preflight_author_scan_limit
+    contributors, scanned, capped = _contributors(ctx, source["id"], limit)
+    unmapped: list[str] = []
+    for user_id, username in contributors.items():
+        if user_id in member_ids:
+            continue  # members are reported by _members_findings
+        reasons = ["not a project member"]
+        problem = _mapping_problem(user_id, src_users, dst_emails)
+        if problem:
+            reasons.append(problem)
+        unmapped.append(f"{username} ({'; '.join(reasons)})")
+    out: list[Finding] = []
+    if unmapped:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"{len(unmapped)} contributor(s) of issues, merge requests or comments will NOT "
+                "be mapped (GitLab maps contributions only to users in the export's member "
+                "list, project_members.ndjson); their work will be attributed to the importing "
+                "admin. Add them as project members on the source (with a public email that "
+                "matches their destination account) before migrating: "
+                + ", ".join(unmapped[:20])
+                + (" …" if len(unmapped) > 20 else ""),
+            )
+        )
+    if capped:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"contributor scan stopped after {scanned} issues and merge requests "
+                f"(preflight_author_scan_limit = {limit}); contributors of the rest were not "
+                "checked — raise the limit in migrate.json to check them all",
+            )
+        )
+    return out
 
 
 def _project_checks(

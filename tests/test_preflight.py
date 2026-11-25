@@ -209,3 +209,81 @@ class TestNeverExportedWording:
         assert "links between issues and linked items" in info
         assert "links to related merge requests" in info
         assert "links between issues and merge requests" not in info
+
+
+class TestContributorMapping:
+    """Lab: bob authored an issue and a comment but was not a project member; the
+    import attributed both to root and preflight said nothing. GitLab maps
+    contributions only to users in the export's member list."""
+
+    def _users(self, world: World) -> None:
+        world.src.users_list = [
+            {"id": 1, "username": "alice", "public_email": "alice@x.com"},
+            {"id": 2, "username": "bob", "public_email": "bob@x.com"},
+            {"id": 3, "username": "carol", "public_email": ""},
+            {"id": 4, "username": "dave", "public_email": "dave@x.com"},
+        ]
+        world.dst.users_list = [{"email": e} for e in ("alice@x.com", "bob@x.com")]
+        world.src.set(world.sp, "members/all", [{"id": 1, "username": "alice"}])
+
+    @staticmethod
+    def _user(uid: int, name: str) -> dict:
+        return {"id": uid, "username": name}
+
+    def _warning(self, world: World) -> str:
+        return next(m for m in messages(run(world), "warning") if "contributor(s)" in m)
+
+    def test_non_member_authors_assignees_and_commenters_are_reported(self, world: World) -> None:
+        self._users(world)
+        alice, bob, carol, dave = (
+            self._user(i, n) for i, n in enumerate(("alice", "bob", "carol", "dave"), 1)
+        )
+        world.src.set(world.sp, "issues", [{"iid": 1, "author": bob, "assignees": [alice]}])
+        world.src.set(world.sp, "issues/1/notes", [{"author": carol}, {"author": alice}])
+        world.src.set(
+            world.sp,
+            "merge_requests",
+            [{"iid": 7, "author": alice, "assignees": [], "assignee": dave}],
+        )
+        world.src.set(world.sp, "merge_requests/7/notes", [{"author": bob}])
+        warning = self._warning(world)
+        assert warning.startswith("3 contributor(s) of issues, merge requests or comments")
+        assert "bob (not a project member)" in warning
+        assert "carol (not a project member; no public email on source)" in warning
+        assert "dave (not a project member; dave@x.com not found on destination)" in warning
+        assert "alice" not in warning  # a member who maps
+        assert "project_members" in warning or "member list" in warning
+
+    def test_members_and_mapped_contributors_raise_nothing(self, world: World) -> None:
+        self._users(world)
+        world.src.set(world.sp, "issues", [{"iid": 1, "author": self._user(1, "alice")}])
+        assert not any("contributor(s)" in m for m in messages(run(world), "warning"))
+
+    def test_unknown_source_user_is_reported(self, world: World) -> None:
+        self._users(world)
+        world.src.set(world.sp, "issues", [{"iid": 1, "author": self._user(9, "ghost")}])
+        assert "ghost (not a project member; unknown user on source)" in self._warning(world)
+
+    def test_scan_stops_at_the_limit_and_says_so(self, world: World) -> None:
+        self._users(world)
+        world.cfg.global_config.preflight_author_scan_limit = 2
+        bob = self._user(2, "bob")
+        world.src.set(
+            world.sp, "issues", [{"iid": i, "author": self._user(1, "alice")} for i in (1, 2)]
+        )
+        world.src.set(world.sp, "merge_requests", [{"iid": 3, "author": bob}])
+        world.src.set(world.sp, "issues/2/notes", [{"author": bob}])
+        findings = run(world)
+        warning = next(m for m in messages(findings, "warning") if "contributor(s)" in m)
+        assert "bob" in warning  # from the notes of the second issue
+        limit = next(m for m in messages(findings, "warning") if "preflight_author_scan_limit" in m)
+        assert "stopped after 2 issues and merge requests" in limit
+
+    def test_limit_setting_is_validated(self, world: World) -> None:
+        from pydantic import ValidationError
+
+        from gitbit.config import MigrationGlobal
+
+        assert MigrationGlobal().preflight_author_scan_limit == 5000
+        with pytest.raises(ValidationError):
+            MigrationGlobal(preflight_author_scan_limit=0)
