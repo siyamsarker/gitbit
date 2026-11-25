@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import git_ops
@@ -233,40 +233,57 @@ def _iid(value: Any) -> Optional[int]:
 class _Scan:
     """Result of _contributors()."""
 
-    users: dict[Any, str]
-    items: int  # issues, merge requests and comments read
-    capped: bool  # the budget ran out
-    unverifiable: int  # issues / merge requests without a usable iid
+    users: dict[Any, str] = field(default_factory=dict)
+    # kind -> (read, total or None if the server does not say)
+    read: dict[str, tuple[int, Optional[int]]] = field(default_factory=dict)
+    notes_cut: int = 0  # items whose comments stopped at the per-item limit
+    notes_skipped: int = 0  # items whose comments were not read (budget used up)
+    unverifiable: int = 0  # issues / merge requests without a usable iid
+
+    @property
+    def items_capped(self) -> bool:
+        return any(total is None or read < total for read, total in self.read.values())
 
 
-def _contributors(ctx: MigrationContext, source_id: int, limit: int) -> _Scan:
+def _item_caps(limit: int, totals: dict[str, Optional[int]]) -> dict[str, int]:
+    """Split the item budget so issues and merge requests each get at least half;
+    what one kind does not need goes to the other."""
+    half = limit // 2
+    issues_total, mrs_total = totals["issues"], totals["merge_requests"]
+    issues_cap = max(limit - half, limit - (mrs_total if mrs_total is not None else half))
+    used = min(issues_cap, issues_total) if issues_total is not None else issues_cap
+    return {"issues": issues_cap, "merge_requests": limit - used}
+
+
+def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
     """Users who authored or are assigned to issues and merge requests, or wrote
     their comments.
 
-    Every issue, merge request and comment read counts against `limit`; the
-    scan stops when it is used up, so a huge discussion cannot make preflight
-    run unboundedly (the lists are paginated lazily: no further page is
-    requested once the scan stops).
+    Three budgets (MigrationGlobal) keep preflight bounded and fair: the
+    issues and merge requests read (preflight_author_scan_limit, split so
+    each kind gets at least half), the comments read per item
+    (preflight_notes_per_item_limit) and the comments read in all
+    (preflight_notes_limit). The lists are paginated lazily, so no further
+    page is requested once a budget is used up.
     """
-    scan = _Scan({}, 0, False, 0)
+    g = ctx.cfg.global_config
+    scan = _Scan()
+    params = {"state": "all", "scope": "all"}
+    kinds = ("issues", "merge_requests")
+    totals = {kind: ctx.src.count(f"/projects/{source_id}/{kind}", params) for kind in kinds}
+    caps = _item_caps(g.preflight_author_scan_limit, totals)
+    notes_left = g.preflight_notes_limit
 
     def add(person: Any) -> None:
         if isinstance(person, dict) and person.get("id") is not None:
             scan.users.setdefault(person["id"], str(person.get("username")))
 
-    def take() -> bool:
-        if scan.items >= limit:
-            scan.capped = True
-            return False
-        scan.items += 1
-        return True
-
-    for kind in ("issues", "merge_requests"):
-        for item in ctx.src.paginate(
-            f"/projects/{source_id}/{kind}", {"state": "all", "scope": "all"}
-        ):
-            if not take():
-                return scan
+    for kind in kinds:
+        read = 0
+        for item in ctx.src.paginate(f"/projects/{source_id}/{kind}", params):
+            if read >= caps[kind]:
+                break
+            read += 1
             add(item.get("author"))
             add(item.get("assignee"))
             for person in item.get("assignees") or []:
@@ -275,10 +292,19 @@ def _contributors(ctx: MigrationContext, source_id: int, limit: int) -> _Scan:
             if iid is None:
                 scan.unverifiable += 1
                 continue
+            if notes_left <= 0:
+                scan.notes_skipped += 1
+                continue
+            item_limit = min(g.preflight_notes_per_item_limit, notes_left)
+            taken = 0
             for note in ctx.src.paginate(f"/projects/{source_id}/{kind}/{iid}/notes"):
-                if not take():
-                    return scan
+                if taken >= item_limit:
+                    scan.notes_cut += 1
+                    break
+                taken += 1
                 add(note.get("author"))
+            notes_left -= taken
+        scan.read[kind] = (read, totals[kind])
     return scan
 
 
@@ -307,8 +333,8 @@ def _contributor_findings(
     lab confirmed that a non-member's issue and comment went to the importing
     admin.
     """
-    limit = ctx.cfg.global_config.preflight_author_scan_limit
-    scan = _contributors(ctx, source["id"], limit)
+    g = ctx.cfg.global_config
+    scan = _contributors(ctx, source["id"])
     unmapped: list[str] = []
     for user_id, username in scan.users.items():
         if user_id in member_ids:
@@ -333,14 +359,30 @@ def _contributor_findings(
                 + (" …" if len(unmapped) > 20 else ""),
             )
         )
-    if scan.capped:
+    capped: list[str] = []
+    if scan.items_capped:
+        counts = "; ".join(
+            f"{kind.replace('_', ' ')} {read}/{'?' if total is None else total} read"
+            for kind, (read, total) in scan.read.items()
+        )
+        capped.append(f"{counts} (preflight_author_scan_limit = {g.preflight_author_scan_limit})")
+    if scan.notes_cut:
+        capped.append(
+            f"comments cut at {g.preflight_notes_per_item_limit} on {scan.notes_cut} item(s) "
+            "(preflight_notes_per_item_limit)"
+        )
+    if scan.notes_skipped:
+        capped.append(
+            f"comments not read on {scan.notes_skipped} item(s) after "
+            f"preflight_notes_limit = {g.preflight_notes_limit} was used up"
+        )
+    if capped:
         out.append(
             Finding(
                 "warning",
                 project.name,
-                f"contributor scan stopped after {scan.items} items (issues, merge requests and "
-                f"comments; preflight_author_scan_limit = {limit}); contributors of the rest "
-                "were not checked — raise the limit in migrate.json to check them all",
+                "contributor scan capped: " + "; ".join(capped) + ". Contributors of what was "
+                "not read were not checked; raise the limits in migrate.json to check them all",
             )
         )
     if scan.unverifiable:

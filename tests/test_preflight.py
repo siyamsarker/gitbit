@@ -264,29 +264,53 @@ class TestContributorMapping:
         world.src.set(world.sp, "issues", [{"iid": 1, "author": self._user(9, "ghost")}])
         assert "ghost (not a project member; unknown user on source)" in self._warning(world)
 
-    def test_scan_stops_at_the_limit_and_says_so(self, world: World) -> None:
+    def test_item_budget_is_split_between_issues_and_merge_requests(self, world: World) -> None:
         self._users(world)
-        world.cfg.global_config.preflight_author_scan_limit = 3
-        bob = self._user(2, "bob")
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice, bob = self._user(1, "alice"), self._user(2, "bob")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in range(1, 11)])
         world.src.set(
-            world.sp, "issues", [{"iid": i, "author": self._user(1, "alice")} for i in (1, 2)]
+            world.sp, "merge_requests", [{"iid": i, "author": alice} for i in range(1, 4)]
         )
-        world.src.set(world.sp, "merge_requests", [{"iid": 3, "author": bob}])
-        world.src.set(world.sp, "issues/2/notes", [{"author": bob}])
+        world.src.set(world.sp, "merge_requests/2/notes", [{"author": bob}])
         findings = run(world)
-        warning = next(m for m in messages(findings, "warning") if "contributor(s)" in m)
-        assert "bob" in warning  # from the notes of the second issue
-        limit = next(m for m in messages(findings, "warning") if "preflight_author_scan_limit" in m)
-        assert "stopped after 3 items" in limit
+        assert "bob" in next(m for m in messages(findings, "warning") if "contributor(s)" in m)
+        capped = next(m for m in messages(findings, "warning") if "scan capped" in m)
+        assert "issues 2/10 read; merge requests 2/3 read" in capped
+        assert "preflight_author_scan_limit = 4" in capped
+
+    def test_unused_share_goes_to_the_other_kind(self, world: World) -> None:
+        self._users(world)
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice = self._user(1, "alice")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in range(1, 4)])
+        world.src.set(world.sp, "merge_requests", [{"iid": 1, "author": alice}])
+        assert not any("scan capped" in m for m in messages(run(world), "warning"))
+
+    def test_unknown_totals_count_as_capped(self, world: World) -> None:
+        self._users(world)
+        world.src.count = lambda path, params=None: None  # type: ignore[method-assign]
+        world.cfg.global_config.preflight_author_scan_limit = 2
+        world.src.set(world.sp, "issues", [{"iid": 1}])
+        world.src.set(world.sp, "merge_requests", [{"iid": 1}])
+        capped = next(m for m in messages(run(world), "warning") if "scan capped" in m)
+        assert "issues 1/? read; merge requests 1/? read" in capped
 
     def test_limit_setting_is_validated(self, world: World) -> None:
         from pydantic import ValidationError
 
         from gitbit.config import MigrationGlobal
 
-        assert MigrationGlobal().preflight_author_scan_limit == 20000
-        with pytest.raises(ValidationError):
-            MigrationGlobal(preflight_author_scan_limit=0)
+        g = MigrationGlobal()
+        assert (g.preflight_author_scan_limit, g.preflight_notes_per_item_limit) == (20000, 1000)
+        assert g.preflight_notes_limit == 100000
+        for field in (
+            "preflight_author_scan_limit",
+            "preflight_notes_per_item_limit",
+            "preflight_notes_limit",
+        ):
+            with pytest.raises(ValidationError):
+                MigrationGlobal(**{field: 0})
 
 
 class TestContributorScanSafety:
@@ -322,22 +346,46 @@ class TestContributorScanSafety:
         run(world)
         assert f"/projects/{world.sp['id']}/issues/12/notes" in paths
 
-    def test_notes_count_against_the_budget(self, world: World) -> None:
-        world.cfg.global_config.preflight_author_scan_limit = 500
-        consumed = {"n": 0}
+    def _counting(self, world: World) -> dict:
+        consumed = {"notes": 0}
         original = world.src.paginate
 
         def paginate(path: str, params: Any = None) -> Any:
             for item in original(path, params):
-                consumed["n"] += 1
+                if path.endswith("/notes"):
+                    consumed["notes"] += 1
                 yield item
 
         world.src.paginate = paginate  # type: ignore[method-assign]
+        return consumed
+
+    def test_huge_discussion_does_not_starve_merge_requests(self, world: World) -> None:
+        """One issue with 10,000 comments: the comments stop at the per-item limit
+        and the merge requests (and their authors) are still scanned."""
+        world.cfg.global_config.preflight_notes_per_item_limit = 500
+        consumed = self._counting(world)
         world.src.set(world.sp, "issues", [{"iid": 1}])
         world.src.set(world.sp, "issues/1/notes", [{"author": {"id": 9, "username": "x"}}] * 10_000)
-        findings = run(world)
-        assert consumed["n"] <= 500 + 1  # the item that hit the budget may be read
-        warning = next(
-            m for m in messages(findings, "warning") if "preflight_author_scan_limit" in m
+        world.src.set(
+            world.sp, "merge_requests", [{"iid": 1, "author": {"id": 8, "username": "mrauthor"}}]
         )
-        assert "stopped after 500 items" in warning
+        findings = run(world)
+        assert consumed["notes"] <= 501  # the comment that hit the limit may be read
+        warning = next(m for m in messages(findings, "warning") if "contributor(s)" in m)
+        assert "mrauthor" in warning and "x (" in warning
+        capped = next(m for m in messages(findings, "warning") if "scan capped" in m)
+        assert "comments cut at 500 on 1 item(s) (preflight_notes_per_item_limit)" in capped
+        assert "issues 1/1 read" not in capped  # the item budget was not hit
+
+    def test_overall_comment_budget(self, world: World) -> None:
+        world.cfg.global_config.preflight_notes_limit = 3
+        consumed = self._counting(world)
+        note = {"author": {"id": 9, "username": "x"}}
+        world.src.set(world.sp, "issues", [{"iid": i} for i in (1, 2, 3)])
+        for i in (1, 2, 3):
+            world.src.set(world.sp, f"issues/{i}/notes", [note, note])
+        world.src.set(world.sp, "merge_requests", [{"iid": 1}])
+        capped = next(m for m in messages(run(world), "warning") if "scan capped" in m)
+        assert consumed["notes"] <= 4
+        assert "comments cut at 1000 on 1 item(s)" in capped  # issue 2 stopped at the budget
+        assert "comments not read on 2 item(s) after preflight_notes_limit = 3" in capped
