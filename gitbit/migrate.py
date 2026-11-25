@@ -143,6 +143,8 @@ class ProjectPlan:
     path: str
     dest_is_empty: Optional[bool] = None
     notes: list[str] = field(default_factory=list)
+    # The destination namespace as GET /namespaces/:path returned it.
+    dest_namespace: dict[str, Any] = field(default_factory=dict)
 
 
 def _server_text(value: object) -> str:
@@ -204,12 +206,15 @@ def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
             'set "lfs": true for this project'
         )
     namespace, _, path = project.target_path.rpartition("/")
-    if ctx.dst.namespace(namespace) is None:
+    dest_namespace = ctx.dst.namespace(namespace)
+    if dest_namespace is None:
         raise MigrationError(
             f"destination group '{namespace}' does not exist; create it on the new server first"
         )
     dest = ctx.dst.project(project.target_path)
-    plan = ProjectPlan(source=source, dest=dest, namespace=namespace, path=path)
+    plan = ProjectPlan(
+        source=source, dest=dest, namespace=namespace, path=path, dest_namespace=dest_namespace
+    )
     if dest is not None:
         plan.dest_is_empty = dest_is_empty(ctx.dst, dest)
     return plan
@@ -368,13 +373,20 @@ def check_export(archive: str, snap: Snapshot, scheduled_at: Optional[float]) ->
 def import_project(
     ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan, archive: str
 ) -> dict[str, Any]:
-    """Import the archive into the destination and wait; return the new project."""
+    """Import the archive into the destination and wait; return the new project.
+
+    A new project is given the source project's name. An existing
+    destination project (e.g. created empty by the user beforehand) is
+    overwritten WITHOUT a name: GitLab refuses an overwrite that sends the
+    project's own name ("Project namespace name has already been taken") and
+    keeps the existing name anyway (see GitLabClient.import_project).
+    """
     try:
         created = ctx.dst.import_project(
             archive,
             namespace=plan.namespace,
             path=plan.path,
-            name=str(plan.source.get("name") or plan.path),
+            name=None if plan.dest is not None else str(plan.source.get("name") or plan.path),
             overwrite=True,
             server_version=ctx.dst_version,
         )
@@ -543,8 +555,14 @@ def verify_project(
     project: MigrationProject,
     source: Optional[dict[str, Any]] = None,
     dest: Optional[dict[str, Any]] = None,
+    *,
+    dest_precreated: bool = False,
 ) -> VerifyReport:
-    """Compare the source and destination projects; never raises for mismatches."""
+    """Compare the source and destination projects; never raises for mismatches.
+
+    dest_precreated: the destination project existed before gitbit imported
+    into it, so GitLab kept its name; a different name is then a warning.
+    """
     report = VerifyReport(project.name, project.source_path, project.target_path)
     g = ctx.cfg.global_config
     gl_src, gl_dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
@@ -586,7 +604,9 @@ def verify_project(
             dst_refs = {}
         report.checks.append(compare_refs(label, src_refs, dst_refs, g.exclude_refs))
 
-    report.checks.extend(api_checks(ctx.src, ctx.dst, source, dest))
+    report.checks.extend(
+        api_checks(ctx.src, ctx.dst, source, dest, dest_precreated=dest_precreated)
+    )
     wiki_mirror, wiki_label = os.path.join(g.mirrors_dir, WIKI_DIR, project.name), "wiki"
     if not os.path.lexists(wiki_mirror):
         # Not adopted yet (adoption happens at the next migrate of the wiki).
@@ -663,7 +683,7 @@ def migrate_project(
         logger.info("[%s] Git parity sync", name)
         parity_sync(ctx, project, before)
         logger.info("[%s] Verifying", name)
-        report = verify_project(ctx, project, dest=dest)
+        report = verify_project(ctx, project, dest=dest, dest_precreated=plan.dest is not None)
         write_report([report], ctx.path("reports", f"{name}.json"))
         if not report.ok:
             raise MigrationError(f"verification failed: {report.summary()}")

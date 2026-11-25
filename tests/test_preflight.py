@@ -154,3 +154,27 @@ class TestProject:
         assert "carol (c@x.com not found on destination)" in warning
         assert "alice" not in warning
         assert warning.endswith(" …")
+
+
+class TestDestinationName:
+    """GitLab refuses a project whose name another project in the namespace has."""
+
+    def test_name_taken_on_the_create_path_is_an_error(self, world: World) -> None:
+        world.dst.add_project("g/application", name="App")
+        errors = messages(run(world), "error")
+        assert any(
+            "'g/application' is already named 'App'" in m and "pre-create" in m for m in errors
+        ), errors
+
+    def test_substring_and_other_namespace_matches_are_not_clashes(self, world: World) -> None:
+        world.dst.add_project("g/app-tools", name="App tools")
+        world.dst.add_project("other/app", name="App")
+        assert messages(run(world), "error") == []
+
+    def test_precreated_destination_is_not_checked(self, world: World) -> None:
+        # Overwrite sends no name; GitLab keeps the pre-created project's own.
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        findings = run(world)
+        assert messages(findings, "error") == []
+        assert any("will overwrite empty project g/app" in m for m in messages(findings, "info"))
+        assert world.dst.searches == []

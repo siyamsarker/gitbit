@@ -155,12 +155,19 @@ def api_checks(
     dst: GitLabClient,
     src_project: dict[str, Any],
     dst_project: dict[str, Any],
+    *,
+    dest_precreated: bool = False,
 ) -> list[Check]:
-    """Compare GitLab-level data of two projects through the REST API."""
+    """Compare GitLab-level data of two projects through the REST API.
+
+    dest_precreated: the destination project existed before the import
+    (created by the user, then overwritten). GitLab keeps that project's
+    name, so a different name is the user's choice: a warning, not an error.
+    """
     checks: list[Check] = []
     for attr, severity in (
         ("default_branch", "error"),
-        ("name", "error"),
+        ("name", "warning" if dest_precreated else "error"),
         ("description", "error"),
         # GitLab may cap visibility to the target group's, and archiving is a
         # separate flag; report differences without failing the project.
@@ -176,6 +183,8 @@ def api_checks(
             if same
             else (f"source {src_project.get(attr)!r}, destination {dst_project.get(attr)!r}")
         )
+        if not same and attr == "name" and dest_precreated:
+            detail += " (the destination project existed before the import; GitLab kept its name)"
         checks.append(Check(attr, same, detail, severity=severity))
 
     sid, did = src_project["id"], dst_project["id"]

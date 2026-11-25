@@ -648,6 +648,20 @@ class GitLabClient:
         found = self.get_or_none(f"/namespaces/{self._id(path)}")
         return None if found is None else dict(found)
 
+    def namespace_projects(self, namespace: dict[str, Any], search: str) -> list[dict[str, Any]]:
+        """Projects directly in a namespace (from namespace()) matching `search`.
+
+        GitLab's search is a case-insensitive substring match on the name and
+        path; callers compare names themselves. A group's subgroups and
+        projects shared with it are left out; a user namespace lists the
+        user's own projects.
+        """
+        params = {"search": search, "simple": "true"}
+        if namespace.get("kind") == "user":
+            return list(self.paginate(f"/users/{self._id(namespace['path'])}/projects", params))
+        params.update(include_subgroups="false", with_shared="false")
+        return list(self.paginate(f"/groups/{self._id(namespace['id'])}/projects", params))
+
     # ------------------------------------------------------------------
     # Export
     # ------------------------------------------------------------------
@@ -742,7 +756,7 @@ class GitLabClient:
         *,
         namespace: str,
         path: str,
-        name: str,
+        name: Optional[str],
         overwrite: bool,
         server_version: Version,
     ) -> dict[str, Any]:
@@ -750,6 +764,12 @@ class GitLabClient:
 
         GitLab 18.7 introduced 'namespace_path' and deprecated 'namespace';
         the parameter matching the destination version is used.
+
+        `name` None sends no name. Overwriting an existing project must not
+        send one: GitLab (seen on 19.1 and 19.6) refuses an overwrite whose
+        name is the existing project's own with HTTP 400 "Project namespace
+        name has already been taken", and keeps the existing project's name
+        whatever other name is sent.
         """
         ns_field = "namespace_path" if server_version >= Version(18, 7) else "namespace"
         opened: list[Any] = []
@@ -757,15 +777,12 @@ class GitLabClient:
         def body() -> tuple[Any, dict[str, str]]:
             fh = open(archive, "rb")
             opened.append(fh)
-            encoder = MultipartEncoder(
-                fields={
-                    ns_field: namespace,
-                    "path": path,
-                    "name": name,
-                    "overwrite": "true" if overwrite else "false",
-                    "file": (os.path.basename(archive), fh, "application/gzip"),
-                }
-            )
+            fields: dict[str, Any] = {ns_field: namespace, "path": path}
+            if name is not None:
+                fields["name"] = name
+            fields["overwrite"] = "true" if overwrite else "false"
+            fields["file"] = (os.path.basename(archive), fh, "application/gzip")
+            encoder = MultipartEncoder(fields=fields)
             return encoder, {"Content-Type": encoder.content_type}
 
         try:

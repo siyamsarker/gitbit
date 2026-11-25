@@ -210,6 +210,47 @@ class TestHappyPath:
         world.dst.add_project("g/app", empty_repo=True)
         assert world.run().success
 
+
+class TestPrecreatedDestination:
+    """The user's flow: an empty project with the source's name and path is
+    created on the new server first, then gitbit imports into it."""
+
+    def test_same_named_precreated_project_is_overwritten_without_a_name(
+        self, world: World
+    ) -> None:
+        # Lab, GitLab 19.1.10 and 19.6.1: overwrite=true with the same name was
+        # refused with HTTP 400 "Project namespace name has already been taken".
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        result = world.run()
+        assert result.success, result.message
+        imported = world.dst.imports[0]
+        assert imported["overwrite"] is True and imported.get("name") is None
+        assert world.dst.project("g/app")["name"] == "App"
+        assert "warnings" not in result.message
+
+    def test_precreated_project_keeps_its_own_name_with_a_warning(
+        self, world: World, tmp_path: Path
+    ) -> None:
+        # GitLab keeps the pre-created project's name: the user chose it.
+        world.dst.add_project("g/app", name="App (new)", empty_repo=True)
+        result = world.run()
+        assert result.success, result.message
+        assert "warnings: name" in result.message
+        report = json.loads((tmp_path / "work" / "reports" / "g__app.json").read_text())
+        name = next(c for c in report["projects"][0]["checks"] if c["name"] == "name")
+        assert name["severity"] == "warning" and "App (new)" in name["detail"]
+
+    def test_created_project_is_named_like_the_source(self, world: World) -> None:
+        assert world.run().success
+        assert world.dst.imports[0]["name"] == "App"
+        assert world.dst.project("g/app")["name"] == "App"
+
+    def test_name_taken_by_another_project_fails_the_create(self, world: World) -> None:
+        world.dst.add_project("g/other-path", name="App")
+        result = world.run()
+        assert not result.success
+        assert "Project namespace name has already been taken" in result.message
+
     def test_dry_run_changes_nothing(self, world: World) -> None:
         result = world.run(dry_run=True)
         assert result.success and result.message.startswith("dry-run")

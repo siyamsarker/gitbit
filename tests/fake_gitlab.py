@@ -33,6 +33,7 @@ class FakeGitLab:
         self.import_statuses: list[dict[str, Any]] = [{"import_status": "finished"}]
         self.imports: list[dict[str, Any]] = []
         self.calls: list[str] = []
+        self.searches: list[str] = []  # namespace_projects() searches (read-only)
         self._next_id = 100
 
     # -- helpers for tests ---------------------------------------------------
@@ -96,7 +97,20 @@ class FakeGitLab:
         return dict(p) if p else None
 
     def namespace(self, path: str) -> Optional[dict[str, Any]]:
-        return {"full_path": path} if path in self.namespaces else None
+        if path not in self.namespaces:
+            return None
+        return {"id": sorted(self.namespaces).index(path) + 1, "kind": "group", "full_path": path}
+
+    def namespace_projects(self, namespace: dict[str, Any], search: str) -> list[dict[str, Any]]:
+        """Projects directly in a namespace whose name contains `search` (GitLab:
+        case-insensitive substring search)."""
+        self.searches.append(search)
+        return [
+            dict(p)
+            for p in self.projects.values()
+            if p["path_with_namespace"].rsplit("/", 1)[0] == namespace["full_path"]
+            and search.lower() in str(p["name"]).lower()
+        ]
 
     def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         items = self._resource(path)
@@ -137,13 +151,39 @@ class FakeGitLab:
         return 7
 
     def import_project(self, archive: str, **kwargs: Any) -> dict[str, Any]:
+        """POST /projects/import as GitLab 19.1 / 19.6 answered it in the lab.
+
+        A project's name must be unique in its namespace ("Project namespace
+        name has already been taken", HTTP 400) — also when overwriting the
+        project that has that name. With overwrite and no name (or another
+        name) the pre-existing project's name is kept. Without a name, a new
+        project is named after its path.
+        """
         self.calls.append("import")
         self.imports.append(dict(kwargs, archive=archive))
-        path = f"{kwargs['namespace']}/{kwargs['path']}"
-        existing = self._find(path)
+        namespace, path = kwargs["namespace"], kwargs["path"]
+        full_path = f"{namespace}/{path}"
+        name = kwargs.get("name")
+        existing = self._find(full_path)
+        if existing and not kwargs.get("overwrite"):
+            raise GitLabAPIError(
+                "POST /projects/import returned HTTP 400: "
+                '{"message":"Path has already been taken"}',
+                status=400,
+            )
+        if name is not None and any(
+            p["path_with_namespace"].rsplit("/", 1)[0] == namespace and p["name"] == name
+            for p in self.projects.values()
+        ):
+            raise GitLabAPIError(
+                "POST /projects/import returned HTTP 400: "
+                '{"message":"Project namespace name has already been taken"}',
+                status=400,
+            )
         if existing:
             del self.projects[existing["id"]]
-        return self.add_project(path, name=kwargs["name"])
+            name = existing["name"]
+        return self.add_project(full_path, name=name if name is not None else path)
 
     def import_status(self, project_id: int) -> dict[str, Any]:
         status = self.import_statuses[0]

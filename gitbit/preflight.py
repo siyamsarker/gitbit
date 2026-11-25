@@ -27,7 +27,7 @@ from . import git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError
-from .migrate import MigrationContext, resolve
+from .migrate import MigrationContext, ProjectPlan, resolve
 from .redact import clean
 
 logger = logging.getLogger(__name__)
@@ -158,6 +158,36 @@ def _members_findings(
     return out
 
 
+def _name_clash(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+) -> list[Finding]:
+    """An error if another destination project in the namespace has the source's name.
+
+    A new project gets the source project's name, and GitLab refuses a name
+    another project in the namespace already has (HTTP 400 "Project namespace
+    name has already been taken"). An existing destination project is
+    overwritten without a name, so this is checked only when creating.
+    """
+    name = str(plan.source.get("name") or plan.path)
+    clashes = sorted(
+        str(p.get("path_with_namespace") or p.get("path"))
+        for p in ctx.dst.namespace_projects(plan.dest_namespace, name)
+        if p.get("name") == name
+    )
+    if not clashes:
+        return []
+    return [
+        Finding(
+            "error",
+            project.name,
+            f"destination project '{clashes[0]}' is already named '{name}' in '{plan.namespace}'; "
+            'GitLab would refuse the import ("Project namespace name has already been taken"). '
+            f"Rename that project, or pre-create {project.target_path} (gitbit then imports into "
+            "it and GitLab keeps its name)",
+        )
+    ]
+
+
 def _project_checks(
     ctx: MigrationContext,
     project: MigrationProject,
@@ -176,6 +206,7 @@ def _project_checks(
 
     if plan.dest is None:
         out.append(Finding("info", project.name, f"will create {project.target_path}"))
+        out.extend(_name_clash(ctx, project, plan))
     elif plan.dest_is_empty:
         out.append(
             Finding("info", project.name, f"will overwrite empty project {project.target_path}")

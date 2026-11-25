@@ -274,3 +274,21 @@ class TestFsckCheck:
         )
         check = fsck_check(str(tmp_path), timeout=10)
         assert not check.ok and check.detail == "error: object corrupt"
+
+
+class TestPrecreatedName:
+    def test_name_mismatch_is_a_warning_only_for_a_precreated_destination(self) -> None:
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp = src.add_project("g/a", name="App")
+        dp = dst.add_project("g/a", name="Renamed")
+        created = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert not created["name"].ok and created["name"].severity == "error"
+        precreated = {
+            c.name: c
+            for c in api_checks(src, dst, sp, dp, dest_precreated=True)  # type: ignore[arg-type]
+        }
+        name = precreated["name"]
+        assert not name.ok and name.severity == "warning"
+        assert "GitLab kept its name" in name.detail
+        same = api_checks(src, dst, sp, dict(dp, name="App"), dest_precreated=True)  # type: ignore
+        assert next(c for c in same if c.name == "name").ok

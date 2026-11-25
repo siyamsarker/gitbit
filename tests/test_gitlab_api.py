@@ -261,6 +261,19 @@ class TestTransport:
         assert client.namespace("g/sub") == {"id": 9}
         assert client.app_settings() == {"import_sources": []}
 
+    @responses.activate
+    def test_namespace_projects_of_a_group_and_of_a_user(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/groups/9/projects", json=[{"name": "App"}])
+        responses.get(f"{API}/users/alice/projects", json=[{"name": "Tool"}])
+        group = {"id": 9, "kind": "group", "full_path": "g/sub", "path": "sub"}
+        user = {"id": 4, "kind": "user", "full_path": "alice", "path": "alice"}
+        assert client.namespace_projects(group, "App") == [{"name": "App"}]
+        assert client.namespace_projects(user, "Tool") == [{"name": "Tool"}]
+        group_query = responses.calls[0].request.params
+        assert group_query["search"] == "App" and group_query["include_subgroups"] == "false"
+        assert group_query["with_shared"] == "false"
+        assert responses.calls[1].request.params["search"] == "Tool"
+
 
 def public_dns(host: str) -> list[str]:
     """Test resolver: every hostname resolves to a public address."""
@@ -933,6 +946,32 @@ class TestImport:
         assert b"g/sub" in body
         assert b'name="overwrite"\r\n\r\ntrue' in body
         assert b"archive-bytes" in body
+
+    @staticmethod
+    def _fields(request: requests.PreparedRequest) -> bytes:
+        body = request.body.read() if hasattr(request.body, "read") else request.body
+        return body if isinstance(body, bytes) else body.to_string()
+
+    @responses.activate
+    def test_name_is_sent_only_when_given(self, client: GitLabClient, tmp_path: Path) -> None:
+        """Lab (GitLab 19.1 / 19.6): overwriting a project with the same `name`
+        fails with HTTP 400 'Project namespace name has already been taken'; the
+        overwrite must be sent without a name (GitLab keeps the project's own)."""
+        responses.post(f"{API}/projects/import", status=201, json={"id": 1})
+        for name in ("App", None):
+            client.import_project(
+                self._archive(tmp_path),
+                namespace="g",
+                path="app",
+                name=name,
+                overwrite=name is None,
+                server_version=Version(19, 6),
+            )
+        with_name, without_name = (self._fields(c.request) for c in responses.calls)
+        assert b'name="name"\r\n\r\nApp' in with_name
+        assert b'name="name"' not in without_name
+        assert b'name="path"\r\n\r\napp' in without_name
+        assert b'name="overwrite"\r\n\r\ntrue' in without_name
 
     @responses.activate
     def test_upload_retried_on_429_with_fresh_body(
