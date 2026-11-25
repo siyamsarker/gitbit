@@ -1406,3 +1406,33 @@ class TestInterruption:
         cancel.request(signal.SIGINT)
         with pytest.raises(OperationCancelled):
             cancel.sleep(30)
+
+
+class TestReviewFollowUps:
+    def test_interrupt_during_parity_is_recorded_as_interrupted(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        def interrupted_push(repo: Any, *a: Any, **k: Any) -> RepoResult:
+            cancel.request(signal.SIGINT)  # Ctrl-C while git pushes
+            return RepoResult(repo.name, False, "interrupted (SIGINT): git push", interrupted=True)
+
+        world.sync.side_effect = interrupted_push
+        result = world.run()
+        assert result.interrupted and not result.success
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        data = json.loads(path.read_text())
+        assert data["status"] == "interrupted" and data["failed_stage"] == "parity"
+
+    @pytest.mark.parametrize(
+        "attrs, empty",
+        [
+            ({"empty_repo": True, "default_branch": "main"}, True),
+            ({"empty_repo": False, "default_branch": None}, False),  # the field decides
+            ({"default_branch": None}, True),  # older servers without the field
+            ({"default_branch": "main"}, False),
+        ],
+    )
+    def test_repo_confirmed_empty(self, attrs: dict, empty: bool) -> None:
+        assert migrate._repo_confirmed_empty(attrs) is empty

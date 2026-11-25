@@ -606,6 +606,8 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
             git_follow_redirects=g.git_follow_redirects,
         )
         if not result.success:
+            if result.interrupted:
+                raise OperationCancelled(f"git parity sync of {label}: {result.message}")
             raise MigrationError(f"git parity sync of {label} failed: {result.message}")
 
 
@@ -673,8 +675,14 @@ def wiki_confirmed_empty(client: GitLabClient, project: dict[str, Any]) -> bool:
 
 
 def _repo_confirmed_empty(project: dict[str, Any]) -> bool:
-    """True if the API says a project's repository has no commits."""
-    return project.get("empty_repo") is True or not project.get("default_branch")
+    """True if the API says a project's repository has no commits.
+
+    empty_repo decides when the server sends it; only an older server without
+    the field is judged by a missing default branch.
+    """
+    if "empty_repo" in project:
+        return project["empty_repo"] is True
+    return not project.get("default_branch")
 
 
 def _refs_check(
