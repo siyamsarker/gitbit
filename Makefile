@@ -13,7 +13,7 @@
 # Security steps:
 #   bandit     static security lint of gitbit/ (findings are fixed or justified inline
 #              with `# nosec <ID>`; https://bandit.readthedocs.io/en/latest/config.html).
-#   pip-audit  known vulnerabilities in the pinned runtime dependencies. Needs network
+#   pip-audit  known vulnerabilities in the pinned runtime and dev dependencies. Needs network
 #              access: it queries the PyPI vulnerability API (https://pypi.org/project/pip-audit/).
 #              --disable-pip audits the hashed pins as written, without installing them.
 #
@@ -34,6 +34,7 @@ CACHE   ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/gitbit-check
 LOCK_PYTHON       ?= python3.11
 PIP_TOOLS_VERSION := 7.7.0
 LOCK_ARGS         ?=
+LOCK_FILES        := requirements/runtime.txt requirements/dev.txt
 
 export PYTHONDONTWRITEBYTECODE := 1
 export BLACK_CACHE_DIR := $(CACHE)/black
@@ -74,14 +75,18 @@ security: bandit audit
 bandit:
 	$(PYTHON) -m bandit -r gitbit -q
 
+# Both lock files: the dev tools run on the release machine, so they are part of the
+# supply chain too.
 audit: cache-dir
-	@echo "$(PYTHON) -m pip_audit -r requirements/runtime.txt --require-hashes --disable-pip"
-	@$(PYTHON) -m pip_audit -r requirements/runtime.txt --require-hashes --disable-pip \
-		--progress-spinner off --cache-dir $(CACHE)/pip-audit || \
-		{ echo "pip-audit failed: a pinned runtime dependency has a known vulnerability" \
+	@for lock in $(LOCK_FILES); do \
+		echo "$(PYTHON) -m pip_audit -r $$lock --require-hashes --disable-pip"; \
+		$(PYTHON) -m pip_audit -r $$lock --require-hashes --disable-pip \
+			--progress-spinner off --cache-dir $(CACHE)/pip-audit || \
+		{ echo "pip-audit failed for $$lock: a pinned dependency has a known vulnerability" \
 			"(listed above; update it with make lock LOCK_ARGS=\"--upgrade-package <name>\")," \
 			"or the vulnerability service could not be reached (pip-audit needs network" \
-			"access to pypi.org)." >&2; exit 1; }
+			"access to pypi.org)." >&2; exit 1; }; \
+	done
 
 test: cache-dir
 	COVERAGE_FILE=$(CACHE)/coverage $(PYTHON) $(PYTEST) --cov-fail-under=100

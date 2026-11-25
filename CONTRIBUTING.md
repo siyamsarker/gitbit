@@ -21,7 +21,7 @@ make check                                     # lint, types, security, tests on
 make check-all PYTHONS="python3.11 python3.14" # the same, tests on every listed interpreter
 ```
 
-`make check` runs Black, isort, flake8, strict mypy, `bandit -r gitbit -q`, `pip-audit -r requirements/runtime.txt --require-hashes --disable-pip` and the test suite with 100% coverage. Every interpreter in `PYTHONS` needs the dev dependencies.
+`make check` runs Black, isort, flake8, strict mypy, `bandit -r gitbit -q`, `pip-audit -r <lock> --require-hashes --disable-pip` for both `requirements/runtime.txt` and `requirements/dev.txt` (the dev tools run on the release machine, so they are part of the supply chain) and the test suite with 100% coverage. Every interpreter in `PYTHONS` needs the dev dependencies.
 
 - **bandit** findings must be fixed, or, if the code is deliberate, justified on that line with `# nosec <ID> # <reason>` naming only that check (e.g. `# nosec B603 # argv list, never a shell`). Never use a bare `# nosec` or skip a whole check. Put the reason after a second `#`: bandit reads the words directly after `nosec` as check names.
 - **pip-audit** needs network access to pypi.org. If it reports a vulnerability, update that package (see below); if it cannot reach the service, the gate fails with a message saying so.
