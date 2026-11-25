@@ -14,6 +14,11 @@ Only the endpoints the migration needs are implemented. Every request:
   - follows redirects itself (see "Redirects" below),
   - fails at once on a TLS error (e.g. an untrusted certificate: retrying
     cannot help), naming the server and the ca_bundle setting,
+  - never puts a request URL into a message or log line: requests' and
+    urllib3's exception texts embed it, and on a redirect hop to object
+    storage it carries a signed query string clean() cannot recognise; a
+    network error is reported as its class, the OS reason and the origin
+    (scheme://host:port) of the hop that failed (_network_reason),
   - retries idempotent requests (GET) on connection errors, HTTP 429 and
     HTTP 5xx with exponential backoff, honouring Retry-After (seconds or an
     HTTP-date) up to _MAX_RETRY_AFTER seconds; a server asking for a longer
@@ -164,7 +169,8 @@ def _redirect_target(current_url: str, location: str) -> tuple[str, _Origin]:
         prepared = _prepared(urljoin(current_url, location))
         return prepared, _origin(prepared)
     except (ValueError, requests.RequestException) as e:
-        raise GitLabAPIError(f"invalid redirect location: {e}") from e
+        # The parser's message quotes the URL (it may carry a signed query).
+        raise GitLabAPIError(f"invalid redirect location ({type(e).__name__})") from e
 
 
 def _resolve(host: str) -> list[str]:
@@ -238,6 +244,30 @@ def _error_text(resp: requests.Response) -> str:
         return raw.decode(resp.encoding or "utf-8", errors="replace")
     except LookupError:  # the server named a charset Python does not know
         return raw.decode("utf-8", errors="replace")
+
+
+def _network_reason(error: BaseException) -> str:
+    """'<exception class>' or '<class>: <OS reason>' for a network or I/O error.
+
+    Never str(error): requests and urllib3 put the full request URL into
+    their messages, and on a redirect hop to object storage it carries a
+    signed query string (X-Amz-Signature=...) that clean() cannot recognise.
+    Only the operating system's reason (strerror, e.g. 'Connection
+    refused') found in the exception's causes is added.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [error]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.strerror:
+            return f"{type(error).__name__}: {current.strerror}"
+        reason = getattr(current, "reason", None)
+        causes = [reason, current.__cause__, current.__context__, *current.args]
+        stack.extend(c for c in causes if isinstance(c, BaseException))
+    return type(error).__name__
 
 
 def _origin_str(origin: _Origin) -> str:
@@ -361,23 +391,29 @@ class GitLabClient:
                     body_factory=body_factory,
                 )
                 if resp.status_code in ok and not stream:
-                    resp.content  # noqa: B018 # read the body now
+                    try:
+                        resp.content  # noqa: B018 # read the body now
+                    except requests.RequestException as e:
+                        e.gitbit_origin = _origin(resp.url or url)  # type: ignore[attr-defined]
+                        raise
             except requests.exceptions.SSLError as e:
                 # A certificate the trust store rejects is rejected again on every
-                # attempt: fail at once (retrying cost about a minute).
+                # attempt: fail at once (retrying cost about a minute). The hop
+                # that failed is named by its origin only (see _network_reason).
+                where = _origin_str(getattr(e, "gitbit_origin", self._origin))
                 raise GitLabAPIError(
-                    clean(
-                        f"{method} {path}: TLS certificate verification failed for "
-                        f"{self.base_url} ({e}). If this server's certificate is issued by "
-                        'a private or self-signed CA, set "ca_bundle" for this server in '
-                        "the config to a PEM file containing that CA"
-                    )
+                    f"{method} {path}: TLS certificate verification failed "
+                    f"({type(e).__name__}) for {where}. If this server's certificate is "
+                    'issued by a private or self-signed CA, set "ca_bundle" for this server '
+                    "in the config to a PEM file containing that CA"
                 ) from e
             except requests.RequestException as e:
+                where = _origin_str(getattr(e, "gitbit_origin", self._origin))
+                reason = f"{method} {path}: {_network_reason(e)} ({where})"
                 if idempotent and attempt < _MAX_ATTEMPTS:
-                    self._backoff(attempt, None, f"{method} {path}: {e}")
+                    self._backoff(attempt, None, reason)
                     continue
-                raise GitLabAPIError(clean(f"{method} {path} failed: {e}")) from e
+                raise GitLabAPIError(f"{reason}: request failed") from e
 
             if resp.status_code in ok:
                 return resp
@@ -463,13 +499,17 @@ class GitLabClient:
                     verify=self._verify,
                     allow_redirects=False,
                 )
-            except requests.RequestException:
-                raise  # network errors: retried by the caller
+            except requests.RequestException as e:
+                # Network errors are retried by the caller, which names the hop
+                # that failed by this origin (never its URL: see _network_reason).
+                e.gitbit_origin = current  # type: ignore[attr-defined]
+                raise
             except ValueError as e:
                 # Even with allow_redirects=False, Session.send pre-parses the
                 # next redirect with urllib, which raises on e.g. 'http://[x]/'.
+                # Its message quotes the URL, so only the class is shown.
                 raise GitLabAPIError(
-                    clean(f"{label}: invalid redirect location or URL: {e}")
+                    f"{label}: invalid redirect location or URL ({type(e).__name__})"
                 ) from e
             location = resp.headers.get("Location")
             if resp.status_code not in _REDIRECT_STATUSES or not location:
@@ -781,7 +821,10 @@ class GitLabClient:
                         fh.write(chunk)
                         written += len(chunk)
             except (OSError, requests.RequestException) as e:
-                raise GitLabAPIError(clean(f"Export download failed: {e}")) from e
+                where = _origin_str(_origin(resp.url or self.api))
+                raise GitLabAPIError(
+                    f"Export download failed ({where}): {_network_reason(e)}"
+                ) from e
             finally:
                 resp.close()
             if expected.isdigit() and int(expected) != written:

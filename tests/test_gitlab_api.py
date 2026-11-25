@@ -180,7 +180,7 @@ class TestTransport:
         with pytest.raises(GitLabAPIError) as exc:
             client.current_user()
         assert len(responses.calls) == 1 and sleeps == []
-        assert f"TLS certificate verification failed for {BASE}" in str(exc.value)
+        assert f"TLS certificate verification failed (SSLError) for {BASE}:443" in str(exc.value)
         assert '"ca_bundle"' in str(exc.value)
 
     @responses.activate
@@ -1115,3 +1115,137 @@ class TestClientFor:
         assert c.api == API
         assert c._session.verify == "/ca.pem"
         assert c._redirect_hosts == frozenset({"minio.internal"})
+
+
+class TestNoSignedUrlInMessages:
+    """Security review: requests' exception text embeds the full request URL. On
+    a redirect hop to object storage that URL carries a signed query string
+    (X-Amz-Signature=...), which clean() cannot recognise as a secret. Messages
+    name the origin of the hop that failed, never its path or query."""
+
+    SIGNED = "https://objects.example.net/bucket/exports/p7.tar.gz?X-Amz-Signature=SECRETSIG"
+
+    def _assert_safe(self, text: str) -> None:
+        assert "SECRETSIG" not in text and "X-Amz" not in text
+        assert "/bucket/exports" not in text and "p7.tar.gz" not in text
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "error, expected",
+        [
+            (
+                requests.exceptions.SSLError(f"certificate verify failed for url: {SIGNED}"),
+                "TLS certificate verification failed",
+            ),
+            (
+                requests.exceptions.ConnectionError(
+                    f"HTTPSConnectionPool(host='objects.example.net', port=443): Max retries "
+                    f"exceeded with url: {SIGNED} (Caused by NewConnectionError('refused'))"
+                ),
+                "ConnectionError",
+            ),
+        ],
+        ids=["ssl", "connection"],
+    )
+    def test_failed_redirect_hop_is_named_by_origin_only(
+        self,
+        storage_client: GitLabClient,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        error: Exception,
+        expected: str,
+    ) -> None:
+        responses.get(
+            f"{API}/projects/7/export/download", status=302, headers={"Location": self.SIGNED}
+        )
+        responses.get(self.SIGNED, body=error)
+        with pytest.raises(GitLabAPIError) as exc:
+            storage_client.download_export(7, str(tmp_path / "a.tar.gz"))
+        message = str(exc.value)
+        assert expected in message
+        assert "https://objects.example.net:443" in message
+        assert "gl.example.com" not in message.split(":", 1)[1]  # the failing hop, not the API
+        self._assert_safe(message)
+        self._assert_safe(caplog.text)  # retry log lines too
+
+    @responses.activate
+    def test_ssl_error_message_has_class_and_fixed_reason(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/user",
+            body=requests.exceptions.SSLError("weird text ?token=SECRETSIG /secret/path"),
+        )
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        message = str(exc.value)
+        assert message.startswith(
+            "GET /user: TLS certificate verification failed (SSLError) for "
+            "https://gl.example.com:443."
+        )
+        assert '"ca_bundle"' in message
+        assert "SECRETSIG" not in message and "/secret/path" not in message
+
+    @responses.activate
+    def test_broken_download_stream_names_origin_only(
+        self, storage_client: GitLabClient, tmp_path: Path
+    ) -> None:
+        import io
+
+        class Broken(io.RawIOBase):
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                raise OSError(f"connection reset while reading {self_signed}")
+
+        self_signed = self.SIGNED
+        responses.get(
+            f"{API}/projects/7/export/download", status=302, headers={"Location": self.SIGNED}
+        )
+        responses.get(self.SIGNED, body=io.BufferedReader(Broken()))
+        with pytest.raises(GitLabAPIError) as exc:
+            storage_client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert "Export download failed" in str(exc.value)
+        assert "https://objects.example.net:443" in str(exc.value)
+        self._assert_safe(str(exc.value))
+
+    def test_invalid_redirect_location_message_has_no_url(self) -> None:
+        from gitbit.gitlab_api import _redirect_target
+
+        with pytest.raises(GitLabAPIError) as exc:
+            _redirect_target(f"{API}/x", "https://[::1/path?X-Amz-Signature=SECRETSIG")
+        assert "invalid redirect location" in str(exc.value)
+        self._assert_safe(str(exc.value))
+        assert "SECRETSIG" not in str(exc.value)
+
+    @responses.activate
+    def test_operating_system_reason_is_kept(self, client: GitLabClient, sleeps: list) -> None:
+        refused = ConnectionRefusedError(61, "Connection refused")
+        error = requests.exceptions.ConnectionError(f"pool url: {self.SIGNED}")
+        error.__context__ = refused
+        responses.post(f"{API}/projects/1/export", body=error)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.schedule_export(1)
+        assert str(exc.value) == (
+            "POST /projects/1/export: ConnectionError: Connection refused "
+            "(https://gl.example.com:443): request failed"
+        )
+
+    @responses.activate
+    def test_body_that_breaks_off_is_retried_and_named_by_origin(
+        self, client: GitLabClient, sleeps: list, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import io
+
+        class Broken(io.RawIOBase):
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                raise OSError("reset while reading /api/v4/user?private_token=SECRETSIG")
+
+        responses.get(f"{API}/user", status=200, body=io.BufferedReader(Broken()))
+        responses.get(f"{API}/user", json={"username": "u"})
+        assert client.current_user() == {"username": "u"}
+        assert len(sleeps) == 1
+        assert "https://gl.example.com:443" in caplog.text
+        assert "SECRETSIG" not in caplog.text
