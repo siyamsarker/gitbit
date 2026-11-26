@@ -198,9 +198,12 @@ class TestTransport:
         with pytest.raises(GitLabAPIError) as exc:
             client.current_user()
         message = str(exc.value)
-        assert (
-            f"the configured ca_bundle /etc/ssl/wrong-ca.pem does not verify this server "
-            f"({BASE}:443)" in message
+        # Lab: the sentence after the full stop started with a lowercase 'the'.
+        assert message == (
+            f"GET /user: TLS certificate verification failed (SSLError) for {BASE}:443. "
+            f"The configured ca_bundle /etc/ssl/wrong-ca.pem does not verify this server "
+            f"({BASE}:443): point ca_bundle at a PEM file containing the CA that issued its "
+            "certificate"
         )
         assert "set " not in message and sleeps == []
 

@@ -425,7 +425,7 @@ class GitLabClient:
                 where = _origin_str(getattr(e, "gitbit_origin", self._origin))
                 if isinstance(self._verify, str):
                     advice = (
-                        f"the configured ca_bundle {self._verify} does not verify this server "
+                        f"The configured ca_bundle {self._verify} does not verify this server "
                         f"({where}): point ca_bundle at a PEM file containing the CA that "
                         "issued its certificate"
                     )
