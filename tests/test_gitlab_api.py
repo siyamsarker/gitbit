@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import os
 import stat
-import threading
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
@@ -17,6 +16,7 @@ import responses
 
 from gitbit.exceptions import GitLabAPIError, UnsafePathError
 from gitbit.gitlab_api import GitLabClient, Version, client_for
+from tests import servers
 
 BASE = "https://gl.example.com"
 API = f"{BASE}/api/v4"
@@ -703,14 +703,8 @@ def http_server(respond: Callable[[BaseHTTPRequestHandler], None]) -> Iterator[t
         def log_message(self, *args: object) -> None:
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with servers.serve(Handler) as server:  # bounded: tests/servers.py
         yield server.server_port, seen
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def _json_ok(h: BaseHTTPRequestHandler) -> None:

@@ -11,6 +11,7 @@ from gitbit.auth import TOKEN_ENV_VAR, build_auth_env, child_env, read_token, sa
 from gitbit.config import AuthConfig
 from gitbit.exceptions import AuthError
 from gitbit.redact import redact
+from tests import servers
 
 URL = "https://gitlab.example.com/g/p.git"
 
@@ -432,26 +433,23 @@ def ssh_loaded_identities(identity: str, home) -> list[str]:
     """Run real `ssh -v -i <identity>` against a local TCP listener; return its
     "identity file ..." debug lines (ssh loads identities right after connecting)."""
     import os
-    import socket
     import threading
     import time
 
-    server = socket.socket()
-    server.bind(("127.0.0.1", 0))
-    server.listen(4)
+    server = servers.listening_socket()  # accept() times out: the thread always ends
 
     def accept() -> None:
         while True:
             try:
                 conn, _ = server.accept()
-            except OSError:
+            except OSError:  # closed, or socket.timeout
                 return
             time.sleep(1)
             conn.close()
 
     threading.Thread(target=accept, daemon=True).start()
     try:
-        result = subprocess.run(
+        result = servers.run(
             [
                 "ssh",
                 "-v",
@@ -916,11 +914,14 @@ class TestGitRedirects:
             build_auth_env(None, {}, follow_redirects=True)
         )
 
-    @pytest.mark.parametrize("follow, reaches_target", [(False, False), (True, True)])
-    def test_real_git_redirect(self, follow: bool, reaches_target: bool) -> None:
-        """A server redirecting the clone URL elsewhere is not followed by default."""
-        import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+    @pytest.fixture()
+    def redirect_server(self):
+        """An HTTP server redirecting '/g/p.git/...' to '/other.git/...'; yields (url, hits).
+
+        Bounded (tests/servers.py): a stalled git connection can block neither
+        the server nor its shutdown.
+        """
+        from http.server import BaseHTTPRequestHandler
 
         hits: list[str] = []
 
@@ -938,59 +939,31 @@ class TestGitRedirects:
             def log_message(self, *args: object) -> None:
                 pass
 
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}/g/p.git"
-            result = subprocess.run(
-                ["git", "ls-remote", url],
-                env=build_auth_env(None, child_env(), url=url, follow_redirects=follow),
-                capture_output=True,
-                text=True,
-            )
-        finally:
-            server.shutdown()
-            server.server_close()
+        with servers.serve(Handler) as server:
+            yield f"http://127.0.0.1:{server.server_port}/g/p.git", hits
+
+    @pytest.mark.parametrize("follow, reaches_target", [(False, False), (True, True)])
+    def test_real_git_redirect(self, redirect_server, follow: bool, reaches_target: bool) -> None:
+        """A server redirecting the clone URL elsewhere is not followed by default."""
+        url, hits = redirect_server
+        result = servers.run(
+            ["git", "ls-remote", url],
+            env=servers.low_speed_env(
+                build_auth_env(None, child_env(), url=url, follow_redirects=follow)
+            ),
+            capture_output=True,
+            text=True,
+        )
         assert result.returncode != 0
         assert any(p.startswith("/g/p.git/") for p in hits)
         assert any(p.startswith("/other.git/") for p in hits) is reaches_target
-
-    @pytest.fixture()
-    def redirect_server(self):
-        """An HTTP server redirecting '/g/p.git/...' to '/other.git/...'; yields (url, hits)."""
-        import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-
-        hits: list[str] = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                hits.append(self.path)
-                if self.path.startswith("/g/p.git/"):
-                    self.send_response(302)
-                    self.send_header("Location", self.path.replace("/g/p.git/", "/other.git/"))
-                else:
-                    self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *args: object) -> None:
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}/g/p.git", hits
-        finally:
-            server.shutdown()
-            server.server_close()
 
     @staticmethod
     def _plant(where: str, repo, key: str, value: str) -> None:
         cmd = ["git", "config", "--global", key, value] if where == "home" else None
         if cmd is None:
             cmd = ["git", "config", key, value]
-        subprocess.run(cmd, cwd=repo, check=True, env=child_env())
+        servers.run(cmd, cwd=repo, check=True, env=child_env())
 
     @staticmethod
     def _generic_only(follow: str) -> dict[str, str]:
@@ -1013,12 +986,17 @@ class TestGitRedirects:
 
         url, hits = redirect_server
         repo = tmp_path / "m.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+        servers.run(["git", "init", "-q", "--bare", str(repo)], check=True)
         self._plant(where, repo, f"http.{url}{suffix}.followRedirects", value)
 
         def ls_remote(env: dict[str, str]) -> None:
             hits.clear()
-            subprocess.run(["git", "ls-remote", url], cwd=repo, env=env, capture_output=True)
+            servers.run(
+                ["git", "ls-remote", url],
+                cwd=repo,
+                env=servers.low_speed_env(env),
+                capture_output=True,
+            )
 
         if suffix == "//":
             # The threat: git matches '<url>/' against the planted '<url>//' key,

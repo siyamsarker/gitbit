@@ -101,7 +101,7 @@ class TestMainGroup:
 
         thread = threading.Thread(target=worker, name="w1")
         thread.start()
-        thread.join()
+        thread.join(10)
         err = capsys.readouterr().err
         assert "Exception in thread w1" in err and "ValueError: oops https://***@h/x" in err
         assert token not in err
