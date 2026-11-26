@@ -150,6 +150,7 @@ import os
 import re
 import shutil
 import subprocess  # nosec B404 # gitbit drives git and git-lfs; see _run_command()
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
@@ -349,26 +350,47 @@ def _execute(
         subprocess.TimeoutExpired: The command ran longer than `timeout`.
         FileNotFoundError:         The executable does not exist.
     """
-    pipe = subprocess.PIPE if capture_output else None
-    process = cancel.spawn(
-        cmd, cwd=cwd, env=env, stdin=stdin, stdout=pipe, stderr=pipe, text=text, errors=errors
-    )
-    try:
-        if cancel.requested():  # requested while it was starting
-            cancel.kill_group(process)
+    # Output goes to unlinked temporary files, not pipes: git is then waited
+    # for without being reaped (cancel.wait_exit), so its process group can
+    # still be killed safely before reap() — and no pipe can fill up.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        process = cancel.spawn(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            stdout=out if capture_output else None,
+            stderr=err if capture_output else None,
+        )
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except BaseException:  # timeout, KeyboardInterrupt (commands without handlers), ...
-            cancel.kill_group(process)
-            process.communicate()
-            raise
-        if cancel.requested():
-            # git has exited; a grandchild (e.g. one that ignores SIGTERM) must not
-            # outlive it.
-            cancel.kill_group(process)
-    finally:
-        cancel.release(process)
+            if cancel.requested():  # requested while it was starting
+                cancel.kill_group(process)
+            try:
+                exited = cancel.wait_exit(process, timeout)
+            except BaseException:  # KeyboardInterrupt (no handlers installed), ...
+                cancel.kill_group(process)
+                cancel.reap(process)
+                raise
+            if not exited or cancel.requested():
+                # Timed out, or interrupted: kill the whole group — also a
+                # grandchild that ignores SIGTERM — while git is un-reaped.
+                cancel.kill_group(process)
+            cancel.reap(process)
+        finally:
+            cancel.release(process)
+        if not exited:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        stdout, stderr = (_decoded(f, text, errors) if capture_output else None for f in (out, err))
     return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
+def _decoded(fh: Any, text: bool, errors: str) -> Any:
+    """A captured output file's content: bytes, or text with universal newlines."""
+    fh.seek(0)
+    data = fh.read()
+    if not text:
+        return data
+    return data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _run_command(

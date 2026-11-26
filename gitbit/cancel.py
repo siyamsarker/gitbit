@@ -20,8 +20,11 @@ normal code may hold, no threads):
     install_handlers) logs the interruption and, after GRACE_SECONDS,
     SIGKILLs the process group of every child signalled — even when the
     group's leader (git) exited and only a grandchild is left. A git command
-    stopped this way raises OperationCancelled (never retried), and its
-    group is SIGKILLed once git has exited, so no grandchild survives;
+    stopped this way raises OperationCancelled (never retried); its group is
+    SIGKILLed once git has exited but before git is reaped, so no grandchild
+    survives. A group is only ever signalled while its leader is un-reaped
+    (running or a zombie): after reap() its ID may belong to an unrelated
+    process;
   - a second signal SIGKILLs the children's groups at once.
 
 The command then records a result for every finished repository or project
@@ -38,9 +41,11 @@ import atexit
 import contextlib
 import logging
 import os
+import select
 import signal
 import subprocess  # nosec B404 # git children are started here; see git_ops._run_command()
 import threading
+import time
 from typing import Any, Callable, Iterator, Optional
 
 from .exceptions import OperationCancelled
@@ -59,6 +64,10 @@ _children: set[subprocess.Popen[Any]] = set()
 _signalled: list[subprocess.Popen[Any]] = []  # children signalled by the first request
 _signal: list[Optional[int]] = [None]
 _timers: list[threading.Timer] = []  # pending SIGKILLs of request(), cancelled by reset()
+_watchers: list[threading.Event] = []  # stop events of install_handlers() watchers
+# Children being reaped (or reaped): their process group ID may be reused once
+# the group is empty, so they are never signalled again (see _signal_group).
+_reaping: set[subprocess.Popen[Any]] = set()
 
 
 def requested() -> bool:
@@ -98,14 +107,28 @@ def reset() -> None:
         for timer in _timers:
             timer.cancel()
         _timers.clear()
+        for stop in _watchers:
+            stop.set()
+        _watchers.clear()
 
 
 def _signal_group(process: subprocess.Popen[Any], sig: int) -> None:
-    """Send sig to the process group of a child started by spawn()."""
-    try:
-        os.killpg(process.pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass  # the whole group is gone
+    """Send sig to the process group of a child started by spawn() — only while
+    the child (the group's leader) has not been reaped.
+
+    An un-reaped child, running or a zombie, keeps its PID and so its process
+    group ID reserved; after reap() the ID may be reused by an unrelated
+    process, so it is never signalled again. The check and kill(2) happen
+    under the lock reap() marks the child with, so no thread (nor a signal
+    handler interrupting reap() in the main thread) can reap it in between.
+    """
+    with _lock:
+        if process in _reaping or process.returncode is not None:
+            return
+        try:
+            os.killpg(process.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass  # the whole group is gone
 
 
 def _kill_survivors(signalled: list[subprocess.Popen[Any]]) -> None:
@@ -116,9 +139,7 @@ def _kill_survivors(signalled: list[subprocess.Popen[Any]]) -> None:
     started later (e.g. after reset()) is never touched.
     """
     for process in signalled:
-        if process.poll() is None:
-            logger.warning("git process %s did not stop after SIGTERM; killing it", process.pid)
-        _signal_group(process, signal.SIGKILL)
+        _signal_group(process, signal.SIGKILL)  # skipped once the child was reaped
 
 
 def _trigger(signum: Optional[int]) -> bool:
@@ -170,9 +191,62 @@ def spawn(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
 
 
 def release(process: subprocess.Popen[Any]) -> None:
-    """Stop tracking a child that has exited."""
+    """Stop tracking a child that has exited and was reaped."""
     with _lock:
         _children.discard(process)
+        _reaping.discard(process)
+
+
+def reap(process: subprocess.Popen[Any]) -> int:
+    """Reap an exited child (wait()); from now on its group is never signalled."""
+    with _lock:
+        _reaping.add(process)
+    return process.wait()
+
+
+def wait_exit(process: subprocess.Popen[Any], timeout: float) -> bool:
+    """Wait until a child has exited WITHOUT reaping it; False on timeout.
+
+    The child stays a zombie, so its process group ID cannot be reused and
+    the caller may still SIGKILL the group (grandchildren) before reap().
+    kqueue (macOS, BSD) or waitid(WNOWAIT) (Linux) are used.
+    """
+    if hasattr(select, "kqueue"):
+        return _wait_exit_kqueue(process, timeout)
+    return _wait_exit_waitid(process, timeout)  # pragma: no cover - Linux (no kqueue)
+
+
+def _wait_exit_kqueue(process: subprocess.Popen[Any], timeout: float) -> bool:
+    queue = select.kqueue()
+    try:
+        event = select.kevent(
+            process.pid,
+            filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+            fflags=select.KQ_NOTE_EXIT,
+        )
+        try:
+            return bool(queue.control([event], 1, timeout))
+        except ProcessLookupError:
+            return True  # exited before the event was registered (still a zombie)
+    finally:
+        queue.close()
+
+
+def _wait_exit_waitid(process: subprocess.Popen[Any], timeout: float) -> bool:
+    # getattr: not every platform's os module (and type stubs) has waitid;
+    # the defaults are Linux's values, where this path is used.
+    waitid = getattr(os, "waitid")
+    flags = getattr(os, "WEXITED", 4) | os.WNOHANG | getattr(os, "WNOWAIT", 0x01000000)
+    deadline = time.monotonic() + timeout
+    delay = 0.001
+    while waitid(getattr(os, "P_PID", 1), process.pid, flags) is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+    return True
 
 
 def kill_group(process: subprocess.Popen[Any]) -> None:
@@ -215,11 +289,13 @@ def _watch(stop: threading.Event) -> None:
 def install_handlers() -> Callable[[], None]:
     """Route SIGINT, SIGTERM, SIGHUP and SIGQUIT to the interruption (main thread only).
 
-    Returns a function that restores the previous handlers. A pending
-    escalation still SIGKILLs the children it signalled, so call it only
-    once the command's results are saved.
+    Returns a function that restores the previous handlers and stops the
+    watcher (a pending escalation is dropped): call it once the command's
+    children are reaped and its results saved.
     """
     stop = threading.Event()
+    with _lock:
+        _watchers.append(stop)
     watcher = threading.Thread(target=_watch, args=(stop,), name="gitbit-cancel", daemon=True)
     watcher.start()
     previous = {sig: signal.signal(sig, _handler) for sig in SIGNALS}
@@ -227,8 +303,8 @@ def install_handlers() -> Callable[[], None]:
     def restore() -> None:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        if not _event.is_set():
-            stop.set()  # nothing to escalate; otherwise let the watcher finish its job
+        # The command has reaped its children by now: no escalation may follow.
+        stop.set()
 
     return restore
 

@@ -201,9 +201,10 @@ class TestGrandchildren:
         )
         grandchild = _wait_for_lines(pidfile, 1)
         cancel.request(signal.SIGTERM)
-        process.wait(10)  # the leader exits on SIGTERM
+        assert cancel.wait_exit(process, 10)  # the leader exits on SIGTERM (not reaped)
+        assert _wait_dead(grandchild) == []  # the escalation killed the group
+        cancel.reap(process)
         cancel.release(process)
-        assert _wait_dead(grandchild) == []
 
     def test_run_command_leaves_no_grandchild(self, tmp_path: Path) -> None:
         pidfile = tmp_path / "pids"
@@ -323,3 +324,137 @@ class TestTimerScope:
             bystander.wait(10)
             for process in (bystander, target):
                 cancel.release(process)
+
+
+class TestNoSignalAfterReap:
+    """Security review: a process group ID may be reused once its leader was
+    reaped and the group is empty; gitbit never signals it after reap()."""
+
+    def test_stale_escalation_after_reap_signals_nothing(self, mocker: Any) -> None:
+        process = cancel.spawn(["true"])
+        assert cancel.wait_exit(process, 10)
+        cancel.reap(process)
+        killpg = mocker.patch("gitbit.cancel.os.killpg")
+        cancel._kill_survivors([process])
+        cancel.kill_group(process)
+        cancel.release(process)
+        cancel._kill_survivors([process])  # also once it is no longer tracked
+        killpg.assert_not_called()
+
+    def test_child_being_reaped_is_skipped(self, mocker: Any) -> None:
+        process = cancel.spawn(["sleep", "60"])
+        killpg = mocker.patch("gitbit.cancel.os.killpg")
+        with cancel._lock:
+            cancel._reaping.add(process)  # as reap() marks it before wait()
+        cancel.kill_group(process)
+        killpg.assert_not_called()
+        mocker.stopall()
+        with cancel._lock:
+            cancel._reaping.discard(process)
+        cancel.kill_group(process)
+        cancel.reap(process)
+        cancel.release(process)
+
+    def test_restore_drops_a_pending_escalation(
+        self, mocker: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(cancel, "GRACE_SECONDS", 0.3)
+        process = cancel.spawn(["sleep", "60"])
+        restore = cancel.install_handlers()
+        cancel._trigger(signal.SIGTERM)  # what the handler does
+        assert cancel.wait_exit(process, 10)
+        restore()  # the command is done
+        killpg = mocker.patch("gitbit.cancel.os.killpg")
+        time.sleep(0.6)
+        killpg.assert_not_called()
+        cancel.reap(process)
+        cancel.release(process)
+
+    def test_reset_stops_watchers_and_timers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(cancel, "GRACE_SECONDS", 60)
+        process = cancel.spawn(["sh", "-c", "trap '' TERM; sleep 60"])
+        time.sleep(0.2)
+        restore = cancel.install_handlers()
+        cancel.request(signal.SIGTERM)
+        assert cancel._timers and cancel._watchers
+        cancel.reset()
+        assert not cancel._timers and not cancel._watchers
+        restore()
+        cancel.kill_group(process)
+        cancel.reap(process)
+        cancel.release(process)
+
+
+class TestWaitExit:
+    def test_kqueue_wait_does_not_reap(self) -> None:
+        process = cancel.spawn(["sleep", "60"])
+        assert cancel._wait_exit_kqueue(process, 0.1) is False  # still running
+        cancel.kill_group(process)
+        assert cancel._wait_exit_kqueue(process, 10) is True
+        assert process.returncode is None  # a zombie, not reaped
+        assert cancel.reap(process) == -signal.SIGKILL
+        cancel.release(process)
+
+    def test_kqueue_wait_for_a_vanished_pid(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Queue:
+            def control(self, *a: Any) -> list:
+                raise ProcessLookupError
+
+            def close(self) -> None:
+                pass
+
+        import select
+
+        monkeypatch.setattr(select, "kqueue", lambda: Queue())
+        monkeypatch.setattr(select, "kevent", lambda *a, **k: None)
+        assert cancel._wait_exit_kqueue(type("P", (), {"pid": 1})(), 1) is True
+
+    def test_waitid_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The Linux path (waitid with WNOWAIT), with a fake waitid where the
+        platform has none."""
+        answers = [None, None, object()]
+        calls: list[tuple] = []
+
+        def waitid(idtype: int, pid: int, options: int) -> Any:
+            calls.append((idtype, pid, options))
+            return answers.pop(0)
+
+        monkeypatch.setattr(os, "waitid", waitid, raising=False)
+        proc = type("P", (), {"pid": 4242})()
+        assert cancel._wait_exit_waitid(proc, 10) is True
+        assert len(calls) == 3 and all(c[1] == 4242 for c in calls)
+        assert all(c[2] & os.WNOHANG for c in calls)
+        answers[:] = [None] * 1000
+        assert cancel._wait_exit_waitid(proc, 0.05) is False
+
+
+class TestExecute:
+    def test_keyboard_interrupt_kills_and_reaps_the_child(self, mocker: Any) -> None:
+        from gitbit import git_ops
+
+        started: list[Any] = []
+        real_spawn = cancel.spawn
+
+        def spawn(cmd: list[str], **kwargs: Any) -> Any:
+            started.append(real_spawn(cmd, **kwargs))
+            return started[-1]
+
+        mocker.patch("gitbit.git_ops.cancel.spawn", side_effect=spawn)
+        mocker.patch("gitbit.git_ops.cancel.wait_exit", side_effect=KeyboardInterrupt)
+        with pytest.raises(KeyboardInterrupt):
+            git_ops._run_command(["sleep", "60"])
+        assert started[0].returncode == -signal.SIGKILL
+
+    def test_output_decoding(self, tmp_path: Path) -> None:
+        import tempfile
+
+        from gitbit.git_ops import _decoded
+
+        with tempfile.TemporaryFile() as fh:
+            fh.write(b"a\r\nb\rc\xff")
+            assert _decoded(fh, False, "replace") == b"a\r\nb\rc\xff"
+            assert _decoded(fh, True, "replace") == "a\nb\nc\ufffd"
+
+    def test_large_output_cannot_block(self) -> None:
+        result = _run_command(["sh", "-c", "head -c 5000000 /dev/zero | tr '\\0' x"])
+        assert len(result.stdout) == 5_000_000
