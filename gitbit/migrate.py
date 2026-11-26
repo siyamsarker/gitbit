@@ -761,6 +761,24 @@ def _expected_name(plan: ProjectPlan) -> Optional[str]:
     return name
 
 
+def _refreshed_name(journal: Journal, plan: ProjectPlan) -> Optional[str]:
+    """journal.dest_name for a rerun on gitbit's own destination.
+
+    The destination's current name, when it is a real name - the user may
+    have renamed it since the last run, and a temporary name GitLab leaves
+    must then be replaced by that name, not the old one. A temporary name
+    (a rename back that failed) or gitbit's in-flight upload keeps the
+    recorded name; a journal without one (gitbit < 0.5.x) gets
+    _expected_name().
+    """
+    dest = plan.dest or {}
+    current = str(dest.get("name") or "")
+    in_flight = dest.get("id") in journal.uploads
+    if current and not is_temporary_name(current) and not in_flight:
+        return current
+    return journal.dest_name or _expected_name(plan)
+
+
 def _settle_uploads(
     ctx: MigrationContext, project: MigrationProject, journal: Journal, notes: list[str]
 ) -> None:
@@ -1327,8 +1345,8 @@ def migrate_project(
             journal.dest_precreated = plan.dest is not None
             journal.dest_name = _expected_name(plan)
             journal.stages = [s for s in journal.stages if s in ("snapshot", "export")]
-        elif journal.dest_name is None:
-            journal.dest_name = _expected_name(plan)  # a journal of gitbit < 0.5.x
+        else:
+            journal.dest_name = _refreshed_name(journal, plan)
         if ctx.force_overwrite:
             # --force-overwrite: export and import again, whatever was done. The
             # current destination stays recorded as gitbit's (if it is) until a

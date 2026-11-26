@@ -320,6 +320,67 @@ class TestPrecreatedDestination:
         assert world.dst.updates == []
         assert world.dst.project("g/app")["name"] == "Renamed by someone"
 
+    def _journal(self, world: World) -> dict:
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        return json.loads(path.read_text())
+
+    def test_a_rename_by_the_user_between_runs_is_the_name_kept(self, world: World) -> None:
+        """Review L5: dest_name was fixed on the first run, so a re-import whose
+        temporary name GitLab left would have restored the OLD name."""
+        world.dst.add_project("g/app", name="My App", empty_repo=True)
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success  # gitbit's import is in place, parity failed
+        assert self._journal(world)["dest_name"] == "My App"
+        world.dst.update_project(world.dst.project("g/app")["id"], name="Renamed")  # the user
+        world.dst.updates.clear()
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, True, "ok")
+        world.dst.keep_temporary_name = True
+        world.ctx.force_overwrite = True
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.project("g/app")["name"] == "Renamed"
+        assert "renamed it back to 'Renamed'" in result.message
+        assert self._journal(world)["dest_name"] == "Renamed"
+
+    @pytest.mark.parametrize(
+        "dest, recorded, expected",
+        [
+            ({"id": 1, "name": "Renamed"}, "My App", "Renamed"),  # the user's new name
+            ({"id": 1, "name": "gitbit-import-0123456789abcdef app"}, "My App", "My App"),
+            ({"id": 7, "name": "Upload"}, "My App", "My App"),  # gitbit's in-flight upload
+            ({"id": 1, "name": "gitbit-import-0123456789abcdef app"}, None, "App"),  # < 0.5.x
+        ],
+    )
+    def test_refreshed_name(self, dest: dict, recorded: Any, expected: str) -> None:
+        jr = journal.Journal("g__app", "g/app", "g/app", dest_name=recorded, uploads=[7])
+        plan = migrate.ProjectPlan(source={"name": "App"}, dest=dest, namespace="g", path="app")
+        assert migrate._refreshed_name(jr, plan) == expected
+
+    def test_failed_rename_is_retried_by_retry_failed(self, world: World) -> None:
+        """Review L6: the resume at the parity step renames again."""
+        world.dst.add_project("g/app", name="My App", empty_repo=True)
+        world.dst.keep_temporary_name = True
+        original = world.dst.update_project
+        calls = {"n": 0}
+
+        def fails_once(pid: int, **attrs: Any) -> dict:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise GitLabAPIError("PUT /projects/1 returned HTTP 502", status=502)
+            return original(pid, **attrs)
+
+        world.dst.update_project = fails_once  # type: ignore[method-assign]
+        first = world.run()
+        assert not first.success and "rename it to 'My App' by hand" in first.message
+        assert "--retry-failed - it resumes at the git parity step" in first.message
+        temporary = world.dst.project("g/app")["name"]
+        assert migrate.is_temporary_name(temporary)
+        assert self._journal(world)["dest_name"] == "My App"  # not the temporary name
+        result = world.run()  # --retry-failed
+        assert result.success, result.message
+        assert world.dst.project("g/app")["name"] == "My App"
+        assert world.dst.calls.count("import") == 1  # resumed, not imported again
+
     def test_leftover_temporary_name_on_the_destination_is_replaced_by_the_sources(
         self, world: World
     ) -> None:
