@@ -697,24 +697,28 @@ def _interruptible(resume: str, note: str = "") -> Iterator[None]:
     Ctrl-C only escalates the stop of git, it cannot interrupt the save. If an
     interruption was requested, the command then exits with 128 + the signal
     number (130 SIGINT, 143 SIGTERM, 129 SIGHUP, 131 SIGQUIT), also when the
-    block itself ended with an error exit.
+    block itself ended with an error exit. From the moment that is decided
+    (cancel.finish) until the process exits, these signals are ignored: a
+    further Ctrl-C cannot end gitbit by signal instead of exit code 130.
     """
     cancel.reset()
     restore = cancel.install_handlers()
+    error_exit: SystemExit | None = None
     try:
         yield
-    except SystemExit:
-        if not cancel.requested():
-            raise
+    except SystemExit as e:
+        error_exit = e
     finally:
-        restore()
-    if cancel.requested():
+        interrupted = cancel.finish(restore)
+    if interrupted:
         _echo(
             f"Interrupted ({cancel.signal_name()}). {note + ' ' if note else ''}"
             f"Re-run with: {resume}",
             err=True,
         )
         sys.exit(cancel.exit_code())
+    if error_exit is not None:
+        raise error_exit
 
 
 def _run_selected(

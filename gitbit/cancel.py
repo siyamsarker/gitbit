@@ -30,7 +30,9 @@ normal code may hold, no threads):
 The command then records a result for every finished repository or project
 and an 'interrupted' one for those in flight or never started, saves the
 state, and exits with 128 + the signal number: 130 (SIGINT), 143 (SIGTERM),
-129 (SIGHUP), 131 (SIGQUIT). At interpreter exit any child still tracked
+129 (SIGHUP), 131 (SIGQUIT). Once that is decided (finish()), the four
+signals are ignored until the process exits, so a further Ctrl-C cannot end
+it by the signal instead. At interpreter exit any child still tracked
 is SIGKILLed (atexit). SIGKILL to gitbit itself cannot be handled: its git
 children then run on until they finish or hit their own timeout.
 """
@@ -292,11 +294,12 @@ def _watch(stop: threading.Event) -> None:
             return
 
 
-def install_handlers() -> Callable[[], None]:
+def install_handlers() -> Callable[..., None]:
     """Route SIGINT, SIGTERM, SIGHUP and SIGQUIT to the interruption (main thread only).
 
-    Returns a function that restores the previous handlers and stops the
-    watcher (a pending escalation is dropped): call it once the command's
+    Returns restore(*, ignore=False): it puts the previous handlers back
+    (ignore=True: SIG_IGN instead, see finish()) and stops the watcher (a
+    pending escalation is dropped). Call it, or finish(), once the command's
     children are reaped and its results saved.
     """
     stop = threading.Event()
@@ -306,13 +309,52 @@ def install_handlers() -> Callable[[], None]:
     watcher.start()
     previous = {sig: signal.signal(sig, _handler) for sig in SIGNALS}
 
-    def restore() -> None:
+    def restore(*, ignore: bool = False) -> None:
         for sig, handler in previous.items():
-            signal.signal(sig, handler)
+            signal.signal(sig, signal.SIG_IGN if ignore else handler)
         # The command has reaped its children by now: no escalation may follow.
         stop.set()
 
     return restore
+
+
+def ignore_signals() -> None:
+    """Ignore SIGINT, SIGTERM, SIGHUP and SIGQUIT from now on (main thread only).
+
+    For a process whose exit code is decided (128 + the interrupting signal):
+    a further Ctrl-C can then no longer end it by that signal (exit status
+    -2 instead of 130) between saving its state and exiting.
+    """
+    for sig in SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def finish(restore: Callable[..., None]) -> bool:
+    """End a command's interruptible part; True if it was interrupted.
+
+    Interrupted: every one of SIGNALS is ignored from now until the process
+    exits - the exit code is decided, so a second Ctrl-C after the state was
+    saved cannot kill the process by signal before sys.exit(130). Otherwise
+    the previous handlers are restored. The watcher stops either way.
+
+    The decision is taken with SIGNALS blocked in this (main) thread and
+    after they are ignored: one pending for this thread counts as an
+    interruption; one another thread took whose Python handler has not run
+    yet is dropped (the command's work is done). So an interrupted command
+    never has a default handler back, whichever thread a signal reaches.
+    """
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        pending = signal.sigpending()
+        for sig in SIGNALS:
+            if sig in pending:
+                _trigger(sig)
+        ignore_signals()  # also discards what is pending (POSIX)
+        interrupted = requested()
+        restore(ignore=interrupted)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+    return interrupted
 
 
 @contextlib.contextmanager

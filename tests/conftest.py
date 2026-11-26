@@ -50,12 +50,19 @@ def _restore_excepthooks() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _no_interruption() -> Iterator[None]:
-    """An interruption requested by one test (cancel.request()) never leaks into another."""
+    """An interruption requested by one test (cancel.request()) never leaks into
+    another, nor do the signal handlers of an interrupted command (it ignores
+    the signals until it exits: cancel.finish)."""
+    import signal
+
     from gitbit import cancel
 
+    handlers = {sig: signal.getsignal(sig) for sig in cancel.SIGNALS}
     cancel.reset()
     yield
     cancel.reset()
+    for sig, handler in handlers.items():
+        signal.signal(sig, handler)
 
 
 @pytest.fixture(autouse=True)

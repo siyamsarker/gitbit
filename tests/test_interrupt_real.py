@@ -7,6 +7,7 @@ no state update. These tests run the CLI as its own process and signal it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -222,7 +223,15 @@ def test_second_ctrl_c_cannot_lose_the_state(
     tmp_path: Path, slow_remote: tuple[Path, Path, Path], harness: str
 ) -> None:
     """Review: the handlers were removed before the state was saved, so a second
-    Ctrl-C raised KeyboardInterrupt there and state.json was never written."""
+    Ctrl-C raised KeyboardInterrupt there and state.json was never written.
+    Lab (Linux, 2 of 6 runs): a second Ctrl-C after the state was saved but
+    before exit(130) ended gitbit by the signal (-2).
+
+    Deterministic: after the first Ctrl-C, Ctrl-C is sent again every 10 ms
+    until gitbit exits, so a signal reaches every stage of the shutdown -
+    while git is stopped, while the state is saved, and between the save and
+    the exit. The outcome must always be exit code 130 with the state saved.
+    """
     home, config, pidfile = slow_remote
     log = tmp_path / "out.log"
     if harness == "sync-all":
@@ -234,12 +243,16 @@ def test_second_ctrl_c_cannot_lose_the_state(
     try:
         _wait_for(ready)
         process.send_signal(signal.SIGINT)
-        time.sleep(0.05)
-        process.send_signal(signal.SIGINT)
-        assert process.wait(timeout=60) == 130, log.read_text()
+        deadline = time.monotonic() + 60
+        while process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+            with contextlib.suppress(ProcessLookupError):
+                process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=5) == 130, log.read_text()
     finally:
         if process.poll() is None:
             process.kill()
+            process.wait(timeout=10)
     assert "Traceback" not in log.read_text()
     state = json.loads((home / ".gitbit" / "state.json").read_text())["repos"]
     assert all(entry["last_sync_status"] == "interrupted" for entry in state.values())

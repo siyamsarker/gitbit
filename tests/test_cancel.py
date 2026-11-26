@@ -144,6 +144,39 @@ class TestHandlers:
         record = next(r for r in caplog.records if "received: stopping" in r.getMessage())
         assert record.threadName == "gitbit-cancel"
 
+    def test_finish_without_an_interruption_restores_the_handlers(self) -> None:
+        before = {sig: signal.getsignal(sig) for sig in cancel.SIGNALS}
+        restore = cancel.install_handlers()
+        assert cancel.finish(restore) is False
+        assert {sig: signal.getsignal(sig) for sig in cancel.SIGNALS} == before
+
+    def test_finish_after_an_interruption_ignores_the_signals_until_exit(self) -> None:
+        restore = cancel.install_handlers()
+        cancel.request(signal.SIGTERM)
+        assert cancel.finish(restore) is True
+        assert all(signal.getsignal(sig) is signal.SIG_IGN for sig in cancel.SIGNALS)
+        os.kill(os.getpid(), signal.SIGINT)  # ignored: no KeyboardInterrupt
+        time.sleep(0.05)
+        assert cancel.exit_code() == 143  # the first signal decides
+
+    @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP])
+    def test_signal_pending_at_the_decision_counts_as_an_interruption(self, signum: int) -> None:
+        """A signal that arrives while finish() decides (blocked, pending) is
+        this command's interruption, and is then ignored, never delivered."""
+        restore = cancel.install_handlers()
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+        try:
+            # To this thread: a process-directed signal may go to another thread.
+            signal.pthread_kill(threading.main_thread().ident or 0, signum)
+            assert signum in signal.sigpending()
+            assert not cancel.requested()  # not handled yet
+            assert cancel.finish(restore) is True
+            assert cancel.signal_name() == signal.Signals(signum).name
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})  # discarded: SIG_IGN
+        time.sleep(0.05)
+        assert signum not in signal.sigpending()
+
     def test_handler_only_sets_flags_and_signals(self, mocker: Any) -> None:
         log = mocker.patch.object(cancel.logger, "warning")
         timer = mocker.patch("gitbit.cancel.threading.Timer")

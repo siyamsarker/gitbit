@@ -2096,6 +2096,54 @@ class TestInterruptedBatch:
         assert state["repos"]["RepoA"]["last_sync_status"] == "success"
         assert state["repos"]["RepoB"]["last_sync_status"] == "interrupted"
 
+    @pytest.mark.parametrize("second", [2, 15, 1, 3])
+    def test_a_signal_after_the_state_is_saved_cannot_change_the_exit_code(
+        self, tmp_path, second: int
+    ) -> None:
+        """Lab (R6): a second Ctrl-C after the state was saved but before
+        exit(130) ended gitbit by the signal (status -2): the handlers had been
+        restored. Now the signals are ignored once the exit code is decided."""
+        import os
+        import signal as _signal
+        import time
+
+        from gitbit import cancel
+
+        config = _make_config_file(tmp_path)
+        # What the process had before gitbit's handlers (the default would end
+        # it by the signal, and this test process with it): recorded instead.
+        delivered: list[int] = []
+        for sig in cancel.SIGNALS:
+            _signal.signal(sig, lambda signum, frame: delivered.append(signum))
+
+        def interrupted_batch(*args, **kwargs):
+            cancel.request(_signal.SIGINT)
+            return [RepoResult("RepoA", False, "interrupted", interrupted=True)]
+
+        def echo_then_signal(text: str, err: bool = False) -> None:
+            os.kill(os.getpid(), second)  # between "state saved" and sys.exit(130)
+            time.sleep(0.05)  # Python runs signal handlers here
+
+        with (
+            patch("gitbit.cli.run_parallel", side_effect=interrupted_batch),
+            patch("gitbit.cli._echo", side_effect=echo_then_signal),
+        ):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 130, result.exception
+        assert delivered == []  # never reached the previous (default) handler
+        for sig in cancel.SIGNALS:
+            assert _signal.getsignal(sig) is _signal.SIG_IGN  # until the process exits
+
+    def test_error_exit_without_an_interruption_is_kept(self, tmp_path) -> None:
+        import signal as _signal
+
+        config = _make_config_file(tmp_path)
+        before = _signal.getsignal(_signal.SIGINT)
+        with patch("gitbit.cli.run_parallel", side_effect=lambda *a, **k: [_fail()]):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 1
+        assert _signal.getsignal(_signal.SIGINT) is before
+
     def test_handlers_are_installed_only_around_the_batch(self, tmp_path) -> None:
         import signal as _signal
 
