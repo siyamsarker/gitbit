@@ -427,6 +427,42 @@ class TestIssueLinks:
         checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
         assert checks["issue_links"].ok and checks["issue_links"].detail == "none on the source"
 
+    def test_an_interruption_stops_the_count_at_the_next_issue(self) -> None:
+        """Review M1: one GET per issue for up to 20000 issues ignored Ctrl-C."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        src, sp = self._source({i: [] for i in range(1, 101)})
+        original = src.get_or_none
+        requested: list[str] = []
+
+        def get_or_none(path: str, params: Any = None) -> Any:
+            requested.append(path)
+            if len(requested) == 3:
+                cancel.request(signal.SIGINT)
+            return original(path, params)
+
+        src.get_or_none = get_or_none  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match="counting the issue links"):
+            count_issue_links(src, sp["id"], limit=1000)  # type: ignore[arg-type]
+        assert len(requested) == 3
+        # api_checks (verify) does not turn it into a warning: it propagates.
+        dst = FakeGitLab()
+        dp = dst.add_project("g/a")
+        with pytest.raises(OperationCancelled):
+            api_checks(src, dst, sp, dp)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("link_id", [[1], {"a": 1}, True, 1.0, "1", None])
+    def test_only_integer_link_ids_are_merged(self, link_id: Any) -> None:
+        """Review L1: an unhashable id crashed the count; True / 1.0 merged with 1."""
+        src, sp = self._source(
+            {1: [{"issue_link_id": 1}], 2: [{"issue_link_id": link_id}], 3: [{"issue_link_id": 1}]}
+        )
+        links = count_issue_links(src, sp["id"], limit=10)  # type: ignore[arg-type]
+        assert links.links == 2  # id 1 once, the other one on its own
+
     def test_a_count_that_fails_is_a_warning_not_a_crash(self) -> None:
         src, sp = self._source({1: []})
 

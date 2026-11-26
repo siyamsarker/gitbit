@@ -276,6 +276,28 @@ class TestIssueLinks:
         warning = next(m for m in messages(run(world), "warning") if "issue link" in m)
         assert warning.startswith("issue links: none found (counted on the first 2 issue(s)")
 
+    def test_an_interruption_stops_the_scan_at_the_next_item(self, world: World) -> None:
+        """Review M1: the scan sends a request per issue (and its comments)."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        self._issues(world, {i: [] for i in range(1, 50)})
+        original = world.src.get_or_none
+        links: list[str] = []
+
+        def get_or_none(path: str, params: Any = None) -> Any:
+            if path.endswith("/links"):
+                links.append(path)
+                cancel.request(signal.SIGINT)
+            return original(path, params)
+
+        world.src.get_or_none = get_or_none  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match="contributor scan"):
+            run(world)
+        assert len(links) == 1
+
     def test_links_of_merge_requests_are_not_requested(self, world: World) -> None:
         paths: list[str] = []
         original = world.src.get_or_none

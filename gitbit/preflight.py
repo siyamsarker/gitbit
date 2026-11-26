@@ -28,7 +28,7 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from . import git_ops
+from . import cancel, git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError
@@ -305,6 +305,9 @@ def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
     def read(kind: str, budget: int) -> int:
         lister, count = listers[kind], 0
         while count < budget:
+            # One or more requests per item (comments, issue links), up to
+            # preflight_author_scan_limit items: stop at Ctrl-C / SIGTERM.
+            cancel.check("during the contributor scan")
             item = lister.take()
             if item is _END:
                 break

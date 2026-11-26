@@ -37,8 +37,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Optional, Sequence
 
-from . import git_ops
-from .exceptions import GitMirrorError
+from . import cancel, git_ops
+from .exceptions import GitMirrorError, OperationCancelled
 from .fsutil import atomic_write, resolve_trusted, secure_mkdir
 from .gitlab_api import GitLabClient
 from .redact import clean
@@ -224,12 +224,14 @@ class LinkTally:
     """Distinct issue links seen in GET /projects/:id/issues/:iid/links answers.
 
     A link between two issues of the same project is listed on both: links
-    are counted once by their issue_link_id (an entry without one counts on
-    its own).
+    are counted once by their issue_link_id. Only an int (not a bool) is
+    taken as an id; an entry without one, or with anything else (a list, a
+    string, 1.0, true), counts on its own - server data never decides what
+    is merged or crashes the count.
     """
 
     def __init__(self) -> None:
-        self._seen: set[Any] = set()
+        self._seen: set[int] = set()
         self._anonymous = 0
 
     def read(self, client: GitLabClient, project_id: int, iid: int) -> None:
@@ -237,10 +239,10 @@ class LinkTally:
         links = client.get_or_none(f"/projects/{project_id}/issues/{iid}/links")
         for link in links if isinstance(links, list) else []:
             link_id = link.get("issue_link_id") if isinstance(link, dict) else None
-            if link_id is None:
-                self._anonymous += 1
-            else:
+            if isinstance(link_id, int) and not isinstance(link_id, bool):
                 self._seen.add(link_id)
+            else:
+                self._anonymous += 1
 
     @property
     def count(self) -> int:
@@ -253,11 +255,15 @@ def count_issue_links(client: GitLabClient, project_id: int, limit: int) -> Issu
     GitLab has no project-wide endpoint, only GET /projects/:id/issues/:iid/links,
     so one request per issue, for at most `limit` issues (the list is read
     lazily; one item of look-ahead decides `capped`). See LinkTally.
+
+    Raises:
+        OperationCancelled: Ctrl-C / SIGTERM (checked before every issue).
     """
     tally = LinkTally()
     read = unverifiable = 0
     issues = client.paginate(f"/projects/{project_id}/issues", {"state": "all", "scope": "all"})
     for issue in issues:
+        cancel.check("while counting the issue links")
         if read >= limit:
             return IssueLinks(tally.count, read, True, unverifiable)
         read += 1
@@ -270,9 +276,15 @@ def count_issue_links(client: GitLabClient, project_id: int, limit: int) -> Issu
 
 
 def _issue_links_check(client: GitLabClient, project_id: int, limit: int) -> Check:
-    """Warning: the source's issue links, which the import does not carry."""
+    """Warning: the source's issue links, which the import does not carry.
+
+    An API error becomes a warning; an interruption propagates (verify is
+    then interrupted, never ok).
+    """
     try:
         links = count_issue_links(client, project_id, limit)
+    except OperationCancelled:
+        raise
     except GitMirrorError as e:
         return Check("issue_links", False, f"cannot count the source's issue links: {e}", "warning")
     if not links.links and not links.capped:
