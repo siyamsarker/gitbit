@@ -490,7 +490,7 @@ def import_project(
     and before 19.6 fails an upload without a name in its import job (see
     GitLabClient.import_project). The finished project takes the existing
     project's name (_restore_name() covers a GitLab that leaves the
-    temporary one).
+    temporary one). The temporary name is logged (info) before the upload.
 
     Once the upload is accepted, the journal records the new
     project's ID and created_at, so a failed or interrupted wait leaves the
@@ -502,6 +502,13 @@ def import_project(
     """
     if plan.dest is not None:
         name = temporary_name(plan.path)
+        # Logged so a project GitLab leaves under this name can be traced to this run.
+        logger.info(
+            "[%s] Importing into existing %s as temporary name %r",
+            project.name,
+            project.target_path,
+            name,
+        )
     else:
         name = str(plan.source.get("name") or plan.path)
     try:

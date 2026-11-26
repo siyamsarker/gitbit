@@ -251,6 +251,21 @@ class TestPrecreatedDestination:
         assert world.dst.updates == []  # GitLab restored the name itself
         assert "warnings" not in result.message
 
+    def test_temporary_name_sent_is_logged(self, world: World, caplog) -> None:
+        """Lab: the temporary name sent with an overwrite upload was never logged."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        with caplog.at_level(logging.INFO, logger="gitbit.migrate"):
+            assert world.run().success
+        sent = world.dst.imports[0]["name"]
+        assert f"[g__app] Importing into existing g/app as temporary name '{sent}'" in [
+            r.getMessage() for r in caplog.records if r.levelno == logging.INFO
+        ]
+
+    def test_a_new_project_logs_no_temporary_name(self, world: World, caplog) -> None:
+        with caplog.at_level(logging.INFO, logger="gitbit.migrate"):
+            assert world.run().success
+        assert "temporary name" not in caplog.text
+
     @pytest.mark.parametrize("version", ["19.1.10", "19.6.1"])
     def test_fake_models_both_gitlab_versions(self, world: World, version: str) -> None:
         """The fake's model of the lab: without a unique name 19.1 fails the
