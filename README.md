@@ -805,7 +805,7 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 - **SSH host keys** — `StrictHostKeyChecking` defaults to `accept-new`; pin keys with `known_hosts_file` (implies `yes`). Gitbit's host-key options cannot be overridden by an inherited `GIT_SSH_COMMAND`.
 - **Bounded waits** — a GitLab `Retry-After` (seconds or HTTP-date) is honoured up to 300 s; a server asking for longer fails the request instead of stalling the run.
 - **Path safety** — repository names and project paths are matched in full (a trailing newline is not accepted), cannot contain path separators or start with `.`, so they can never escape `mirrors_dir` or collide with Gitbit's own `.partial/` (clone staging) and `.wikis/` (wiki mirrors) directories; names that differ only by case are rejected as duplicates. Export archives are never extracted to disk.
-- **Fail-fast on permanent errors** — authentication failures, refused pushes (protected branch, declined hook, hidden ref, missing LFS objects) and missing prerequisites are not retried.
+- **Fail-fast on permanent errors** — authentication failures (a refused credential: HTTP 401, `Authentication failed`), operations the server refuses with HTTP 403 (reported as `Permission denied by the server (HTTP 403)` with the server's own message when it sends one, e.g. `"You can't push code to an archived project."` for an archived destination — the token was accepted, so check the project's state and the token user's role rather than the token), refused pushes (protected branch, declined hook, hidden ref, missing LFS objects) and missing prerequisites are not retried.
 - **Config hygiene** — `repos.json` and `migrate.json` are in `.gitignore` by default. Do not commit them to version control.
 
 ### Supply chain

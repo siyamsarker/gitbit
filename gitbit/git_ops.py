@@ -59,7 +59,9 @@ Reliability guarantees
       0-3s random jitter to prevent thundering-herd when many repos fail.
 
   Fast-fail for errors that never succeed on retry
-      AuthError (bad credentials), RemoteRejectedError (protected branch,
+      AuthError (bad credentials), RemoteForbiddenError (the server refuses
+      the operation with HTTP 403, e.g. a push to an archived GitLab
+      project), RemoteRejectedError (protected branch,
       declined hook, hidden ref), RemoteNotFoundError (git or GitLab
       confirms the repository does not exist: see _NOT_FOUND_RE) and
       PrerequisiteError (git/git-lfs missing) are siblings of
@@ -174,6 +176,7 @@ from .exceptions import (
     GitUrlRewriteError,
     OperationCancelled,
     PrerequisiteError,
+    RemoteForbiddenError,
     RemoteNotFoundError,
     RemoteRejectedError,
     TLSTrustOverrideError,
@@ -230,8 +233,20 @@ _AUTH_FAILURE_PATTERNS = (
     "fatal: could not read password",
     "http basic: access denied",
     "the requested url returned error: 401",
-    "the requested url returned error: 403",
 )
+
+# git's line for an HTTP 403 answer. The credentials were accepted but the
+# server refuses the operation (GitLab: "You can't push code to an archived
+# project.", lib/gitlab/git_access.rb; lab, 19.1): RemoteForbiddenError, never
+# retried. Checked after _AUTH_FAILURE_PATTERNS, so a 403 that names a
+# credential failure stays an AuthError.
+_FORBIDDEN_PATTERN = "the requested url returned error: 403"
+
+# What git relays of a text/plain HTTP error body: one 'remote: <line>' per line.
+_REMOTE_LINE_RE = re.compile(r"^remote:[ \t]*(\S.*?)\s*$", re.MULTILINE)
+
+# Characters of the server's message kept in a RemoteForbiddenError's first line.
+_SERVER_MESSAGE_LIMIT = 200
 
 # git's answer when the protocol allowlist (auth._allow_protocols) refuses a
 # transport: "fatal: transport 'ext' not allowed". Never retried.
@@ -326,6 +341,25 @@ def _stderr_text(result: subprocess.CompletedProcess[str]) -> str:
     return truncate(clean(result.stderr.strip()))
 
 
+def _server_message(stderr: str) -> str:
+    """': "<first line the server sent>"' from cleaned git stderr, or '' if none.
+
+    git relays a text/plain HTTP error body as 'remote: ' lines; the first
+    non-empty one is the server's own reason (e.g. GitLab's "You can't push
+    code to an archived project."). `stderr` is already clean()ed (secrets
+    masked, terminal control removed), so cutting the line to
+    _SERVER_MESSAGE_LIMIT characters keeps the message on one line and
+    cannot expose part of a secret.
+    """
+    match = _REMOTE_LINE_RE.search(stderr)
+    if match is None:
+        return ""
+    line = match.group(1)
+    if len(line) > _SERVER_MESSAGE_LIMIT:
+        line = line[:_SERVER_MESSAGE_LIMIT] + "..."
+    return f': "{line}"'
+
+
 def _execute(
     cmd: list[str],
     *,
@@ -411,7 +445,8 @@ def _run_command(
       - shell=False at all times; stdin is /dev/null.
       - Sensitive values are masked in log output and exception messages.
       - In dry-run mode the command is logged but never executed.
-      - Non-zero exit codes raise AuthError (auth failures), RemoteRejectedError
+      - Non-zero exit codes raise AuthError (auth failures), RemoteForbiddenError
+        (HTTP 403: the server refuses the operation), RemoteRejectedError
         (refused pushes) or GitOperationError (everything else).
       - Timeouts and missing executables are wrapped into GitOperationError.
 
@@ -434,6 +469,7 @@ def _run_command(
 
     Raises:
         AuthError:           Non-zero exit and stderr matches an auth pattern.
+        RemoteForbiddenError: Non-zero exit and git reports HTTP 403 (no auth pattern).
         RemoteNotFoundError: Non-zero exit and the remote repository does not exist.
         RemoteRejectedError: Non-zero exit and the remote refused the push.
         PrerequisiteError:   git refused the transport (protocol allowlist).
@@ -491,6 +527,10 @@ def _run_command(
             )
         if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
             raise AuthError(f"Authentication failed {detail}")
+        if _FORBIDDEN_PATTERN in stderr_lower:
+            raise RemoteForbiddenError(
+                f"Permission denied by the server (HTTP 403){_server_message(stderr)} {detail}"
+            )
         if any(p in stderr_lower for p in _REJECTION_PATTERNS):
             raise RemoteRejectedError(f"Remote rejected the push {detail}")
         if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
@@ -602,11 +642,13 @@ def _retryable_run(
       Attempt 4: ~16s wait
       Attempt 5: ~32s wait (capped at 60s)
 
-    Only GitOperationError is retried. AuthError, RemoteRejectedError and
-    PrerequisiteError propagate immediately after the first attempt.
+    Only GitOperationError is retried. AuthError, RemoteForbiddenError,
+    RemoteRejectedError and PrerequisiteError propagate immediately after the
+    first attempt.
 
     Raises:
-        AuthError / RemoteRejectedError: Immediately on the first occurrence.
+        AuthError / RemoteForbiddenError / RemoteRejectedError: Immediately on
+                           the first occurrence.
         GitOperationError: After all 5 retry attempts have been exhausted.
     """
     return _with_retry(
@@ -677,6 +719,7 @@ def clone_mirror(
         UnsafePathError:          If '.partial' is a symlink or not private.
         UnsafeGitConfigError:     If git config would make the fetch unsafe.
         AuthError:                If git reports an authentication failure.
+        RemoteForbiddenError: If the server refuses it (HTTP 403).
         GitOperationError:        If a step fails after all retry attempts.
     """
     check_disk_space(local_dir, MIN_FREE_GB)
@@ -750,6 +793,7 @@ def fetch_mirror(
 
     Raises:
         AuthError:         If git reports an authentication failure.
+        RemoteForbiddenError: If the server refuses it (HTTP 403).
         GitOperationError: If the fetch fails after all retry attempts.
     """
     _run_command(
@@ -795,6 +839,7 @@ def push_mirror(
 
     Raises:
         AuthError:           If git reports an authentication failure.
+        RemoteForbiddenError: If the server refuses it (HTTP 403).
         RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
         GitOperationError:   If git push fails after all retry attempts.
     """
@@ -1153,6 +1198,7 @@ def lfs_fetch_all(
         PrerequisiteError:    If git-lfs is not installed.
         UnsafeLfsConfigError: If .lfsconfig has a disallowed key or endpoint.
         AuthError:            If git reports an authentication failure.
+        RemoteForbiddenError: If the server refuses it (HTTP 403).
         GitOperationError:    If the LFS fetch fails after all retry attempts.
     """
     ensure_lfs()
@@ -1189,6 +1235,7 @@ def lfs_push_all(
         PrerequisiteError:    If git-lfs is not installed.
         UnsafeLfsConfigError: If .lfsconfig has a disallowed key or endpoint.
         AuthError:            If git reports an authentication failure.
+        RemoteForbiddenError: If the server refuses it (HTTP 403).
         GitOperationError:    If the LFS push fails after all retry attempts
                               (including objects missing locally).
     """

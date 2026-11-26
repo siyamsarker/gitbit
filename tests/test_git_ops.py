@@ -144,6 +144,110 @@ class TestRunCommand:
             _retryable_run(["git", "push", "origin"])
         assert call_count == 1  # must not retry
 
+    # git's stderr for an HTTP error answer: a text/plain body is relayed as
+    # 'remote: ' lines, then 'fatal: unable to access ...: The requested URL
+    # returned error: <code>'. GitLab answers a push to an archived project
+    # with 403 "You can't push code to an archived project." (lib/gitlab/
+    # git_access.rb ERROR_MESSAGES[:archived], a ForbiddenError; lab: 19.1).
+    ARCHIVED_PUSH = (
+        "remote: You can't push code to an archived project.\n"
+        "fatal: unable to access 'https://new.example.com/g/app.git/': The requested URL "
+        "returned error: 403\n"
+    )
+
+    def test_http_403_is_a_permission_refusal_with_the_servers_message(self, mocker) -> None:
+        """Lab: a push to an archived destination was labelled 'Authentication failed'."""
+        from gitbit.exceptions import RemoteForbiddenError
+
+        mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", self.ARCHIVED_PUSH),
+        )
+        with pytest.raises(RemoteForbiddenError) as exc:
+            _run_command(["git", "push", "--mirror", "--", "https://new.example.com/g/app.git"])
+        message = str(exc.value)
+        assert message.startswith(
+            "Permission denied by the server (HTTP 403): \"You can't push code to an archived "
+            'project." (exit 128): git push --mirror -- https://new.example.com/g/app.git\n'
+        )
+        assert "Authentication failed" not in message
+        assert not isinstance(exc.value, (AuthError, GitOperationError))
+
+    def test_http_403_without_a_server_message(self, mocker) -> None:
+        from gitbit.exceptions import RemoteForbiddenError
+
+        stderr = (
+            "fatal: unable to access 'https://h/g/app.git/': The requested URL returned "
+            "error: 403\n"
+        )
+        mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        with pytest.raises(RemoteForbiddenError) as exc:
+            _run_command(["git", "ls-remote"])
+        assert str(exc.value).startswith(
+            "Permission denied by the server (HTTP 403) (exit 128): git ls-remote\n"
+        )
+
+    def test_server_message_of_a_403_is_cleaned_and_capped(self, mocker) -> None:
+        from gitbit.exceptions import RemoteForbiddenError
+
+        register_secret("glpat-forbidden-SECRET")
+        stderr = (
+            "remote: \x1b[31mdenied\x1b[0m for glpat-forbidden-SECRET " + "x" * 5000 + "\n"
+            "remote: second line\n"
+            "fatal: unable to access 'https://h/g.git/': The requested URL returned error: 403\n"
+        )
+        mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        with pytest.raises(RemoteForbiddenError) as exc:
+            _run_command(["git", "push"])
+        first_line = str(exc.value).split("\n")[0]
+        quoted = "denied for *** " + "x" * (200 - len("denied for *** "))
+        assert first_line == (
+            f'Permission denied by the server (HTTP 403): "{quoted}..." (exit 128): git push'
+        )
+        assert "glpat-forbidden-SECRET" not in str(exc.value)
+
+    def test_http_403_is_not_retried(self, mocker) -> None:
+        from gitbit.exceptions import RemoteForbiddenError
+        from gitbit.git_ops import _retryable_run
+
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", self.ARCHIVED_PUSH),
+        )
+        with pytest.raises(RemoteForbiddenError):
+            _retryable_run(["git", "push", "origin"])
+        assert mock_run.call_count == 1
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            # GitLab's answer to a wrong or expired token (HTTP 401).
+            "remote: HTTP Basic: Access denied. If a password was provided for Git "
+            "authentication, the password was incorrect or you're required to use a token "
+            "instead of a password.\n"
+            "fatal: Authentication failed for 'https://h/g/app.git/'\n",
+            "fatal: unable to access 'https://h/g/app.git/': The requested URL returned error: "
+            "401\n",
+            # A 403 that names a credential failure stays an authentication failure.
+            "remote: HTTP Basic: Access denied\n"
+            "fatal: unable to access 'https://h/g/app.git/': The requested URL returned error: "
+            "403\n",
+        ],
+    )
+    def test_credential_failures_stay_authentication_failures(self, mocker, stderr: str) -> None:
+        mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        with pytest.raises(AuthError, match="^Authentication failed"):
+            _run_command(["git", "fetch"])
+
     def test_redact_args_hides_credential_in_log(self, mocker, caplog) -> None:
         import logging
 
