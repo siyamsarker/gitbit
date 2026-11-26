@@ -158,8 +158,22 @@ def is_temporary_name(name: str) -> bool:
 def is_upload_path(target_path: str, path: str) -> bool:
     """True if `path` is where GitLab puts an overwrite import of `target_path`
     until it finishes: '<target path>-<32 lowercase hex digits>' (lab, 19.1 and
-    19.6), in the same namespace."""
-    return re.fullmatch(re.escape(target_path) + _UPLOAD_SUFFIX_RE, path) is not None
+    19.6), in the same namespace.
+
+    The target part is compared ignoring case (GitLab's paths are
+    case-insensitive: the config may spell it differently than the server);
+    the suffix must be exactly GitLab's lowercase hex.
+    """
+    head, suffix = path[: len(target_path)], path[len(target_path) :]
+    return (
+        head.casefold() == target_path.casefold()
+        and re.fullmatch(_UPLOAD_SUFFIX_RE, suffix) is not None
+    )
+
+
+def same_path(a: str, b: str) -> bool:
+    """True if two GitLab project paths name the same project (case-insensitive)."""
+    return a.casefold() == b.casefold()
 
 
 @dataclass
@@ -595,7 +609,9 @@ def _discard_failed_upload(
         seen its import end before),
       - its created_at is the one recorded at upload time,
       - its path is exactly '<target path>-<32 lowercase hex>', i.e. in the
-        target namespace (an overwrite's temporary path).
+        target namespace (an overwrite's temporary path; the target part
+        ignoring case, like GitLab - safe because the ID, created_at and
+        'failed' guards still apply).
 
     Otherwise it is only reported. DELETE marks a project for deletion: since
     GitLab 18.0 it stays (marked_for_deletion_on) until the instance's
@@ -621,7 +637,7 @@ def _discard_failed_upload(
     if upload is None:
         return
     path = str(upload.get("path_with_namespace") or "")
-    if path == project.target_path:
+    if same_path(path, project.target_path):
         # A new project (create path) is imported at the target path itself:
         # it is the destination, gitbit's own (imported), which the next run
         # overwrites. Not a leftover.

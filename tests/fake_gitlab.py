@@ -74,8 +74,13 @@ class FakeGitLab:
         self.data[project["id"]][resource] = items
 
     def _find(self, path_or_id: str | int) -> Optional[dict[str, Any]]:
+        """By ID, or by path ignoring case (GitLab's routes are case-insensitive)."""
         for p in self.projects.values():
-            if str(p["id"]) == str(path_or_id) or p["path_with_namespace"] == path_or_id:
+            if str(p["id"]) == str(path_or_id):
+                return p
+            if isinstance(path_or_id, str) and (
+                p["path_with_namespace"].casefold() == path_or_id.casefold()
+            ):
                 return p
         return None
 
@@ -204,7 +209,8 @@ class FakeGitLab:
             )
         if not existing:
             return self.add_project(full_path, name=name if name is not None else path)
-        temporary = f"{full_path}-{self._next_id + 1:032x}"
+        # Named after the existing project's path (its case may differ from the request's).
+        temporary = f"{existing['path_with_namespace']}-{self._next_id + 1:032x}"
         created = self.add_project(
             temporary, name=name if name is not None else temporary.rsplit("/", 1)[1]
         )

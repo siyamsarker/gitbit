@@ -538,6 +538,49 @@ class TestFailedUploadCleanup:
         assert world.dst.deleted == []
         assert "gitbit did NOT delete it" in result.message
 
+    def test_own_failed_upload_is_deleted_when_the_config_differs_in_case(
+        self, world: World
+    ) -> None:
+        """Review L2: GitLab paths are case-insensitive."""
+        world.project.dest_path = "g/App"
+        pre = world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._fail_import(world)
+        result = world.run()
+        upload = world.dst.deleted
+        assert len(upload) == 1 and upload[0] != pre["id"]
+        assert f"deleted gitbit's failed upload g/app-{upload[0]:032x}" in result.message
+        assert "did NOT delete" not in result.message
+
+    def test_failed_create_at_the_target_in_another_case_gives_no_note(
+        self, world: World, caplog
+    ) -> None:
+        world.project.dest_path = "g/App"
+        original = world.dst.import_project
+
+        def failing_lowercased(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.dst.failed_imports[created["id"]] = "boom"
+            world.dst.projects[created["id"]]["path_with_namespace"] = "g/app"  # server's case
+            return created
+
+        world.dst.import_project = failing_lowercased  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and world.dst.deleted == []
+        assert "did NOT delete" not in result.message and "did NOT delete" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "path, ok",
+        [
+            ("g/App-" + "0" * 32, True),
+            ("G/app-" + "0123456789abcdef" * 2, True),
+            ("g/app-" + "0123456789ABCDEF" * 2, False),  # GitLab's suffix is lowercase hex
+            ("g/app-" + "0" * 31, False),
+            ("g/apps-" + "0" * 32, False),
+        ],
+    )
+    def test_upload_path_ignores_the_case_of_the_target_only(self, path: str, ok: bool) -> None:
+        assert migrate.is_upload_path("g/app", path) is ok
+
     def test_upload_not_in_the_journal_is_not_deleted(self, world: World) -> None:
         world.dst.add_project("g/app", name="App", empty_repo=True)
         jr = journal.Journal("g__app", "g/app", "g/app", source_url=SRC_URL, dest_url=DST_URL)

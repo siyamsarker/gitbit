@@ -201,6 +201,12 @@ class TestLeftoverUploads:
         assert len(info) == 1 and "migrate waits for it" in info[0]
         assert not any("failed GitLab import" in m for m in messages(run(world), "warning"))
 
+    def test_leftover_is_found_when_the_config_differs_in_case(self, world: World) -> None:
+        world.project.dest_path = "g/App"  # GitLab paths are case-insensitive
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.add_project("g/app-" + "a" * 32)
+        assert any("failed GitLab import" in m for m in messages(run(world), "warning"))
+
     @pytest.mark.parametrize("path", ["g/app-tools", "g/app-" + "0" * 31, "g/apps-" + "0" * 32])
     def test_other_projects_are_not_leftovers(self, world: World, path: str) -> None:
         world.dst.add_project(path, name="x app")
