@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -141,6 +143,39 @@ class TestHandlers:
         # Logged by the watcher thread, never inside the signal handler.
         record = next(r for r in caplog.records if "received: stopping" in r.getMessage())
         assert record.threadName == "gitbit-cancel"
+
+    def test_finish_without_an_interruption_restores_the_handlers(self) -> None:
+        before = {sig: signal.getsignal(sig) for sig in cancel.SIGNALS}
+        restore = cancel.install_handlers()
+        assert cancel.finish(restore) is False
+        assert {sig: signal.getsignal(sig) for sig in cancel.SIGNALS} == before
+
+    def test_finish_after_an_interruption_ignores_the_signals_until_exit(self) -> None:
+        restore = cancel.install_handlers()
+        cancel.request(signal.SIGTERM)
+        assert cancel.finish(restore) is True
+        assert all(signal.getsignal(sig) is signal.SIG_IGN for sig in cancel.SIGNALS)
+        os.kill(os.getpid(), signal.SIGINT)  # ignored: no KeyboardInterrupt
+        time.sleep(0.05)
+        assert cancel.exit_code() == 143  # the first signal decides
+
+    @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP])
+    def test_signal_pending_at_the_decision_counts_as_an_interruption(self, signum: int) -> None:
+        """A signal that arrives while finish() decides (blocked, pending) is
+        this command's interruption, and is then ignored, never delivered."""
+        restore = cancel.install_handlers()
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+        try:
+            # To this thread: a process-directed signal may go to another thread.
+            signal.pthread_kill(threading.main_thread().ident or 0, signum)
+            assert signum in signal.sigpending()
+            assert not cancel.requested()  # not handled yet
+            assert cancel.finish(restore) is True
+            assert cancel.signal_name() == signal.Signals(signum).name
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})  # discarded: SIG_IGN
+        time.sleep(0.05)
+        assert signum not in signal.sigpending()
 
     def test_handler_only_sets_flags_and_signals(self, mocker: Any) -> None:
         log = mocker.patch.object(cancel.logger, "warning")
@@ -385,7 +420,14 @@ class TestNoSignalAfterReap:
         cancel.release(process)
 
 
+_NO_KQUEUE = pytest.mark.skipif(
+    not hasattr(select, "kqueue"),
+    reason="select.kqueue exists only on macOS / BSD (Linux uses waitid)",
+)
+
+
 class TestWaitExit:
+    @_NO_KQUEUE
     def test_kqueue_wait_does_not_reap(self) -> None:
         process = cancel.spawn(["sleep", "60"])
         assert cancel._wait_exit_kqueue(process, 0.1) is False  # still running
@@ -395,6 +437,7 @@ class TestWaitExit:
         assert cancel.reap(process) == -signal.SIGKILL
         cancel.release(process)
 
+    @_NO_KQUEUE
     def test_kqueue_wait_for_a_vanished_pid(self, monkeypatch: pytest.MonkeyPatch) -> None:
         class Queue:
             def control(self, *a: Any) -> list:
@@ -402,8 +445,6 @@ class TestWaitExit:
 
             def close(self) -> None:
                 pass
-
-        import select
 
         monkeypatch.setattr(select, "kqueue", lambda: Queue())
         monkeypatch.setattr(select, "kevent", lambda *a, **k: None)
@@ -426,6 +467,39 @@ class TestWaitExit:
         assert all(c[2] & os.WNOHANG for c in calls)
         answers[:] = [None] * 1000
         assert cancel._wait_exit_waitid(proc, 0.05) is False
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="waitid(WNOWAIT) is gitbit's Linux path")
+    def test_real_waitid_wait_does_not_reap(self) -> None:
+        process = cancel.spawn(["sleep", "60"])
+        assert cancel._wait_exit_waitid(process, 0.1) is False  # still running
+        cancel.kill_group(process)
+        assert cancel._wait_exit_waitid(process, 10) is True
+        assert process.returncode is None  # a zombie, not reaped
+        assert cancel.reap(process) == -signal.SIGKILL
+        cancel.release(process)
+
+    def test_wait_exit_works_on_this_platform(self) -> None:
+        """The path wait_exit() chooses here (kqueue or waitid) sees a real exit."""
+        process = cancel.spawn(["true"])
+        assert cancel.wait_exit(process, 10) is True
+        assert process.returncode is None and cancel.reap(process) == 0
+        cancel.release(process)
+
+
+class TestSignalGroup:
+    @pytest.mark.parametrize("error", [ProcessLookupError, PermissionError])
+    def test_a_group_that_is_gone_is_ignored(self, mocker: Any, error: type) -> None:
+        """killpg on a group whose processes are all gone: ESRCH, or EPERM where
+        only a zombie leader is left (macOS)."""
+        process = cancel.spawn(["true"])
+        try:
+            assert cancel.wait_exit(process, 10)
+            killpg = mocker.patch("gitbit.cancel.os.killpg", side_effect=error)
+            cancel.kill_group(process)  # no error
+            killpg.assert_called_once_with(process.pid, signal.SIGKILL)
+        finally:
+            cancel.reap(process)
+            cancel.release(process)
 
 
 class TestExecute:

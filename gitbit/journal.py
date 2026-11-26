@@ -18,20 +18,25 @@ stage boundary, so a failed or interrupted run leaves an exact record:
     "archive_sha256": "9f2c...",
     "archive_time": 1795682100.5,        # when it was downloaded (Unix time)
     "dest_precreated": true,             # the destination existed before gitbit imported
+    "dest_name": "App",                  # the name it must keep (null: gitbit created it)
     "imported": {"4711": "2026-11-25T10:20:01.000Z"},   # project id -> created_at
     "uploads": [4711],                   # uploads whose import is not confirmed ended
     "updated_at": "2026-11-25T10:31:09"
   }
 
-`imported` holds every destination project gitbit's import created, each
-with its created_at (the upload's, then the finished project's). A
-destination project at the target path whose ID AND created_at are listed
-there is gitbit's own import (owns()); migrate may then re-run the project
-without --force-overwrite, unless the journal says the migration succeeded
-(the project may be in use). `uploads` lists the uploads whose import was not
-seen to end: a rerun first waits for each of them (an overwrite import runs
-in a new project at a temporary path, so the target path does not show it
-yet) and never uploads again while one may still be running.
+`imported` holds the destination project gitbit's last completed import
+created and every upload since, each with its created_at (the upload's,
+which the finished project keeps). A destination project at the target path
+whose ID AND created_at are listed there is gitbit's own import (owns());
+migrate may then re-run the project without --force-overwrite, unless the
+journal says the migration succeeded (the project may be in use).
+--force-overwrite keeps that entry until a new import has replaced the
+project, so an interrupted forced run can be finished with --retry-failed.
+`uploads` lists the uploads whose import was not seen to end: a rerun first
+waits for each of them (an overwrite import runs in a new project at a
+temporary path, so the target path does not show it yet) and never uploads
+again while one may still be running; a failed one is deleted if it is
+provably gitbit's own (migrate._discard_failed_upload).
 
 A journal is only used for the migration it was written for: its source and
 target paths and both server URLs must match the configuration (mismatch()),
@@ -79,6 +84,7 @@ class Journal:
     archive_sha256: Optional[str] = None
     archive_time: Optional[float] = None
     dest_precreated: Optional[bool] = None
+    dest_name: Optional[str] = None
     imported: dict[str, Optional[str]] = field(default_factory=dict)
     uploads: list[int] = field(default_factory=list)
     source_url: str = ""
@@ -153,6 +159,8 @@ def load_journal(work_dir: str, name: str) -> Optional[Journal]:
         known = {f.name for f in fields(Journal)}
         journal = Journal(**{k: v for k, v in data.items() if k in known})
         if not isinstance(journal.stages, list) or not isinstance(journal.imported, dict):
+            raise ValueError("unexpected format")
+        if journal.dest_name is not None and not isinstance(journal.dest_name, str):
             raise ValueError("unexpected format")
         if not isinstance(journal.uploads, list) or not all(
             isinstance(u, int) and not isinstance(u, bool) for u in journal.uploads

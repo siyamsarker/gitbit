@@ -16,9 +16,11 @@ failure (the failure is recorded; nothing is assumed to have worked):
   4. Export    — schedule, wait, stream the archive to disk (kept as a
                  backup), check its integrity, and check its git bundle has
                  exactly the source branches and tags from the snapshot.
-  5. Import    — upload with overwrite=true (and no name when overwriting:
-                 GitLab keeps the existing project's name), wait, and fail on
-                 any failed relation reported by GitLab.
+  5. Import    — upload with overwrite=true (with a unique temporary name
+                 when overwriting, see temporary_name(): the finished project
+                 takes the existing project's name), wait, and fail on any
+                 failed relation reported by GitLab. A failed upload that is
+                 provably gitbit's own is deleted (_discard_failed_upload).
   6. Parity    — mirror the repo (and wiki) from source to destination with
                  the git engine (LFS first, forced refs, prune, hidden refs
                  excluded); a repository or wiki without refs is skipped.
@@ -35,8 +37,9 @@ archive when its SHA-256 matches (and it is younger than max_archive_age),
 or by exporting again when the source changed. An upload whose import was
 not seen to end is always waited for first (_settle_uploads): a second
 import never starts while one may run. --force-overwrite restarts the
-project from the export. Every failure message names the exact command to
-run.
+project from the export, keeping gitbit's ownership of the destination
+recorded until a new import replaced it. Every failure message names the
+exact command to run.
 
 Ctrl-C / SIGTERM (cancel.py) stops a project at the next stage or status
 poll; it is recorded as interrupted.
@@ -60,6 +63,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
+import secrets
 import shlex
 import time
 from dataclasses import asdict, dataclass, field
@@ -116,6 +121,64 @@ WIKI_DIR = ".wikis"
 
 # Suffix gitbit < 0.5 used for wiki mirrors ('<mirrors>/<name>__wiki').
 _LEGACY_WIKI_SUFFIX = "__wiki"
+
+# The unique name an overwrite upload is sent with (temporary_name()).
+_TEMPORARY_NAME_PREFIX = "gitbit-import-"
+_TEMPORARY_NAME_RE = re.compile(r"gitbit-import-[0-9a-f]{16}(?: |$)")
+# GitLab's limit on a project name (app/models/project.rb: length maximum 255).
+_PROJECT_NAME_MAX = 255
+
+# Where GitLab puts an overwrite import until it finishes: '<target path>-<32 hex>'.
+_UPLOAD_SUFFIX_RE = r"-[0-9a-f]{32}"
+
+
+def temporary_name(path: str) -> str:
+    """A unique project name for an overwrite upload: 'gitbit-import-<16 hex> <path>'.
+
+    GitLab before 19.6 (lab: 19.1.10) fails an overwrite import sent without
+    a name whenever the archive's project name is the existing project's
+    ("Validation failed: Project namespace name has already been taken"), and
+    refuses one sent with that name at once (HTTP 400); a unique name imports
+    on 19.1 and 19.6, and the finished project takes the existing project's
+    name. GitLab's project name rules (docs.gitlab.com/user/reserved_names,
+    lib/gitlab/regex.rb project_name_regex): letters, digits, emoji, '_',
+    '.', '+', '-' and spaces, starting with a letter, digit, emoji or '_' -
+    no parentheses - and at most 255 characters. A project path only holds
+    letters, digits, '_', '.' and '-', so the name is valid for any path.
+    """
+    token = secrets.token_hex(8)
+    return f"{_TEMPORARY_NAME_PREFIX}{token} {path}"[:_PROJECT_NAME_MAX]
+
+
+def is_temporary_name(name: str) -> bool:
+    """True if `name` is one temporary_name() makes."""
+    return bool(_TEMPORARY_NAME_RE.match(name))
+
+
+def is_upload_path(target_path: str, path: str) -> bool:
+    """True if `path` is where GitLab puts an overwrite import of `target_path`
+    until it finishes: '<target path>-<32 lowercase hex digits>' (lab, 19.1 and
+    19.6), in the same namespace.
+
+    The target part is compared ignoring ASCII case (same_path); the suffix
+    must be exactly GitLab's lowercase hex.
+    """
+    head, suffix = path[: len(target_path)], path[len(target_path) :]
+    return same_path(head, target_path) and re.fullmatch(_UPLOAD_SUFFIX_RE, suffix) is not None
+
+
+# A-Z -> a-z only: GitLab paths are ASCII (letters, digits, '_', '.', '-').
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def same_path(a: str, b: str) -> bool:
+    """True if two GitLab project paths name the same project.
+
+    GitLab's paths are case-insensitive and ASCII, so only A-Z are folded:
+    str.casefold() would also equate e.g. the Kelvin sign (U+212A) with 'k'
+    or 'ß' with 'ss', which no GitLab path can contain.
+    """
+    return a.translate(_ASCII_LOWER) == b.translate(_ASCII_LOWER)
 
 
 @dataclass
@@ -295,14 +358,20 @@ class _StillRunning(MigrationError):
     """A GitLab export or import did not finish within stage_timeout (it may still run)."""
 
 
+class _ImportFailed(MigrationError):
+    """GitLab reported import_status 'failed' for an upload (its import ended)."""
+
+
 def _wait(
     ctx: MigrationContext,
     label: str,
     poll: Callable[[], str],
     done: Callable[[str, float], bool],
     failed: Callable[[str, float], Optional[str]],
+    error: type[MigrationError] = MigrationError,
 ) -> None:
-    """Poll until done() is true; raise MigrationError on failure or timeout."""
+    """Poll until done() is true; raise `error` when failed() names a reason,
+    _StillRunning after stage_timeout."""
     start = ctx.clock()
     interval = ctx.cfg.global_config.poll_interval
     while True:
@@ -311,7 +380,7 @@ def _wait(
         elapsed = ctx.clock() - start
         reason = failed(status, elapsed)
         if reason:
-            raise MigrationError(f"{label} failed: {_server_text(reason)}")
+            raise error(f"{label} failed: {_server_text(reason)}")
         if done(status, elapsed):
             return
         if elapsed > ctx.cfg.global_config.stage_timeout:
@@ -410,46 +479,72 @@ def import_project(
     project: MigrationProject,
     plan: ProjectPlan,
     archive: str,
-    journal: Optional[Journal] = None,
+    journal: Journal,
 ) -> dict[str, Any]:
     """Import the archive into the destination and wait; return the new project.
 
     A new project is given the source project's name. An existing
-    destination project (e.g. created empty by the user beforehand) is
-    overwritten WITHOUT a name: GitLab refuses an overwrite that sends the
-    project's own name ("Project namespace name has already been taken") and
-    keeps the existing name anyway (see GitLabClient.import_project).
+    destination project (e.g. created empty by the user beforehand, or
+    gitbit's own earlier import) is overwritten with a unique temporary
+    name (temporary_name()): GitLab refuses the existing project's own name,
+    and before 19.6 fails an upload without a name in its import job (see
+    GitLabClient.import_project). The finished project takes the existing
+    project's name (_restore_name() covers a GitLab that leaves the
+    temporary one).
 
-    Once the upload is accepted, the journal (if given) records the new
+    Once the upload is accepted, the journal records the new
     project's ID and created_at, so a failed or interrupted wait leaves the
-    destination recognisable as gitbit's own import.
+    destination recognisable as gitbit's own import. If GitLab's import of
+    the upload failed, the upload - a project at '<target path>-<hex>'
+    holding a copy of the repository - is deleted when it is provably
+    gitbit's own (_discard_failed_upload); what happened is added to the
+    error.
     """
+    if plan.dest is not None:
+        name = temporary_name(plan.path)
+    else:
+        name = str(plan.source.get("name") or plan.path)
     try:
         created = ctx.dst.import_project(
             archive,
             namespace=plan.namespace,
             path=plan.path,
-            name=None if plan.dest is not None else str(plan.source.get("name") or plan.path),
+            name=name,
             overwrite=True,
             server_version=ctx.dst_version,
         )
     except GitLabAPIError as e:
+        force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
+        if plan.dest is None:
+            raise MigrationError(
+                f"import upload failed: {e}. The server may still have started the import: "
+                f"check '{project.target_path}' on the destination. If it now holds a partial "
+                f"import, re-run with: {force} (this destroys what is there); otherwise: "
+                f"{_command(ctx, '--retry-failed')}"
+            ) from e
+        # An overwrite imports into a new project at '<target>-<32 hex>'; the
+        # target is only replaced when that import finishes.
+        preflight = " ".join(shlex.quote(a) for a in ("gitbit", "preflight", "-c", ctx.config_path))
         raise MigrationError(
-            f"import upload failed: {e}. The server may still have started the import: "
-            f"check '{project.target_path}' on the destination. If it now holds a partial "
-            f"import, re-run with: {_command(ctx, '--only', project.source_path)} "
-            f"--force-overwrite (this destroys what is there); otherwise: "
-            f"{_command(ctx, '--retry-failed')}"
+            f"import upload failed: {e}. The server may still have started the import, into "
+            f"a new project at '{project.target_path}-<32 hex digits>' ({preflight} lists "
+            "such a project; gitbit did not record it, so delete it by hand if it is there). "
+            f"Then: {_command(ctx, '--retry-failed')}. If that import finished meanwhile and "
+            f"replaced '{project.target_path}', re-run with: {force} (this destroys what is "
+            "there)"
         ) from e
     pid = int(created["id"])
-    if journal is not None:
-        journal.record_import(created)
-        journal.uploads.append(pid)
-        journal.complete("import_started")
-        _save(ctx, journal)
-    dest = await_import(ctx, project, pid)
-    if journal is not None:
-        journal.uploads.remove(pid)
+    journal.record_import(created)
+    journal.uploads.append(pid)
+    journal.complete("import_started")
+    _save(ctx, journal)
+    try:
+        dest = await_import(ctx, project, pid)
+    except _ImportFailed as e:
+        found: list[str] = []
+        _discard_failed_upload(ctx, project, journal, pid, found)
+        raise MigrationError("; ".join([str(e), *found])) from e
+    journal.uploads.remove(pid)
     return dest
 
 
@@ -461,9 +556,11 @@ def await_import(ctx: MigrationContext, project: MigrationProject, pid: int) -> 
     different project at the target path afterwards is not gitbit's import.
 
     Raises:
-        MigrationError: If the import failed, finished with failed relations,
-                        timed out, or the target path holds no project or
-                        another project than the upload.
+        _ImportFailed:  GitLab reports the import failed.
+        _StillRunning:  It did not finish within stage_timeout.
+        MigrationError: It finished with failed relations, or the target
+                        path holds no project or another project than the
+                        upload.
     """
     last: dict[str, Any] = {}
 
@@ -480,6 +577,7 @@ def await_import(ctx: MigrationContext, project: MigrationProject, pid: int) -> 
         lambda status, _: (
             (last.get("import_error") or "unknown error") if status == "failed" else None
         ),
+        error=_ImportFailed,
     )
     relations = last.get("failed_relations") or []
     if relations:
@@ -509,17 +607,198 @@ def await_import(ctx: MigrationContext, project: MigrationProject, pid: int) -> 
     return dest
 
 
-def _settle_uploads(ctx: MigrationContext, project: MigrationProject, journal: Journal) -> None:
+def _discard_failed_upload(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    journal: Journal,
+    pid: int,
+    notes: list[str],
+    upload: Optional[dict[str, Any]] = None,
+) -> None:
+    """Delete gitbit's own upload `pid` whose import GitLab reported 'failed'.
+
+    The caller has seen import_status 'failed' for `pid` (lab, 19.1: the
+    failed upload stays as a project at '<target path>-<32 hex>' holding a
+    full repository copy). It is deleted only if provably gitbit's own
+    failed upload:
+
+      - `pid` is in the journal's uploads (gitbit uploaded it and has not
+        seen its import end before),
+      - its created_at is the one recorded at upload time,
+      - its path is exactly '<target path>-<32 lowercase hex>', i.e. in the
+        target namespace (an overwrite's temporary path; the target part
+        ignoring case, like GitLab - safe because the ID, created_at and
+        'failed' guards still apply).
+
+    Otherwise it is only reported. DELETE marks a project for deletion: since
+    GitLab 18.0 it stays (marked_for_deletion_on / _at) until the instance's
+    retention period ends; before, a background job deletes it shortly after
+    the answer. The project is looked up again to report which: gone,
+    marked for deletion, or (found, not marked) deletion in progress.
+    The upload leaves the journal's uploads (its import ended) and, once
+    deleted, its imported entry. Every outcome is logged and added to
+    `notes`. A missing project is simply forgotten.
+    """
+    if pid not in journal.uploads:
+        return
+    if upload is None:
+        try:
+            upload = ctx.dst.project(pid)
+        except GitLabAPIError as e:
+            _note(
+                notes,
+                project,
+                f"cannot look up gitbit's failed upload (project ID {pid}): {e}; it stays "
+                "recorded and is checked again by the next run",
+            )
+            return
+    journal.uploads.remove(pid)
+    if upload is None:
+        return
+    path = str(upload.get("path_with_namespace") or "")
+    if same_path(path, project.target_path):
+        # A new project (create path) is imported at the target path itself:
+        # it is the destination, gitbit's own (imported), which the next run
+        # overwrites. Not a leftover.
+        return
+    problems = []
+    recorded = journal.imported.get(str(pid))
+    if recorded is None or upload.get("created_at") != recorded:
+        problems.append(f"its created_at {upload.get('created_at')} is not the recorded {recorded}")
+    if not is_upload_path(project.target_path, path):
+        problems.append(f"its path is not {project.target_path}-<32 hex digits>")
+    where = f"{_server_text(path)} (project ID {pid})"
+    if problems:
+        _note(
+            notes,
+            project,
+            f"GitLab left {where} after a failed import; gitbit did NOT delete it "
+            f"({'; '.join(problems)}) — check it and delete it by hand if it is not needed",
+        )
+        return
+    try:
+        ctx.dst.delete_project(pid)
+    except GitLabAPIError as e:
+        _note(
+            notes,
+            project,
+            f"could not delete gitbit's failed upload {where}: {e} — delete it by hand",
+        )
+        return
+    journal.imported.pop(str(pid), None)
+    try:
+        after = ctx.dst.project(pid)
+    except GitLabAPIError as e:
+        _note(notes, project, f"deletion of gitbit's failed upload {where} requested ({e})")
+        return
+    if after is None:
+        _note(notes, project, f"deleted gitbit's failed upload {where}")
+    elif after.get("marked_for_deletion_on") or after.get("marked_for_deletion_at"):
+        _note(
+            notes,
+            project,
+            f"gitbit's failed upload {where} is marked for deletion; GitLab removes it at the "
+            "end of the instance's deletion retention period (an administrator can delete it "
+            "permanently earlier)",
+        )
+    else:
+        # GitLab < 18.0 (CE): DELETE removes the project in a background job.
+        _note(
+            notes,
+            project,
+            f"deletion of gitbit's failed upload {where} was requested and is in progress "
+            "(GitLab deletes it in a background job)",
+        )
+
+
+def _note(notes: list[str], project: MigrationProject, text: str) -> None:
+    """Log a note about a project (warning) and keep it for its result message."""
+    logger.warning("[%s] %s", project.name, text)
+    notes.append(text)
+
+
+def _restore_name(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    journal: Journal,
+    dest: dict[str, Any],
+    notes: list[str],
+) -> dict[str, Any]:
+    """Give the destination back its name if GitLab left gitbit's temporary one.
+
+    Lab (19.1, 19.6): a finished overwrite takes the existing project's name.
+    Should GitLab ever keep the upload's temporary name instead, it is
+    renamed to journal.dest_name (PUT /projects/:id) and reported. Any other
+    name is left alone (verify reports a difference).
+
+    Raises:
+        MigrationError: If the rename fails (the message names the name to set).
+    """
+    current = str(dest.get("name") or "")
+    expected = journal.dest_name
+    if not expected or current == expected or not is_temporary_name(current):
+        return dest
+    try:
+        updated = ctx.dst.update_project(int(dest["id"]), name=expected)
+    except GitLabAPIError as e:
+        raise MigrationError(
+            f"GitLab left the temporary import name {current!r} on {project.target_path}, "
+            f"and renaming it failed: {e}; rename it to {expected!r} by hand"
+        ) from e
+    _note(
+        notes,
+        project,
+        f"GitLab left the temporary import name {current!r}; gitbit renamed it back to "
+        f"{expected!r}",
+    )
+    return dict(dest, name=updated.get("name", expected))
+
+
+def _expected_name(plan: ProjectPlan) -> Optional[str]:
+    """The name the destination must have after an overwrite: the existing
+    project's (a leftover temporary name counts as the source's), None when
+    gitbit creates the project (it is sent the source's name)."""
+    if plan.dest is None:
+        return None
+    name = str(plan.dest.get("name") or "")
+    if not name or is_temporary_name(name):
+        return str(plan.source.get("name") or plan.path)
+    return name
+
+
+def _refreshed_name(journal: Journal, plan: ProjectPlan) -> Optional[str]:
+    """journal.dest_name for a rerun on gitbit's own destination.
+
+    The destination's current name, when it is a real name - the user may
+    have renamed it since the last run, and a temporary name GitLab leaves
+    must then be replaced by that name, not the old one. A temporary name
+    (a rename back that failed) or gitbit's in-flight upload keeps the
+    recorded name; a journal without one (gitbit < 0.5.x) gets
+    _expected_name().
+    """
+    dest = plan.dest or {}
+    current = str(dest.get("name") or "")
+    in_flight = dest.get("id") in journal.uploads
+    if current and not is_temporary_name(current) and not in_flight:
+        return current
+    return journal.dest_name or _expected_name(plan)
+
+
+def _settle_uploads(
+    ctx: MigrationContext, project: MigrationProject, journal: Journal, notes: list[str]
+) -> None:
     """Resolve every upload of an earlier run whose import was not seen to end.
 
     Each recorded upload is looked up by its project ID, and adopted only if
     that project's created_at is the one recorded at upload time (an ID that
     now names another project is dropped; the destination is then not
-    gitbit's). Gone, or its import failed or finished but was rejected ->
-    dropped. Still running -> waited for; if it is still running after
-    stage_timeout, it stays in the journal and the project fails ("retry
-    later"), so a second import is never started while one may run. A
-    finished import becomes the journal's completed import.
+    gitbit's). Gone, or its import finished but was rejected -> dropped.
+    Failed -> dropped, and deleted if provably gitbit's own failed upload
+    (_discard_failed_upload; reported in `notes`). Still running -> waited
+    for; if it is still running after stage_timeout, it stays in the journal
+    and the project fails ("retry later"), so a second import is never
+    started while one may run. A finished import becomes the journal's
+    completed import.
 
     Raises:
         MigrationError:     GitLab is still importing an earlier upload.
@@ -548,8 +827,12 @@ def _settle_uploads(ctx: MigrationContext, project: MigrationProject, journal: J
             journal.imported.pop(str(pid), None)
             continue
         status = str(ctx.dst.import_status(pid).get("import_status"))
-        if status in ("failed", "none"):
-            logger.warning("[%s] gitbit's earlier import (project ID %s) %s", name, pid, status)
+        if status == "failed":
+            logger.warning("[%s] gitbit's earlier import (project ID %s) failed", name, pid)
+            _discard_failed_upload(ctx, project, journal, pid, notes, upload)
+            continue
+        if status == "none":
+            logger.warning("[%s] gitbit's earlier import (project ID %s) none", name, pid)
             journal.uploads.remove(pid)
             continue
         logger.info(
@@ -564,6 +847,10 @@ def _settle_uploads(ctx: MigrationContext, project: MigrationProject, journal: J
                 f"gitbit will not start a second import. Retry later: "
                 f"{_command(ctx, '--retry-failed')}"
             ) from e
+        except _ImportFailed as e:
+            logger.warning("[%s] gitbit's earlier import did not succeed: %s", name, e)
+            _discard_failed_upload(ctx, project, journal, pid, notes)
+            continue
         except MigrationError as e:
             logger.warning("[%s] gitbit's earlier import did not succeed: %s", name, e)
             journal.uploads.remove(pid)
@@ -686,6 +973,7 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
             dry_run=False,
             exclude_refs=g.exclude_refs,
             git_follow_redirects=g.git_follow_redirects,
+            stage_names=("Git parity fetch", "Git parity push"),
         )
         if not result.success:
             if result.interrupted:
@@ -725,7 +1013,14 @@ def verify_project(
         report.checks.append(_refs_check(ctx, project, "wiki_refs", True, source))
 
     report.checks.extend(
-        api_checks(ctx.src, ctx.dst, source, dest, dest_precreated=dest_precreated)
+        api_checks(
+            ctx.src,
+            ctx.dst,
+            source,
+            dest,
+            dest_precreated=dest_precreated,
+            issue_link_limit=g.preflight_author_scan_limit,
+        )
     )
     wiki_mirror, wiki_label = os.path.join(g.mirrors_dir, WIKI_DIR, project.name), "wiki"
     if not os.path.lexists(wiki_mirror):
@@ -805,6 +1100,8 @@ def _refs_check(
             exclude=secrets,
             follow_redirects=g.git_follow_redirects,
         )
+    except OperationCancelled:
+        raise  # interrupted: the project is unverified, not failed
     except RemoteNotFoundError as e:
         if not (wiki and confirmed_empty()):
             return Check(label, False, f"cannot list the source refs: {e}")
@@ -834,6 +1131,8 @@ def _refs_check(
                 f"empty by the API: {e}",
             )
         dst_refs = {}
+    except OperationCancelled:
+        raise
     except GitMirrorError as e:
         return Check(label, False, f"cannot list the destination refs: {e}")
     return compare_refs(label, src_refs, dst_refs, g.exclude_refs)
@@ -919,35 +1218,55 @@ def _resume_point(
     return "export", {}
 
 
-def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str) -> str:
-    """What to run after a failure, and what that run will do."""
-    command = _command(ctx, "--retry-failed")
-    if not journal.imported:
-        return f"; to retry: {command}"
-    if journal.status == "interrupted" and stage == "import" and not journal.done("import"):
-        return (
-            f"; to resume: {command} - it waits for the import GitLab is still running (or "
-            "imports again if it failed). The destination is gitbit's own import (journal), "
-            "so --force-overwrite is not needed"
+def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force: bool) -> str:
+    """What to run after a failure, and what that run will do.
+
+    needs_force: the destination at the target path holds data that is not
+    gitbit's own import, so a plain rerun would refuse it.
+    """
+    verb = "resume" if journal.status == "interrupted" else "retry"
+    force = f"{_command(ctx, '--only', journal.source_path)} --force-overwrite"
+    if journal.uploads:
+        what = (
+            "it waits for the import GitLab may still be running (or imports again if it " "failed)"
         )
-    if stage == "freeze":
+    elif stage == "freeze":
         what = "it exports and imports the project again (the source changed)"
     elif journal.done("import"):
         what = (
             "it resumes at the git parity step if the source is unchanged, else exports and "
             "imports again"
         )
+    elif journal.done("export"):
+        what = (
+            "it imports the export archive again if it is unchanged and recent, else exports "
+            "and imports the project again"
+        )
     else:
-        what = "it waits for an import GitLab may still be running, else imports again"
-    hint = (
-        f"; to retry: {command} - {what}. The destination is gitbit's own import "
-        "(journal), so --force-overwrite is not needed"
-    )
-    if stage == "verify":
+        what = "it exports and imports the project again"
+    if needs_force and not journal.uploads:
+        return (
+            f"; to {verb}: {force} - the destination still holds data gitbit did not import, "
+            "so --retry-failed alone would refuse it; this destroys that data and "
+            f"{what.removeprefix('it ')}"
+        )
+    hint = f"; to {verb}: {_command(ctx, '--retry-failed')} - {what}"
+    if needs_force:
+        return hint + (
+            ". If that import failed, the destination still holds data gitbit did not import; "
+            f"then run: {force}"
+        )
+    if journal.imported:
+        hint += (
+            ". The destination is gitbit's own import (journal), so --force-overwrite is not "
+            "needed"
+        )
+    if stage == "verify" and journal.status != "interrupted":
+        # A failed verification may mean the import lost data; an interruption
+        # says nothing about the data, so it never points at the destructive option.
         hint += (
             ". If the import itself lost data, export and import again instead (this "
-            "replaces the destination's data): "
-            f"{_command(ctx, '--only', journal.source_path)} --force-overwrite"
+            f"replaces the destination's data): {force}"
         )
     return hint
 
@@ -966,14 +1285,20 @@ def migrate_project(
     destination that already holds data is overwritten only with
     --force-overwrite, or when the journal shows it is gitbit's own,
     unfinished import; the run then resumes where it is safe
-    (_resume_point).
+    (_resume_point). --force-overwrite keeps gitbit's ownership of the
+    current destination recorded until a new import has replaced it, so a
+    failed or interrupted forced run is finished by --retry-failed.
     """
     name = project.name
     journal: Optional[Journal] = None
+    plan: Optional[ProjectPlan] = None
+    current: Optional[dict[str, Any]] = None  # the project at the target path
+    notes: list[str] = []
     stage = "resolve"
     try:
         logger.info("[%s] Resolving %s -> %s", name, project.source_path, project.target_path)
         plan = resolve(ctx, project)
+        current = plan.dest
         urls = (ctx.cfg.gitlab.source.url, ctx.cfg.gitlab.dest.url)
         previous = load_journal(ctx.work_dir, name)
         if previous is not None:
@@ -987,9 +1312,10 @@ def migrate_project(
             if previous.uploads and not dry_run:
                 # Never start an import while an earlier one may still run.
                 journal, stage = previous, "import"  # a failure here is recorded
-                _settle_uploads(ctx, project, previous)
+                _settle_uploads(ctx, project, previous, notes)
                 journal, stage = None, "resolve"
                 plan = resolve(ctx, project)
+                current = plan.dest
         owned = previous is not None and previous.owns(plan.dest)
         if plan.dest is not None and not plan.dest_is_empty and not ctx.force_overwrite:
             force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
@@ -1023,18 +1349,21 @@ def migrate_project(
         journal = previous or Journal(
             name, project.source_path, project.target_path, source_url=urls[0], dest_url=urls[1]
         )
-        if ctx.force_overwrite:
-            # --force-overwrite: export and import again, whatever was done.
-            if not owned:
-                journal.dest_precreated = plan.dest is not None
-            journal.restart()
-            journal.imported = {}
-        elif not owned:
+        if not owned:
             # The destination is not gitbit's import: start over (an export
             # archive of the unchanged source may still be re-used).
             journal.imported = {}
             journal.dest_precreated = plan.dest is not None
+            journal.dest_name = _expected_name(plan)
             journal.stages = [s for s in journal.stages if s in ("snapshot", "export")]
+        else:
+            journal.dest_name = _refreshed_name(journal, plan)
+        if ctx.force_overwrite:
+            # --force-overwrite: export and import again, whatever was done. The
+            # current destination stays recorded as gitbit's (if it is) until a
+            # new import replaces it: a failed or interrupted forced run is
+            # then finished by --retry-failed.
+            journal.restart()
         journal.status, journal.failed_stage, journal.error = "running", None, None
 
         stage = "snapshot"
@@ -1062,9 +1391,15 @@ def migrate_project(
             cancel.check("before the import")
             logger.info("[%s] Importing into destination (%s)", name, action)
             dest = import_project(ctx, project, plan, str(journal.archive), journal)
+        current = dest
+        # The import replaced whatever was at the target path: only it (and an
+        # upload still in flight, none here) is gitbit's now.
+        pending = {str(pid) for pid in journal.uploads}
+        journal.imported = {k: v for k, v in journal.imported.items() if k in pending}
         journal.record_import(dest)
         journal.complete("import")
         _save(ctx, journal)
+        dest = _restore_name(ctx, project, journal, dest, notes)
 
         stage = "parity"
         cancel.check("before the git parity step")
@@ -1089,10 +1424,10 @@ def migrate_project(
         journal.complete("freeze")
         journal.status = "succeeded"
         _save(ctx, journal)
-        return RepoResult(name, True, f"migrated; {report.summary()}")
+        return RepoResult(name, True, "; ".join([f"migrated; {report.summary()}", *notes]))
     except GitMirrorError as e:
         interrupted = isinstance(e, OperationCancelled)
-        message = str(e)
+        message = "; ".join([str(e), *notes])
         if journal is not None:
             journal.status = "interrupted" if interrupted else "failed"
             journal.failed_stage, journal.error = stage, message
@@ -1100,7 +1435,13 @@ def migrate_project(
                 _save(ctx, journal)
             except GitMirrorError as save_error:
                 logger.error("[%s] Cannot write the migration journal: %s", name, save_error)
-            message += _retry_hint(ctx, journal, stage)
+            needs_force = (
+                plan is not None
+                and current is not None
+                and not (current is plan.dest and plan.dest_is_empty)
+                and not journal.owns(current)
+            )
+            message += _retry_hint(ctx, journal, stage, needs_force)
         logger.error("[%s] Migration %s: %s", name, "interrupted" if interrupted else "failed", e)
         return RepoResult(name, False, message, interrupted=interrupted)
 

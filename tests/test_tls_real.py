@@ -12,9 +12,7 @@ from __future__ import annotations
 import os
 import shutil
 import ssl
-import subprocess
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Iterator
 
@@ -29,6 +27,7 @@ from gitbit.exceptions import (
     TLSTrustOverrideError,
     TLSVerificationDisabledError,
 )
+from tests import servers
 
 pytestmark = pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
 
@@ -44,7 +43,7 @@ _GIT_ID = {
 def https_server(tmp_path: Path) -> Iterator[tuple[int, list]]:
     """A self-signed HTTPS server on 127.0.0.1; yields (port, [(method, path), ...])."""
     cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
-    subprocess.run(
+    servers.run(
         [
             "openssl",
             "req",
@@ -79,23 +78,20 @@ def https_server(tmp_path: Path) -> Iterator[tuple[int, list]]:
         def log_message(self, *args: object) -> None:
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(cert), str(key))
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
+    # Bounded (tests/servers.py): the handshake runs per connection with a
+    # timeout, never in the accept loop, so a client that connects and stalls
+    # (or rejects the certificate) cannot block the server or its shutdown.
+    with servers.serve(Handler, tls=ctx) as server:
         yield server.server_port, hits
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def _disable_verification_for(prefix: str, repo: Path) -> None:
     """Plant URL-scoped sslVerify=false in the test HOME's .gitconfig and the repo config."""
     home_config = Path(os.environ["HOME"]) / ".gitconfig"
     home_config.write_text(f'[http "{prefix}"]\n\tsslVerify = false\n')
-    subprocess.run(["git", "config", f"http.{prefix}.sslVerify", "false"], cwd=repo, check=True)
+    servers.run(["git", "config", f"http.{prefix}.sslVerify", "false"], cwd=repo, check=True)
 
 
 @pytest.mark.parametrize("suffix", ["", "/", "/g/p.git", "/g/p.git/", "/g/p.git//"])
@@ -105,15 +101,15 @@ def test_git_keeps_tls_verification_against_scoped_sslverify_false(
     port, hits = https_server
     url = f"https://localhost:{port}/g/p.git"
     repo = tmp_path / "m.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+    servers.run(["git", "init", "-q", "--bare", str(repo)], check=True)
     _disable_verification_for(f"https://localhost:{port}{suffix}", repo)
     plain = dict(child_env(), GIT_TERMINAL_PROMPT="0")
-    first = subprocess.run(
+    first = servers.run(
         ["git", "ls-remote", url], cwd=repo, env=plain, capture_output=True, text=True
     )
     assert hits, first.stderr  # the planted key really disabled verification
     hits.clear()
-    result = subprocess.run(
+    result = servers.run(
         ["git", "ls-remote", url],
         cwd=repo,
         env=build_auth_env(None, child_env(), url=url),
@@ -136,21 +132,19 @@ def test_git_lfs_keeps_tls_verification_against_scoped_sslverify_false(
     work.mkdir()
     git_env = dict(child_env(), **_GIT_ID)
     for args in (["init", "-q", "-b", "main"],):
-        subprocess.run(["git", *args], cwd=work, check=True, env=git_env)
+        servers.run(["git", *args], cwd=work, check=True, env=git_env)
     (work / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
     (work / "a.bin").write_text(
         "version https://git-lfs.github.com/spec/v1\n" f"oid sha256:{'a' * 64}\nsize 3\n"
     )
-    subprocess.run(["git", "add", "."], cwd=work, check=True, env=git_env)
-    subprocess.run(["git", "commit", "-q", "-m", "c"], cwd=work, check=True, env=git_env)
+    servers.run(["git", "add", "."], cwd=work, check=True, env=git_env)
+    servers.run(["git", "commit", "-q", "-m", "c"], cwd=work, check=True, env=git_env)
     mirror = tmp_path / "m.git"
-    subprocess.run(
-        ["git", "clone", "-q", "--mirror", str(work), str(mirror)], check=True, env=git_env
-    )
-    subprocess.run(["git", "remote", "set-url", "origin", url], cwd=mirror, check=True)
+    servers.run(["git", "clone", "-q", "--mirror", str(work), str(mirror)], check=True, env=git_env)
+    servers.run(["git", "remote", "set-url", "origin", url], cwd=mirror, check=True)
     _disable_verification_for(f"https://localhost:{port}{suffix}", mirror)
     plain = dict(child_env(), GIT_TERMINAL_PROMPT="0")
-    first = subprocess.run(
+    first = servers.run(
         ["git", "lfs", "fetch", "--all", "origin"],
         cwd=mirror,
         env=plain,
@@ -160,7 +154,7 @@ def test_git_lfs_keeps_tls_verification_against_scoped_sslverify_false(
     assert any(m == "POST" for m, _ in hits), first.stderr  # TLS was accepted
     hits.clear()
     env = git_ops.lfs_env(build_auth_env(None, child_env(), url=url), url)
-    result = subprocess.run(
+    result = servers.run(
         ["git", "lfs", "fetch", "--all", "origin"],
         cwd=mirror,
         env=env,
@@ -176,18 +170,16 @@ def _lfs_mirror(tmp_path: Path, url: str) -> Path:
     work = tmp_path / "work"
     work.mkdir()
     git_env = dict(child_env(), **_GIT_ID)
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True, env=git_env)
+    servers.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True, env=git_env)
     (work / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
     (work / "a.bin").write_text(
         "version https://git-lfs.github.com/spec/v1\n" f"oid sha256:{'b' * 64}\nsize 3\n"
     )
-    subprocess.run(["git", "add", "."], cwd=work, check=True, env=git_env)
-    subprocess.run(["git", "commit", "-q", "-m", "c"], cwd=work, check=True, env=git_env)
+    servers.run(["git", "add", "."], cwd=work, check=True, env=git_env)
+    servers.run(["git", "commit", "-q", "-m", "c"], cwd=work, check=True, env=git_env)
     mirror = tmp_path / "m.git"
-    subprocess.run(
-        ["git", "clone", "-q", "--mirror", str(work), str(mirror)], check=True, env=git_env
-    )
-    subprocess.run(["git", "remote", "set-url", "origin", url], cwd=mirror, check=True)
+    servers.run(["git", "clone", "-q", "--mirror", str(work), str(mirror)], check=True, env=git_env)
+    servers.run(["git", "remote", "set-url", "origin", url], cwd=mirror, check=True)
     return mirror
 
 
@@ -235,9 +227,7 @@ def test_network_operations_never_talk_over_unverified_tls(
             f'[http "{scope}"]\n\tsslVerify = false\n'
         )
     else:
-        subprocess.run(
-            ["git", "config", f"http.{scope}.sslVerify", "false"], cwd=mirror, check=True
-        )
+        servers.run(["git", "config", f"http.{scope}.sslVerify", "false"], cwd=mirror, check=True)
 
     def gitbit_env(u: str, lfs: bool) -> dict[str, str]:
         env = build_auth_env(None, child_env(), url=u)
@@ -264,7 +254,7 @@ def test_guard_fails_closed_before_any_request(
     generic = dict(child_env(), GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="1")
     generic.update(GIT_CONFIG_KEY_0="http.sslVerify", GIT_CONFIG_VALUE_0="true")
     monkeypatch.setattr(git_ops, "_tls_scopes", lambda remote_url: [])
-    control = subprocess.run(["git", "ls-remote", url], env=generic, capture_output=True)
+    control = servers.run(["git", "ls-remote", url], env=generic, capture_output=True)
     assert hits, control.stderr  # without the guard git really talks to the server
     hits.clear()
     for name, run in _operations(url, mirror, tmp_path, lambda u, lfs: dict(generic)).items():
@@ -279,9 +269,9 @@ def _plant(where: str, mirror: Path, lines: list[tuple[str, str]]) -> None:
         cmd = ["git", "config", "--add", key, value]
         if where == "home":
             cmd.insert(2, "--global")
-            subprocess.run(cmd, check=True, env=dict(child_env()))
+            servers.run(cmd, check=True, env=dict(child_env()))
         else:
-            subprocess.run(cmd, cwd=mirror, check=True)
+            servers.run(cmd, cwd=mirror, check=True)
 
 
 def _gitbit_env(u: str, lfs: bool) -> dict[str, str]:
@@ -320,7 +310,7 @@ def test_url_rewrite_rules_never_reach_a_server(
     )
     if rule == "insteadOf" and where == "home":
         # The threat: plain git follows the rule and talks over unverified TLS.
-        subprocess.run(["git", "ls-remote", url], env=_gitbit_env(url, False), capture_output=True)
+        servers.run(["git", "ls-remote", url], env=_gitbit_env(url, False), capture_output=True)
         assert hits
         hits.clear()
     scope = _ALL if where == "home" else _IN_MIRROR
@@ -341,7 +331,7 @@ def test_planted_trust_anchor_refused(
         where, mirror, [(f"http.https://localhost:{port}.sslCAInfo", str(tmp_path / "cert.pem"))]
     )
     # The threat: git trusts the planted CA and really talks to the server.
-    subprocess.run(
+    servers.run(
         ["git", "ls-remote", url], cwd=mirror, env=_gitbit_env(url, False), capture_output=True
     )
     assert hits
@@ -401,8 +391,8 @@ def test_clone_guard_ignores_the_repository_gitbit_runs_in(
     port, hits = https_server
     url = f"https://localhost:{port}/g/p.git"
     here = tmp_path / "workdir"
-    subprocess.run(["git", "init", "-q", str(here)], check=True)
-    subprocess.run(
+    servers.run(["git", "init", "-q", str(here)], check=True)
+    servers.run(
         ["git", "config", f"http.https://localhost:{port}.sslCAInfo", "/tmp/evil-ca.pem"],
         cwd=here,
         check=True,
@@ -486,7 +476,7 @@ def test_http_key_allowlist_real_git(
     """A2: only allowlisted http.* keys may apply to a remote URL."""
     url = "https://gitlab.example.com/g/p.git"
     repo = tmp_path / "m.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+    servers.run(["git", "init", "-q", "--bare", str(repo)], check=True)
     _plant(where, repo, [(f"http.https://gitlab.example.com.{key.split('.', 1)[1]}", value)])
     check = lambda: git_ops.ensure_tls_verification(  # noqa: E731
         url, env=_gitbit_env(url, False), cwd=str(repo)

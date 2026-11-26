@@ -28,6 +28,21 @@ def _isolated_home(
     monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _umask_022() -> Iterator[None]:
+    """Run the suite under umask 022 whatever the runner's.
+
+    Debian's and Ubuntu's default umask is 002: directories the tests create
+    came out group-writable, and gitbit (rightly) refused them, failing tests
+    that are not about the umask. Tests of the umask-002 cases create that
+    situation explicitly with chmod (e.g. work.chmod(0o775)); tests of
+    gitbit's own umask call os.umask() themselves.
+    """
+    original = os.umask(0o022)
+    yield
+    os.umask(original)
+
+
 @pytest.fixture(autouse=True)
 def _restore_umask() -> Iterator[None]:
     """The CLI sets a process-wide umask of 077; never let it leak into other tests."""
@@ -50,12 +65,19 @@ def _restore_excepthooks() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _no_interruption() -> Iterator[None]:
-    """An interruption requested by one test (cancel.request()) never leaks into another."""
+    """An interruption requested by one test (cancel.request()) never leaks into
+    another, nor do the signal handlers of an interrupted command (it ignores
+    the signals until it exits: cancel.finish)."""
+    import signal
+
     from gitbit import cancel
 
+    handlers = {sig: signal.getsignal(sig) for sig in cancel.SIGNALS}
     cancel.reset()
     yield
     cancel.reset()
+    for sig, handler in handlers.items():
+        signal.signal(sig, handler)
 
 
 @pytest.fixture(autouse=True)

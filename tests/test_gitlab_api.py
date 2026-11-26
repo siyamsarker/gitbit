@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import os
 import stat
-import threading
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
@@ -17,6 +16,7 @@ import responses
 
 from gitbit.exceptions import GitLabAPIError, UnsafePathError
 from gitbit.gitlab_api import GitLabClient, Version, client_for
+from tests import servers
 
 BASE = "https://gl.example.com"
 API = f"{BASE}/api/v4"
@@ -182,6 +182,27 @@ class TestTransport:
         assert len(responses.calls) == 1 and sleeps == []
         assert f"TLS certificate verification failed (SSLError) for {BASE}:443" in str(exc.value)
         assert '"ca_bundle"' in str(exc.value)
+
+    @responses.activate
+    def test_certificate_error_with_a_configured_ca_bundle_names_that_bundle(
+        self, sleeps: list
+    ) -> None:
+        """Lab: with a wrong ca_bundle set, the message still said 'set ca_bundle'."""
+        client = GitLabClient(
+            BASE, "tok-1234", ca_bundle="/etc/ssl/wrong-ca.pem", sleep=sleeps.append
+        )
+        responses.get(
+            f"{API}/user",
+            body=requests.exceptions.SSLError("[SSL: CERTIFICATE_VERIFY_FAILED] unknown CA"),
+        )
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        message = str(exc.value)
+        assert (
+            f"the configured ca_bundle /etc/ssl/wrong-ca.pem does not verify this server "
+            f"({BASE}:443)" in message
+        )
+        assert "set " not in message and sleeps == []
 
     @responses.activate
     def test_error_message_redacts_token(self, client: GitLabClient) -> None:
@@ -682,14 +703,8 @@ def http_server(respond: Callable[[BaseHTTPRequestHandler], None]) -> Iterator[t
         def log_message(self, *args: object) -> None:
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with servers.serve(Handler) as server:  # bounded: tests/servers.py
         yield server.server_port, seen
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def _json_ok(h: BaseHTTPRequestHandler) -> None:
@@ -1094,6 +1109,37 @@ class TestImport:
     def test_import_status(self, client: GitLabClient) -> None:
         responses.get(f"{API}/projects/42/import", json={"import_status": "finished"})
         assert client.import_status(42)["import_status"] == "finished"
+
+
+class TestProjectChanges:
+    """DELETE /projects/:id (gitbit's own failed uploads) and PUT /projects/:id
+    (restoring a project name GitLab left temporary)."""
+
+    @pytest.mark.parametrize("status", [202, 204])
+    @responses.activate
+    def test_delete_project(self, client: GitLabClient, status: int) -> None:
+        # GitLab answers 202 Accepted: the project is deleted, or (18.0+) only
+        # marked for deletion, by a background job.
+        body = {"json": {"message": "202 Accepted"}} if status == 202 else {}
+        responses.delete(f"{API}/projects/42", status=status, **body)
+        assert client.delete_project(42) is None
+        assert responses.calls[0].request.method == "DELETE"
+
+    @responses.activate
+    def test_delete_failure_raises_and_is_not_retried(
+        self, client: GitLabClient, sleeps: list
+    ) -> None:
+        responses.delete(f"{API}/projects/42", status=503)
+        with pytest.raises(GitLabAPIError, match="DELETE /projects/42 returned HTTP 503"):
+            client.delete_project(42)
+        assert len(responses.calls) == 1 and sleeps == []
+
+    @responses.activate
+    def test_update_project_sends_the_fields(self, client: GitLabClient) -> None:
+        responses.put(f"{API}/projects/42", json={"id": 42, "name": "App"})
+        assert client.update_project(42, name="App") == {"id": 42, "name": "App"}
+        request = responses.calls[0].request
+        assert request.method == "PUT" and request.body == "name=App"
 
 
 class TestClientFor:

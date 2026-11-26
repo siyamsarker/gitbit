@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from gitbit.exceptions import UnsafePathError
+from gitbit.exceptions import GitLabAPIError, UnsafePathError
 from gitbit.verify import (
     Check,
     VerifyReport,
     api_checks,
     compare_refs,
+    count_issue_links,
     fsck_check,
     is_excluded,
     write_report,
@@ -275,6 +277,17 @@ class TestFsckCheck:
         check = fsck_check(str(tmp_path), timeout=10)
         assert not check.ok and check.detail == "error: object corrupt"
 
+    def test_an_interrupted_fsck_is_not_a_failed_check(self, tmp_path: Path, mocker) -> None:
+        """Review L-a: Ctrl-C during git fsck propagates (the project is unverified)."""
+        from gitbit.exceptions import OperationCancelled
+
+        mocker.patch(
+            "gitbit.verify.git_ops.fsck_mirror",
+            side_effect=OperationCancelled("interrupted (SIGINT): git fsck"),
+        )
+        with pytest.raises(OperationCancelled):
+            fsck_check(str(tmp_path), timeout=10)
+
 
 class TestPrecreatedName:
     def test_name_mismatch_is_a_warning_only_for_a_precreated_destination(self) -> None:
@@ -341,3 +354,139 @@ class TestAttributesNotExported:
         sp["tag_list"] = ["old"]  # GitLab < 14.0 calls them tag_list
         checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
         assert not checks["topics"].ok
+
+
+class TestIssueLinks:
+    """GitLab's export leaves out links between issues; verify counts them on
+    the source (GET /projects/:id/issues/:iid/links per issue) as a warning."""
+
+    def _source(self, links: dict[int, list]) -> tuple[FakeGitLab, dict]:
+        src = FakeGitLab()
+        sp = src.add_project("g/a")
+        src.set(sp, "issues", [{"iid": iid} for iid in links])
+        for iid, items in links.items():
+            src.set(sp, f"issues/{iid}/links", items)
+        return src, sp
+
+    def test_links_are_counted_once_each(self) -> None:
+        # 1 <-> 2 in this project shows on both issues; 3 -> another project once.
+        src, sp = self._source(
+            {
+                1: [{"iid": 2, "issue_link_id": 11}],
+                2: [{"iid": 1, "issue_link_id": 11}],
+                3: [{"iid": 9, "issue_link_id": 12}, {"iid": 8}],  # no id: counted alone
+                4: [],
+            }
+        )
+        links = count_issue_links(src, sp["id"], limit=100)  # type: ignore[arg-type]
+        assert (links.links, links.issues_read, links.capped) == (3, 4, False)
+
+    def test_the_issue_budget_caps_the_count(self) -> None:
+        src, sp = self._source({i: [{"issue_link_id": i}] for i in range(1, 6)})
+        links = count_issue_links(src, sp["id"], limit=2)  # type: ignore[arg-type]
+        assert (links.links, links.issues_read, links.capped) == (2, 2, True)
+        exact = count_issue_links(src, sp["id"], limit=5)  # type: ignore[arg-type]
+        assert (exact.links, exact.capped) == (5, False)
+
+    def test_unusable_iids_are_never_put_into_a_path(self) -> None:
+        src = FakeGitLab()
+        sp = src.add_project("g/a")
+        unusable = [{"iid": "../x"}, {"iid": True}, {}, {"iid": 0}, {"iid": -3}, {"iid": "٣"}]
+        src.set(sp, "issues", [*unusable, {"iid": 1}, {"iid": "7"}, "not a dict"])
+        src.set(sp, "issues/1/links", [{"issue_link_id": 1}])
+        requested: list[str] = []
+        original = src.get_or_none
+
+        def get_or_none(path: str, params: Any = None) -> Any:
+            requested.append(path)
+            return original(path, params)
+
+        src.get_or_none = get_or_none  # type: ignore[method-assign]
+        links = count_issue_links(src, sp["id"], limit=20)  # type: ignore[arg-type]
+        assert links.unverifiable == 7
+        assert requested == [f"/projects/{sp['id']}/issues/{i}/links" for i in (1, 7)]
+        assert links.describe("lim", 20) == (
+            "1 issue link(s); 7 issue(s) without a usable iid were not checked"
+        )
+
+    def test_verify_reports_source_links_as_a_warning(self) -> None:
+        src, sp = self._source({1: [{"issue_link_id": 5}], 2: [{"issue_link_id": 6}]})
+        dst = FakeGitLab()
+        dp = dst.add_project("g/a")
+        dst.set(dp, "issues", [{"iid": 1}, {"iid": 2}])
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        check = checks["issue_links"]
+        assert not check.ok and check.severity == "warning"
+        assert "source has 2 issue link(s)" in check.detail
+        assert "not in GitLab's export" in check.detail
+
+    def test_verify_with_a_capped_count_says_at_least(self) -> None:
+        src, sp = self._source({1: [{"issue_link_id": 5}], 2: []})
+        dst = FakeGitLab()
+        dp = dst.add_project("g/a")
+        checks = {
+            c.name: c
+            for c in api_checks(src, dst, sp, dp, issue_link_limit=1)  # type: ignore[arg-type]
+        }
+        assert "at least 1 issue link(s)" in checks["issue_links"].detail
+        assert "first 1 issue(s)" in checks["issue_links"].detail
+
+    def test_no_links_pass(self) -> None:
+        src, sp = self._source({1: [], 2: []})
+        dst = FakeGitLab()
+        dp = dst.add_project("g/a")
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert checks["issue_links"].ok and checks["issue_links"].detail == "none on the source"
+
+    def test_an_interruption_stops_the_count_at_the_next_issue(self) -> None:
+        """Review M1: one GET per issue for up to 20000 issues ignored Ctrl-C."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        src, sp = self._source({i: [] for i in range(1, 101)})
+        original = src.get_or_none
+        requested: list[str] = []
+
+        def get_or_none(path: str, params: Any = None) -> Any:
+            requested.append(path)
+            if len(requested) == 3:
+                cancel.request(signal.SIGINT)
+            return original(path, params)
+
+        src.get_or_none = get_or_none  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match="counting the issue links"):
+            count_issue_links(src, sp["id"], limit=1000)  # type: ignore[arg-type]
+        assert len(requested) == 3
+        # api_checks (verify) does not turn it into a warning: it propagates.
+        dst = FakeGitLab()
+        dp = dst.add_project("g/a")
+        with pytest.raises(OperationCancelled):
+            api_checks(src, dst, sp, dp)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("link_id", [[1], {"a": 1}, True, 1.0, "1", None])
+    def test_only_integer_link_ids_are_merged(self, link_id: Any) -> None:
+        """Review L1: an unhashable id crashed the count; True / 1.0 merged with 1."""
+        src, sp = self._source(
+            {1: [{"issue_link_id": 1}], 2: [{"issue_link_id": link_id}], 3: [{"issue_link_id": 1}]}
+        )
+        links = count_issue_links(src, sp["id"], limit=10)  # type: ignore[arg-type]
+        assert links.links == 2  # id 1 once, the other one on its own
+
+    def test_a_count_that_fails_is_a_warning_not_a_crash(self) -> None:
+        src, sp = self._source({1: []})
+
+        original = src.get_or_none
+
+        def broken(path: str, params: Any = None) -> Any:
+            if path.endswith("/links"):
+                raise GitLabAPIError(f"GET {path} returned HTTP 500", status=500)
+            return original(path, params)
+
+        src.get_or_none = broken  # type: ignore[method-assign]
+        dst = FakeGitLab()
+        dp = dst.add_project("g/a")
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        check = checks["issue_links"]
+        assert not check.ok and check.severity == "warning" and "HTTP 500" in check.detail

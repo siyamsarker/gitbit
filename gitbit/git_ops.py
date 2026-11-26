@@ -624,6 +624,14 @@ def _retryable_run(
 # What `git clone --mirror` writes for origin, in the same order (verified
 # against real git in tests/test_git_integration.py::TestCloneMirrorParity).
 def _mirror_remote_config(src_url: str) -> list[tuple[str, str]]:
+    """The origin settings `git clone --mirror` writes.
+
+    tagopt=--no-tags is written by newer git (2.54) but not by older (Debian's
+    2.47.3); gitbit always writes it, so a mirror's config does not depend on
+    the git version. It only turns off tag auto-following: the refspec
+    '+refs/*:refs/*' fetches (and with --prune removes) every tag explicitly,
+    so the mirrored tags are exactly the source's either way.
+    """
     return [
         ("remote.origin.url", src_url),
         ("remote.origin.tagopt", "--no-tags"),

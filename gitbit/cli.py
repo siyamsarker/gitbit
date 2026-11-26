@@ -99,7 +99,7 @@ from .config import (
     load_migration_config,
     validate_config,
 )
-from .exceptions import GitMirrorError
+from .exceptions import GitMirrorError, OperationCancelled
 from .fsutil import resolve_trusted, restrict_file, secure_mkdir
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
@@ -697,24 +697,28 @@ def _interruptible(resume: str, note: str = "") -> Iterator[None]:
     Ctrl-C only escalates the stop of git, it cannot interrupt the save. If an
     interruption was requested, the command then exits with 128 + the signal
     number (130 SIGINT, 143 SIGTERM, 129 SIGHUP, 131 SIGQUIT), also when the
-    block itself ended with an error exit.
+    block itself ended with an error exit. From the moment that is decided
+    (cancel.finish) until the process exits, these signals are ignored: a
+    further Ctrl-C cannot end gitbit by signal instead of exit code 130.
     """
     cancel.reset()
     restore = cancel.install_handlers()
+    error_exit: SystemExit | None = None
     try:
         yield
-    except SystemExit:
-        if not cancel.requested():
-            raise
+    except SystemExit as e:
+        error_exit = e
     finally:
-        restore()
-    if cancel.requested():
+        interrupted = cancel.finish(restore)
+    if interrupted:
         _echo(
             f"Interrupted ({cancel.signal_name()}). {note + ' ' if note else ''}"
             f"Re-run with: {resume}",
             err=True,
         )
         sys.exit(cancel.exit_code())
+    if error_exit is not None:
+        raise error_exit
 
 
 def _run_selected(
@@ -1250,9 +1254,15 @@ def verify_cmd(
                 break
             try:
                 report = verify_project(ctx, project)
+            except OperationCancelled:
+                break  # this project and the rest stay "unverified"
             except GitMirrorError as e:
                 report = VerifyReport(project.name, project.source_path, project.target_path)
                 report.checks.append(Check("verify", False, str(e)))
+            if cancel.requested():
+                # Interrupted while verifying it: a check may have recorded the
+                # interruption as a failure; the project counts as unverified.
+                break
             reports.append(report)
             tag = "OK  " if report.ok else "FAIL"
             _echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")

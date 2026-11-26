@@ -35,6 +35,18 @@ class FakeGitLab:
         self.calls: list[str] = []
         self.searches: list[str] = []  # namespace_projects() searches (read-only)
         self.pending_swaps: dict[int, str] = {}  # overwrite imports: project id -> target
+        # The project name inside uploaded archives (project.json); None: no clash modelled.
+        self.archive_project_name: Optional[str] = None
+        # Uploads whose import GitLab failed: project id -> import_error.
+        self.failed_imports: dict[int, str] = {}
+        # True: a finished overwrite import keeps the upload's (temporary) name.
+        self.keep_temporary_name = False
+        # True: DELETE /projects/:id only marks the project for deletion (GitLab 18.0+).
+        self.delayed_deletion = False
+        # True: DELETE /projects/:id is done by a background job, after the answer (CE < 18.0).
+        self.async_deletion = False
+        self.deleted: list[int] = []
+        self.updates: list[tuple[int, dict[str, Any]]] = []
         self._next_id = 100
 
     # -- helpers for tests ---------------------------------------------------
@@ -64,8 +76,13 @@ class FakeGitLab:
         self.data[project["id"]][resource] = items
 
     def _find(self, path_or_id: str | int) -> Optional[dict[str, Any]]:
+        """By ID, or by path ignoring case (GitLab's routes are case-insensitive)."""
         for p in self.projects.values():
-            if str(p["id"]) == str(path_or_id) or p["path_with_namespace"] == path_or_id:
+            if str(p["id"]) == str(path_or_id):
+                return p
+            if isinstance(path_or_id, str) and (
+                p["path_with_namespace"].casefold() == path_or_id.casefold()
+            ):
                 return p
         return None
 
@@ -155,11 +172,24 @@ class FakeGitLab:
     def import_project(self, archive: str, **kwargs: Any) -> dict[str, Any]:
         """POST /projects/import as GitLab 19.1 / 19.6 answered it in the lab.
 
-        A project's name must be unique in its namespace ("Project namespace
-        name has already been taken", HTTP 400) — also when overwriting the
-        project that has that name. With overwrite and no name (or another
-        name) the pre-existing project's name is kept. Without a name, a new
-        project is named after its path.
+        A project's name must be unique in its namespace: a name another
+        project already has is refused at once (HTTP 400 "Project namespace
+        name has already been taken"), also when overwriting the project that
+        has it. Without a name, a new project is named after its path.
+
+        An overwrite imports into a new project at the temporary path
+        '<path>-<32 hex>' (the upload's response, named after the sent name or
+        else after that path) and, when the import finishes, swaps it in at
+        the target path: it keeps the upload's ID and created_at and takes
+        the PRE-EXISTING project's name (unless keep_temporary_name). Until
+        then the target path still shows the existing project.
+
+        GitLab before 19.6 (lab: 19.1.10) gives the temporary project the
+        archive's project name (archive_project_name) when no name is sent;
+        if another project in the namespace has that name the import job
+        fails asynchronously (import_status 'failed', "Validation failed:
+        Project namespace name has already been taken, Name has already been
+        taken") and the temporary project stays. 19.6 imports the same upload.
         """
         self.calls.append("import")
         self.imports.append(dict(kwargs, archive=archive))
@@ -173,25 +203,40 @@ class FakeGitLab:
                 '{"message":"Path has already been taken"}',
                 status=400,
             )
-        if name is not None and any(
-            p["path_with_namespace"].rsplit("/", 1)[0] == namespace and p["name"] == name
-            for p in self.projects.values()
-        ):
+        if name is not None and self._name_taken(namespace, name):
             raise GitLabAPIError(
                 "POST /projects/import returned HTTP 400: "
                 '{"message":"Project namespace name has already been taken"}',
                 status=400,
             )
-        if existing:
-            # GitLab imports an overwrite into a new project at a temporary
-            # path and swaps it in (keeping the upload's ID and the existing
-            # name) when the import finishes; until then the target path still
-            # shows the existing project.
-            temporary = f"{full_path}-{self._next_id + 1:x}tmp"
-            created = self.add_project(temporary, name=existing["name"])
-            self.pending_swaps[created["id"]] = full_path
-            return created
-        return self.add_project(full_path, name=name if name is not None else path)
+        if not existing:
+            return self.add_project(full_path, name=name if name is not None else path)
+        # Named after the existing project's path (its case may differ from the request's).
+        temporary = f"{existing['path_with_namespace']}-{self._next_id + 1:032x}"
+        created = self.add_project(
+            temporary, name=name if name is not None else temporary.rsplit("/", 1)[1]
+        )
+        self.pending_swaps[created["id"]] = full_path
+        archive_name = self.archive_project_name
+        if (
+            name is None
+            and Version.parse(self._version) < Version(19, 6)
+            and archive_name is not None
+            and self._name_taken(namespace, archive_name, but=created["id"])
+        ):
+            self.failed_imports[created["id"]] = (
+                f"Error importing repository  into {temporary} - Validation failed: "
+                "Project namespace name has already been taken, Name has already been taken"
+            )
+        return created
+
+    def _name_taken(self, namespace: str, name: str, but: Optional[int] = None) -> bool:
+        return any(
+            p["path_with_namespace"].rsplit("/", 1)[0] == namespace
+            and p["name"] == name
+            and p["id"] != but
+            for p in self.projects.values()
+        )
 
     def finish_import(self, project_id: int) -> None:
         """Swap a finished overwrite import in at its target path."""
@@ -201,12 +246,39 @@ class FakeGitLab:
         old = self._find(target)
         if old is not None and old["id"] != project_id:
             del self.projects[old["id"]]
+            if not self.keep_temporary_name:
+                self.projects[project_id]["name"] = old["name"]
         self.projects[project_id]["path_with_namespace"] = target
 
     def import_status(self, project_id: int) -> dict[str, Any]:
+        if project_id in self.failed_imports:
+            return {"import_status": "failed", "import_error": self.failed_imports[project_id]}
         status = self.import_statuses[0]
         if len(self.import_statuses) > 1:
             self.import_statuses.pop(0)
         if status.get("import_status") == "finished":
             self.finish_import(project_id)
         return dict(status)
+
+    def delete_project(self, project_id: int) -> None:
+        """DELETE /projects/:id: removed at once, or (delayed_deletion, GitLab 18.0+)
+        marked for deletion and moved to '<path>-deletion_scheduled-<id>'."""
+        self.calls.append("delete")
+        self.deleted.append(project_id)
+        project = self.projects.get(project_id)
+        if project is None:
+            raise GitLabAPIError(f"DELETE /projects/{project_id} returned HTTP 404", status=404)
+        if self.delayed_deletion:
+            project["marked_for_deletion_on"] = "2026-12-03"
+            project["path_with_namespace"] += f"-deletion_scheduled-{project_id}"
+        elif not self.async_deletion:
+            del self.projects[project_id]
+        # async_deletion (CE < 18.0): a background job deletes it later; until
+        # then it looks unchanged.
+
+    def update_project(self, project_id: int, **attrs: Any) -> dict[str, Any]:
+        """PUT /projects/:id."""
+        self.calls.append("update")
+        self.updates.append((project_id, dict(attrs)))
+        self.projects[project_id].update(attrs)
+        return dict(self.projects[project_id])

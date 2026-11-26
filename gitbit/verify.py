@@ -17,6 +17,8 @@ every check with severity 'error' passes. Checks performed:
     visibility, archived                       (warning: GitLab may cap them)
     topics, ci_config_path                     (warning: not in GitLab's export,
                                                 not migrated)
+    issue links                                (warning: the source's count; not
+                                                in GitLab's export, not migrated)
     issues, merge requests, releases, snippets,
     wiki pages                                 (counts must be equal)
     labels, milestones                         (every source title must exist;
@@ -35,8 +37,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Optional, Sequence
 
-from . import git_ops
-from .exceptions import GitMirrorError
+from . import cancel, git_ops
+from .exceptions import GitMirrorError, OperationCancelled
 from .fsutil import atomic_write, resolve_trusted, secure_mkdir
 from .gitlab_api import GitLabClient
 from .redact import clean
@@ -181,6 +183,124 @@ def _list_or_empty(
         raise
 
 
+def positive_iid(value: Any) -> Optional[int]:
+    """A server-sent iid as a positive int, or None if it is not one.
+
+    It goes into an API path, so only an int or a string of ASCII digits is
+    accepted (never '../x', a negative number, a bool or a fullwidth digit).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    return None
+
+
+@dataclass
+class IssueLinks:
+    """Result of count_issue_links()."""
+
+    links: int  # distinct links found
+    issues_read: int
+    capped: bool  # issues were left unread (the limit was reached)
+    unverifiable: int = 0  # issues without a usable iid (their links not read)
+
+    def describe(self, limit_name: str, limit: int) -> str:
+        """'N issue link(s)', 'at least N issue link(s) (...)' and unchecked issues."""
+        text = f"{self.links} issue link(s)"
+        if self.capped:
+            text = (
+                f"at least {text} (counted on the first {self.issues_read} issue(s); "
+                f"{limit_name} = {limit})"
+            )
+        if self.unverifiable:
+            text += f"; {self.unverifiable} issue(s) without a usable iid were not checked"
+        return text
+
+
+class LinkTally:
+    """Distinct issue links seen in GET /projects/:id/issues/:iid/links answers.
+
+    A link between two issues of the same project is listed on both: links
+    are counted once by their issue_link_id. Only an int (not a bool) is
+    taken as an id; an entry without one, or with anything else (a list, a
+    string, 1.0, true), counts on its own - server data never decides what
+    is merged or crashes the count.
+    """
+
+    def __init__(self) -> None:
+        self._seen: set[int] = set()
+        self._anonymous = 0
+
+    def read(self, client: GitLabClient, project_id: int, iid: int) -> None:
+        """Add the links of issue `iid` (a 404 or a non-list answer adds none)."""
+        links = client.get_or_none(f"/projects/{project_id}/issues/{iid}/links")
+        for link in links if isinstance(links, list) else []:
+            link_id = link.get("issue_link_id") if isinstance(link, dict) else None
+            if isinstance(link_id, int) and not isinstance(link_id, bool):
+                self._seen.add(link_id)
+            else:
+                self._anonymous += 1
+
+    @property
+    def count(self) -> int:
+        return len(self._seen) + self._anonymous
+
+
+def count_issue_links(client: GitLabClient, project_id: int, limit: int) -> IssueLinks:
+    """Count the links between issues of a project (GitLab does not export them).
+
+    GitLab has no project-wide endpoint, only GET /projects/:id/issues/:iid/links,
+    so one request per issue, for at most `limit` issues (the list is read
+    lazily; one item of look-ahead decides `capped`). See LinkTally.
+
+    Raises:
+        OperationCancelled: Ctrl-C / SIGTERM (checked before every issue).
+    """
+    tally = LinkTally()
+    read = unverifiable = 0
+    issues = client.paginate(f"/projects/{project_id}/issues", {"state": "all", "scope": "all"})
+    for issue in issues:
+        cancel.check("while counting the issue links")
+        if read >= limit:
+            return IssueLinks(tally.count, read, True, unverifiable)
+        read += 1
+        iid = positive_iid(issue.get("iid") if isinstance(issue, dict) else None)
+        if iid is None:
+            unverifiable += 1
+        else:
+            tally.read(client, project_id, iid)
+    return IssueLinks(tally.count, read, False, unverifiable)
+
+
+def _issue_links_check(client: GitLabClient, project_id: int, limit: int) -> Check:
+    """Warning: the source's issue links, which the import does not carry.
+
+    An API error becomes a warning; an interruption propagates (verify is
+    then interrupted, never ok).
+    """
+    try:
+        links = count_issue_links(client, project_id, limit)
+    except OperationCancelled:
+        raise
+    except GitMirrorError as e:
+        return Check("issue_links", False, f"cannot count the source's issue links: {e}", "warning")
+    if not links.links and not links.capped:
+        detail = "none on the source"
+        if links.unverifiable:
+            detail += f" ({links.unverifiable} issue(s) without a usable iid were not checked)"
+        return Check("issue_links", True, detail, "warning")
+    return Check(
+        "issue_links",
+        False,
+        f"source has {links.describe('preflight_author_scan_limit', limit)}; links between "
+        "issues are not in GitLab's export, so they were not migrated (recreate them by hand)",
+        severity="warning",
+    )
+
+
 def api_checks(
     src: GitLabClient,
     dst: GitLabClient,
@@ -188,12 +308,15 @@ def api_checks(
     dst_project: dict[str, Any],
     *,
     dest_precreated: bool = False,
+    issue_link_limit: int = 20000,
 ) -> list[Check]:
     """Compare GitLab-level data of two projects through the REST API.
 
     dest_precreated: the destination project existed before the import
     (created by the user, then overwritten). GitLab keeps that project's
     name, so a different name is the user's choice: a warning, not an error.
+    issue_link_limit: most source issues whose links are counted
+    (preflight_author_scan_limit).
     """
     checks: list[Check] = []
     for attr, severity in (
@@ -249,6 +372,8 @@ def api_checks(
                 dst.count(f"/projects/{did}{suffix}", params),
             )
         )
+
+    checks.append(_issue_links_check(src, sid, issue_link_limit))
 
     src_wiki = src.get_or_none(f"/projects/{sid}/wikis")
     dst_wiki = dst.get_or_none(f"/projects/{did}/wikis")
@@ -317,6 +442,8 @@ def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) ->
     try:
         git_ops.fsck_mirror(mirror_dir, timeout=timeout)
         return Check(name, True, "no corruption")
+    except OperationCancelled:
+        raise  # interrupted: the project is unverified, not failed
     except GitMirrorError as e:
         return Check(name, False, str(e).splitlines()[0])
 

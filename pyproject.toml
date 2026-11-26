@@ -83,6 +83,13 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "--cov=gitbit --cov-report=term-missing"
+# Every real server and child process in the tests is bounded (tests/servers.py);
+# should a test still run this long, dump every thread's stack to find out why.
+faulthandler_timeout = 300
 
 [tool.coverage.run]
 source = ["gitbit"]
+# Excludes only the code path that cannot run on this platform (kqueue on
+# macOS/BSD, waitid on Linux), keyed on the guard gitbit itself uses; see
+# tests/coverage_platform.py.
+plugins = ["tests.coverage_platform"]

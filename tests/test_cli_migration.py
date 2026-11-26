@@ -345,6 +345,65 @@ class TestInterruptedVerifyReport:
         assert data["ok"] is False and data["interrupted"] is True
         assert data["unverified"] == ["g/app"] and data["projects"] == []
 
+    def test_interrupt_while_counting_issue_links_is_never_ok(
+        self, world: World, config: str, tmp_path: Path
+    ) -> None:
+        """Review M1: Ctrl-C during the per-issue link count of verify."""
+        import signal
+
+        from gitbit import cancel
+
+        assert world.run().success
+        world.src.set(world.sp, "issues", [{"iid": i} for i in range(1, 50)])
+        original = world.src.get_or_none
+        links: list[str] = []
+
+        def get_or_none(path: str, params: Any = None) -> Any:
+            if path.endswith("/links"):
+                links.append(path)
+                cancel.request(signal.SIGINT)
+            return original(path, params)
+
+        world.src.get_or_none = get_or_none  # type: ignore[method-assign]
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 130, result.output
+        assert len(links) == 1  # stopped at the next issue
+        data = json.loads(report.read_text())
+        assert data["ok"] is False and data["interrupted"] is True
+
+    @pytest.mark.parametrize("where", ["raised", "swallowed"])
+    def test_the_project_verify_stopped_in_is_unverified(
+        self, world: World, config: str, tmp_path: Path, mocker: Any, where: str
+    ) -> None:
+        """Review L-a: the project an interruption stopped was listed as checked
+        and FAILED (check "verify: interrupted") instead of unverified."""
+        import signal
+
+        from gitbit import cancel
+
+        assert world.run().success
+
+        def interrupted(ctx: Any, project: Any) -> Any:
+            cancel.request(signal.SIGINT)
+            if where == "raised":
+                raise OperationCancelled("interrupted (SIGINT): git ls-remote")
+            # A check that turned the interruption into a failure must not count either.
+            from gitbit.verify import Check, VerifyReport
+
+            report = VerifyReport(project.name, project.source_path, project.target_path)
+            report.checks.append(Check("fsck g__app", False, "interrupted (SIGINT)"))
+            return report
+
+        mocker.patch("gitbit.cli.verify_project", side_effect=interrupted)
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 130, result.output
+        assert "[FAIL]" not in result.output
+        data = json.loads(report.read_text())
+        assert data["ok"] is False and data["interrupted"] is True
+        assert data["projects"] == [] and data["unverified"] == ["g/app"]
+
     def test_complete_report_says_not_interrupted(
         self, world: World, config: str, tmp_path: Path
     ) -> None:

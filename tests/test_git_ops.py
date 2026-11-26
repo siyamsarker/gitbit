@@ -1223,10 +1223,10 @@ class TestRemoteNotFoundRealGit:
 
     def test_http_404(self, mocker) -> None:
         mocker.patch("gitbit.git_ops.ensure_tls_verification")  # plain http test server
-        import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler
 
         from gitbit.exceptions import RemoteNotFoundError
+        from tests import servers
 
         hits: list[str] = []
 
@@ -1240,14 +1240,9 @@ class TestRemoteNotFoundRealGit:
             def log_message(self, *args: object) -> None:
                 pass
 
-        server = HTTPServer(("127.0.0.1", 0), NotFound)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
+        with servers.serve(NotFound) as server:
             url = f"http://127.0.0.1:{server.server_port}/g/p.wiki.git"
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             with pytest.raises(RemoteNotFoundError, match=r"repository '.*' not found"):
                 ls_remote(url, env=env, timeout=30)
-        finally:
-            server.shutdown()
-            server.server_close()
         assert len(hits) == 1  # one attempt

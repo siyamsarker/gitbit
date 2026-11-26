@@ -66,6 +66,8 @@ class World:
         self.src.set(self.sp, "milestones", [{"title": "v1"}])
         self.src.set(self.sp, "wikis", [])
         self.dst.namespaces.add("g")
+        # The exported archive carries the source project's name (project.json).
+        self.dst.archive_project_name = "App"
         # Import copies the source project data, like a real GitLab import.
         original_import = self.dst.import_project
 
@@ -195,6 +197,11 @@ class TestHappyPath:
         assert (
             world.sync.call_args_list[0][1]["exclude_refs"] == world.cfg.global_config.exclude_refs
         )
+        # Lab: a parity push failure was logged as "Export failed:".
+        assert world.sync.call_args_list[0][1]["stage_names"] == (
+            "Git parity fetch",
+            "Git parity push",
+        )
 
     def test_wiki_is_synced_when_it_has_content(self, world: World) -> None:
         world.src_wiki = {"refs/heads/main": "d" * 40}
@@ -225,18 +232,178 @@ class TestPrecreatedDestination:
     """The user's flow: an empty project with the source's name and path is
     created on the new server first, then gitbit imports into it."""
 
-    def test_same_named_precreated_project_is_overwritten_without_a_name(
+    def test_same_named_precreated_project_is_overwritten_with_a_temporary_name(
         self, world: World
     ) -> None:
-        # Lab, GitLab 19.1.10 and 19.6.1: overwrite=true with the same name was
-        # refused with HTTP 400 "Project namespace name has already been taken".
+        # Lab, GitLab 19.1.10: an overwrite WITHOUT a name failed in GitLab's
+        # import job ("Project namespace name has already been taken, Name has
+        # already been taken": the archive's name is the pre-created project's)
+        # for 6 of 6 projects; with the same name it is refused with HTTP 400.
+        # A unique temporary name imports on 19.1 and 19.6, and the finished
+        # project has the pre-created project's name.
         world.dst.add_project("g/app", name="App", empty_repo=True)
         result = world.run()
         assert result.success, result.message
         imported = world.dst.imports[0]
-        assert imported["overwrite"] is True and imported.get("name") is None
+        assert imported["overwrite"] is True
+        assert migrate.is_temporary_name(imported["name"])
         assert world.dst.project("g/app")["name"] == "App"
+        assert world.dst.updates == []  # GitLab restored the name itself
         assert "warnings" not in result.message
+
+    @pytest.mark.parametrize("version", ["19.1.10", "19.6.1"])
+    def test_fake_models_both_gitlab_versions(self, world: World, version: str) -> None:
+        """The fake's model of the lab: without a unique name 19.1 fails the
+        import asynchronously, 19.6 imports it."""
+        world.dst._version = version
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        upload = world.dst.import_project("a", namespace="g", path="app", name=None, overwrite=True)
+        status = world.dst.import_status(upload["id"])
+        if version.startswith("19.1"):
+            assert status["import_status"] == "failed"
+            assert "Name has already been taken" in status["import_error"]
+        else:
+            assert status["import_status"] == "finished"
+            assert world.dst.project("g/app")["name"] == "App"
+
+    @pytest.mark.parametrize("path", ["app", "a" * 255, "_x.y-z"])
+    def test_temporary_name_is_a_valid_unique_gitlab_project_name(self, path: str) -> None:
+        # GitLab's project name rules (lib/gitlab/regex.rb project_name_regex,
+        # app/models/project.rb: at most 255 characters): letters, digits,
+        # emoji, '_', '.', '+', dashes and spaces; it starts with a letter,
+        # digit, emoji or '_'. No parentheses.
+        import re
+
+        names = {migrate.temporary_name(path) for _ in range(20)}
+        assert len(names) == 20
+        for name in names:
+            assert re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+\- ]*", name), name
+            assert len(name) <= 255 and migrate.is_temporary_name(name)
+        assert not migrate.is_temporary_name("App")
+        assert not migrate.is_temporary_name("gitbit-import-notahexvalue x")
+
+    def test_temporary_name_left_by_gitlab_is_renamed_back(self, world: World) -> None:
+        world.dst.add_project("g/app", name="My App", empty_repo=True)
+        world.dst.keep_temporary_name = True  # if GitLab ever leaves it in place
+        result = world.run()
+        assert result.success, result.message
+        dest = world.dst.project("g/app")
+        assert dest["name"] == "My App"
+        assert world.dst.updates == [(dest["id"], {"name": "My App"})]
+        assert "renamed it back to 'My App'" in result.message
+
+    def test_failed_rename_fails_the_project_with_the_name_to_set(self, world: World) -> None:
+        world.dst.add_project("g/app", name="My App", empty_repo=True)
+        world.dst.keep_temporary_name = True
+
+        def refuse(pid: int, **attrs: Any) -> dict:
+            raise GitLabAPIError("PUT /projects/1 returned HTTP 403: forbidden", status=403)
+
+        world.dst.update_project = refuse  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success
+        assert "rename it to 'My App' by hand" in result.message
+        assert "HTTP 403" in result.message
+
+    def test_a_name_that_is_not_gitbits_temporary_name_is_left(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App (new)", empty_repo=True)
+        world.dst.keep_temporary_name = True
+        original = world.dst.finish_import
+
+        def users_rename(pid: int) -> None:
+            original(pid)
+            if pid in world.dst.projects:
+                world.dst.projects[pid]["name"] = "Renamed by someone"
+
+        world.dst.finish_import = users_rename  # type: ignore[method-assign]
+        world.run()
+        assert world.dst.updates == []
+        assert world.dst.project("g/app")["name"] == "Renamed by someone"
+
+    def _journal(self, world: World) -> dict:
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        return json.loads(path.read_text())
+
+    def test_a_rename_by_the_user_between_runs_is_the_name_kept(self, world: World) -> None:
+        """Review L5: dest_name was fixed on the first run, so a re-import whose
+        temporary name GitLab left would have restored the OLD name."""
+        world.dst.add_project("g/app", name="My App", empty_repo=True)
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success  # gitbit's import is in place, parity failed
+        assert self._journal(world)["dest_name"] == "My App"
+        world.dst.update_project(world.dst.project("g/app")["id"], name="Renamed")  # the user
+        world.dst.updates.clear()
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, True, "ok")
+        world.dst.keep_temporary_name = True
+        world.ctx.force_overwrite = True
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.project("g/app")["name"] == "Renamed"
+        assert "renamed it back to 'Renamed'" in result.message
+        assert self._journal(world)["dest_name"] == "Renamed"
+
+    @pytest.mark.parametrize(
+        "dest, recorded, expected",
+        [
+            ({"id": 1, "name": "Renamed"}, "My App", "Renamed"),  # the user's new name
+            ({"id": 1, "name": "gitbit-import-0123456789abcdef app"}, "My App", "My App"),
+            ({"id": 7, "name": "Upload"}, "My App", "My App"),  # gitbit's in-flight upload
+            ({"id": 1, "name": "gitbit-import-0123456789abcdef app"}, None, "App"),  # < 0.5.x
+        ],
+    )
+    def test_refreshed_name(self, dest: dict, recorded: Any, expected: str) -> None:
+        jr = journal.Journal("g__app", "g/app", "g/app", dest_name=recorded, uploads=[7])
+        plan = migrate.ProjectPlan(source={"name": "App"}, dest=dest, namespace="g", path="app")
+        assert migrate._refreshed_name(jr, plan) == expected
+
+    def test_failed_rename_is_retried_by_retry_failed(self, world: World) -> None:
+        """Review L6: the resume at the parity step renames again."""
+        world.dst.add_project("g/app", name="My App", empty_repo=True)
+        world.dst.keep_temporary_name = True
+        original = world.dst.update_project
+        calls = {"n": 0}
+
+        def fails_once(pid: int, **attrs: Any) -> dict:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise GitLabAPIError("PUT /projects/1 returned HTTP 502", status=502)
+            return original(pid, **attrs)
+
+        world.dst.update_project = fails_once  # type: ignore[method-assign]
+        first = world.run()
+        assert not first.success and "rename it to 'My App' by hand" in first.message
+        assert "--retry-failed - it resumes at the git parity step" in first.message
+        temporary = world.dst.project("g/app")["name"]
+        assert migrate.is_temporary_name(temporary)
+        assert self._journal(world)["dest_name"] == "My App"  # not the temporary name
+        result = world.run()  # --retry-failed
+        assert result.success, result.message
+        assert world.dst.project("g/app")["name"] == "My App"
+        assert world.dst.calls.count("import") == 1  # resumed, not imported again
+
+    def test_leftover_temporary_name_on_the_destination_is_replaced_by_the_sources(
+        self, world: World
+    ) -> None:
+        # A destination that still carries a temporary name (e.g. left by a
+        # run whose journal is gone) gets the source project's name back.
+        world.dst.add_project("g/app", name="gitbit-import-0123456789abcdef app", empty_repo=True)
+        world.dst.keep_temporary_name = True
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.project("g/app")["name"] == "App"
+        assert "renamed it back to 'App'" in result.message
+
+    def test_reimport_into_gitbits_own_import_also_uses_a_temporary_name(
+        self, world: World
+    ) -> None:
+        # Lab, 19.1: every re-import (retry, --force-overwrite) failed the same way.
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        assert world.run().success
+        world.ctx.force_overwrite = True
+        result = world.run()
+        assert result.success, result.message
+        assert migrate.is_temporary_name(world.dst.imports[1]["name"])
+        assert world.dst.project("g/app")["name"] == "App"
 
     def test_precreated_project_keeps_its_own_name_with_a_warning(
         self, world: World, tmp_path: Path
@@ -281,6 +448,280 @@ class TestPrecreatedDestination:
         world.src.schedule_time = None
         assert world.run().success
         assert "no Date header" in caplog.text
+
+
+class TestFailedUploadCleanup:
+    """Lab (19.1): every failed overwrite import leaves its upload, a project at
+    '<target path>-<32 hex>' holding a full repository copy. gitbit deletes
+    only its OWN failed uploads: recorded in the journal's uploads, with the
+    recorded created_at, import_status 'failed', at '<target path>-<hex>' in
+    the target namespace. Anything else is reported, never deleted."""
+
+    def _journal(self, world: World) -> dict:
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        return json.loads(path.read_text())
+
+    def _fail_import(self, world: World, error: str = "boom") -> Any:
+        """Make every upload's import fail; return the working import."""
+        original = world.dst.import_project
+
+        def failing(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.dst.failed_imports[created["id"]] = error
+            return created
+
+        world.dst.import_project = failing  # type: ignore[method-assign]
+        return original
+
+    def test_failed_new_project_at_the_target_path_is_kept_as_the_destination(
+        self, world: World, caplog
+    ) -> None:
+        # Create path: the upload is the destination itself, gitbit's own
+        # import, which the next run overwrites; nothing is deleted or reported.
+        original = self._fail_import(world)
+        result = world.run()
+        assert not result.success and world.dst.deleted == []
+        assert "did NOT delete" not in result.message and "did NOT delete" not in caplog.text
+        upload = world.dst.project("g/app")
+        assert self._journal(world)["imported"] == {str(upload["id"]): upload["created_at"]}
+        world.dst.import_project = original  # type: ignore[method-assign]
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"] and world.dst.deleted == []
+
+    def test_own_failed_upload_is_deleted_and_reported(self, world: World) -> None:
+        pre = world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._fail_import(world)
+        result = world.run()
+        assert not result.success and "boom" in result.message
+        upload = world.dst.deleted
+        assert len(upload) == 1 and upload[0] != pre["id"]
+        assert upload[0] not in world.dst.projects
+        assert f"deleted gitbit's failed upload g/app-{upload[0]:032x}" in result.message
+        assert world.dst.project("g/app")["id"] == pre["id"]  # untouched
+        data = self._journal(world)
+        assert data["uploads"] == [] and str(upload[0]) not in data["imported"]
+
+    @pytest.mark.parametrize("field", ["marked_for_deletion_on", "marked_for_deletion_at"])
+    def test_marked_for_deletion_is_reported_as_such(self, world: World, field: str) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.delayed_deletion = True
+        original = world.dst.delete_project
+
+        def delete(pid: int) -> None:
+            original(pid)
+            marked = world.dst.projects[pid]
+            marked[field] = marked.pop("marked_for_deletion_on")  # either field (versions)
+
+        world.dst.delete_project = delete  # type: ignore[method-assign]
+        self._fail_import(world)
+        result = world.run()
+        assert "is marked for deletion" in result.message
+        assert "retention period" in result.message
+
+    def test_deletion_still_in_progress_is_not_called_marked(self, world: World) -> None:
+        """Review L3: CE < 18.0 deletes in a background job, without marking."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.async_deletion = True
+        self._fail_import(world)
+        result = world.run()
+        assert "deletion of gitbit's failed upload" in result.message
+        assert "was requested and is in progress" in result.message
+        assert "marked for deletion" not in result.message
+
+    def test_failed_delete_is_reported(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._fail_import(world)
+
+        def refuse(pid: int) -> None:
+            raise GitLabAPIError(f"DELETE /projects/{pid} returned HTTP 403", status=403)
+
+        world.dst.delete_project = refuse  # type: ignore[method-assign]
+        result = world.run()
+        assert "could not delete gitbit's failed upload" in result.message
+        assert "HTTP 403" in result.message and "delete it by hand" in result.message
+
+    def test_lookup_error_after_the_delete_is_reported_as_requested(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._fail_import(world)
+        original = world.dst.project
+
+        def flaky(path_or_id: Any, **kw: Any) -> Any:
+            if world.dst.deleted and path_or_id == world.dst.deleted[0]:
+                raise GitLabAPIError("GET /projects/x returned HTTP 502", status=502)
+            return original(path_or_id, **kw)
+
+        world.dst.project = flaky  # type: ignore[method-assign]
+        result = world.run()
+        assert "deletion of gitbit's failed upload" in result.message
+        assert "requested" in result.message
+
+    def test_failed_lookup_keeps_the_upload_recorded_for_the_next_run(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        original = self._fail_import(world)
+        lookup = world.dst.project
+
+        def flaky(path_or_id: Any, **kw: Any) -> Any:
+            if isinstance(path_or_id, int):
+                raise GitLabAPIError("GET /projects/x returned HTTP 502", status=502)
+            return lookup(path_or_id, **kw)
+
+        world.dst.project = flaky  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "import of g/app failed: boom" in result.message
+        assert "cannot look up gitbit's failed upload" in result.message
+        upload = self._journal(world)["uploads"]
+        assert len(upload) == 1 and world.dst.deleted == []
+        world.dst.project = lookup  # type: ignore[method-assign]
+        world.dst.import_project = original  # type: ignore[method-assign]
+        result = world.run()  # the next run deletes it, then imports
+        assert result.success, result.message
+        assert world.dst.deleted == upload
+
+    def test_upload_with_another_created_at_is_not_deleted(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        original = world.dst.import_project
+
+        def failing_and_recreated(archive: str, **kw: Any) -> dict:
+            created = dict(original(archive, **kw))  # the upload's response
+            world.dst.failed_imports[created["id"]] = "boom"
+            world.dst.projects[created["id"]]["created_at"] = "2031-01-01T00:00:00Z"
+            return created
+
+        world.dst.import_project = failing_and_recreated  # type: ignore[method-assign]
+        result = world.run()
+        assert world.dst.deleted == []
+        assert "gitbit did NOT delete it" in result.message
+        assert "created_at" in result.message
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "g/app-" + "0" * 31,  # not 32 hex digits
+            "g/app-" + "G" * 32,
+            "h/app-" + "0" * 32,  # another namespace
+            "g/other-" + "0" * 32,
+        ],
+    )
+    def test_upload_at_an_unexpected_path_is_not_deleted(self, world: World, path: str) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        original = world.dst.import_project
+
+        def failing_elsewhere(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.dst.failed_imports[created["id"]] = "boom"
+            world.dst.projects[created["id"]]["path_with_namespace"] = path
+            return created
+
+        world.dst.import_project = failing_elsewhere  # type: ignore[method-assign]
+        result = world.run()
+        assert world.dst.deleted == []
+        assert "gitbit did NOT delete it" in result.message
+
+    def test_own_failed_upload_is_deleted_when_the_config_differs_in_case(
+        self, world: World
+    ) -> None:
+        """Review L2: GitLab paths are case-insensitive."""
+        world.project.dest_path = "g/App"
+        pre = world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._fail_import(world)
+        result = world.run()
+        upload = world.dst.deleted
+        assert len(upload) == 1 and upload[0] != pre["id"]
+        assert f"deleted gitbit's failed upload g/app-{upload[0]:032x}" in result.message
+        assert "did NOT delete" not in result.message
+
+    def test_failed_create_at_the_target_in_another_case_gives_no_note(
+        self, world: World, caplog
+    ) -> None:
+        world.project.dest_path = "g/App"
+        original = world.dst.import_project
+
+        def failing_lowercased(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.dst.failed_imports[created["id"]] = "boom"
+            world.dst.projects[created["id"]]["path_with_namespace"] = "g/app"  # server's case
+            return created
+
+        world.dst.import_project = failing_lowercased  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and world.dst.deleted == []
+        assert "did NOT delete" not in result.message and "did NOT delete" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "path, ok",
+        [
+            ("g/App-" + "0" * 32, True),
+            ("G/app-" + "0123456789abcdef" * 2, True),
+            ("g/app-" + "0123456789ABCDEF" * 2, False),  # GitLab's suffix is lowercase hex
+            ("g/app-" + "0" * 31, False),
+            ("g/apps-" + "0" * 32, False),
+        ],
+    )
+    def test_upload_path_ignores_the_case_of_the_target_only(self, path: str, ok: bool) -> None:
+        assert migrate.is_upload_path("g/app", path) is ok
+
+    def test_only_ascii_letters_match_ignoring_case(self) -> None:
+        """Review I-a: GitLab paths are ASCII; casefold() would also match the
+        Kelvin sign (U+212A) with 'k' and 'ß' with 'ss'."""
+        suffix = "-" + "0" * 32
+        assert migrate.same_path("g/KIT", "g/kit")
+        assert not migrate.same_path("g/Kit", "g/kit")
+        assert not migrate.same_path("g/straße", "g/strasse")
+        assert migrate.is_upload_path("g/kit", "G/KIT" + suffix)
+        assert not migrate.is_upload_path("g/kit", "g/Kit" + suffix)
+        assert not migrate.is_upload_path("g/strasse", "g/straße" + suffix)
+
+    def test_upload_not_in_the_journal_is_not_deleted(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        jr = journal.Journal("g__app", "g/app", "g/app", source_url=SRC_URL, dest_url=DST_URL)
+        upload = world.dst.add_project("g/app-" + "a" * 32, name="x")
+        jr.imported[str(upload["id"])] = upload["created_at"]  # recorded, but not an upload
+        log: list[str] = []
+        migrate._discard_failed_upload(world.ctx, world.project, jr, upload["id"], log)
+        assert world.dst.deleted == [] and upload["id"] in world.dst.projects
+
+    def test_upload_whose_import_did_not_fail_is_not_deleted(self, world: World) -> None:
+        # e.g. finished with failed relations: it is the destination now.
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        bad = {"relation_name": "issues", "exception_class": "E", "exception_message": "x"}
+        world.dst.import_statuses = [{"import_status": "finished", "failed_relations": [bad]}]
+        result = world.run()
+        assert not result.success and "failed relation" in result.message
+        assert world.dst.deleted == []
+
+    def test_earlier_run_failed_upload_is_deleted_on_the_rerun(self, world: World) -> None:
+        """The user's 19.1 case: gitbit < 0.5.x left the failed uploads recorded."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        import signal
+
+        from gitbit import cancel
+
+        original = world.dst.import_status
+
+        def interrupted(pid: int) -> dict:
+            cancel.request(signal.SIGINT)
+            return {"import_status": "started"}
+
+        world.dst.import_status = interrupted  # type: ignore[method-assign]
+        assert world.run().interrupted
+        cancel.reset()
+        world.dst.import_status = original  # type: ignore[method-assign]
+        first = self._journal(world)["uploads"][0]
+        world.dst.failed_imports[first] = "Validation failed: Name has already been taken"
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.deleted == [first]
+        assert f"deleted gitbit's failed upload g/app-{first:032x}" in result.message
+        assert world.dst.calls.count("import") == 2
+
+    def test_vanished_upload_is_not_deleted_again(self, world: World) -> None:
+        jr = journal.Journal("g__app", "g/app", "g/app", source_url=SRC_URL, dest_url=DST_URL)
+        jr.uploads.append(4711)
+        jr.imported["4711"] = "2026-11-25T00:00:00Z"
+        log: list[str] = []
+        migrate._discard_failed_upload(world.ctx, world.project, jr, 4711, log)
+        assert jr.uploads == [] and world.dst.deleted == [] and log == []
 
 
 class TestRefusals:
@@ -910,6 +1351,24 @@ class TestLsAndVerifyBranches:
         wiki = next(c for c in report.checks if c.name == "wiki_refs")
         assert wiki.ok and wiki.detail == "0 refs identical"
 
+    @pytest.mark.parametrize("side", ["source", "destination"])
+    def test_an_interrupted_ls_remote_is_not_a_failed_check(
+        self, world: World, mocker: Any, side: str
+    ) -> None:
+        """Review L-a: Ctrl-C during git ls-remote propagates (never a FAIL check)."""
+        from gitbit.exceptions import OperationCancelled
+
+        assert world.run().success
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url.startswith(SRC_URL if side == "source" else DST_URL):
+                raise OperationCancelled("interrupted (SIGINT): git ls-remote")
+            return dict(REFS)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with pytest.raises(OperationCancelled):
+            migrate.verify_project(world.ctx, world.project)
+
     def test_verify_includes_fsck_of_local_mirrors(self, world: World, mocker: Any) -> None:
         assert world.run().success
         mirrors = Path(world.cfg.global_config.mirrors_dir)
@@ -1139,7 +1598,8 @@ class TestJournalAndRetry:
         assert result.success, result.message
         assert world.src.calls.count("schedule") == 2
         assert world.dst.calls == ["import", "import"]
-        assert world.dst.imports[1]["overwrite"] is True and world.dst.imports[1]["name"] is None
+        assert world.dst.imports[1]["overwrite"] is True
+        assert migrate.is_temporary_name(world.dst.imports[1]["name"])  # re-import, 19.1-safe
 
     def test_import_still_running_is_awaited_not_repeated(self, world: World) -> None:
         world.dst.import_statuses = [{"import_status": "started"}]
@@ -1157,10 +1617,8 @@ class TestJournalAndRetry:
     def test_failed_import_is_retried_from_the_same_archive(self, world: World) -> None:
         world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
         assert not world.run().success
-        world.dst.import_statuses = [
-            {"import_status": "failed", "import_error": "boom"},  # the earlier import
-            {"import_status": "finished"},
-        ]
+        # The failed import ended: it is not waited for again.
+        world.dst.import_statuses = [{"import_status": "finished"}]
         result = world.run()
         assert result.success, result.message
         assert world.src.calls == ["schedule", "download"]  # the archive is re-used
@@ -1180,14 +1638,34 @@ class TestJournalAndRetry:
         assert world.run().success
         assert world.src.calls == ["schedule", "download"]
 
+    def test_upload_failure_on_the_create_path_points_at_the_target(self, world: World) -> None:
+        world.dst.import_project = lambda archive, **kw: (_ for _ in ()).throw(  # type: ignore
+            GitLabAPIError("POST /projects/import failed: read timed out")
+        )
+        message = world.run().message
+        assert "check 'g/app' on the destination" in message
+        assert "g/app-<32 hex digits>" not in message
+
+    def test_upload_failure_on_the_overwrite_path_points_at_the_temporary_project(
+        self, world: World
+    ) -> None:
+        """Review L4: an overwrite import runs at '<target>-<32 hex>', not at the target."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.import_project = lambda archive, **kw: (_ for _ in ()).throw(  # type: ignore
+            GitLabAPIError("POST /projects/import failed: read timed out")
+        )
+        message = world.run().message
+        assert "a new project at 'g/app-<32 hex digits>'" in message
+        assert "gitbit preflight -c migrate.json" in message  # lists such a project
+        assert "check 'g/app' on the destination" not in message
+        assert "gitbit migrate -c migrate.json --retry-failed" in message
+
     def test_changed_archive_is_exported_again(self, world: World) -> None:
         world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
         assert not world.run().success
         Path(self._journal(world)["archive"]).write_bytes(b"tampered")
-        world.dst.import_statuses = [
-            {"import_status": "failed", "import_error": "boom"},
-            {"import_status": "finished"},
-        ]
+        # The failed import ended: it is not waited for again.
+        world.dst.import_statuses = [{"import_status": "finished"}]
         assert world.run().success
         assert world.src.calls.count("download") == 2
 
@@ -1200,10 +1678,8 @@ class TestJournalAndRetry:
         outside.write_bytes(Path(data["archive"]).read_bytes())
         data["archive"] = str(outside)
         path.write_text(json.dumps(data))
-        world.dst.import_statuses = [
-            {"import_status": "failed", "import_error": "boom"},
-            {"import_status": "finished"},
-        ]
+        # The failed import ended: it is not waited for again.
+        world.dst.import_statuses = [{"import_status": "finished"}]
         assert world.run().success
         assert world.src.calls.count("download") == 2
 
@@ -1283,10 +1759,8 @@ class TestJournalAndRetry:
         world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
         assert not world.run().success
         Path(self._journal(world)["archive"]).unlink()
-        world.dst.import_statuses = [
-            {"import_status": "failed", "import_error": "boom"},
-            {"import_status": "finished"},
-        ]
+        # The failed import ended: it is not waited for again.
+        world.dst.import_statuses = [{"import_status": "finished"}]
         assert world.run().success
         assert world.src.calls.count("download") == 2
 
@@ -1382,6 +1856,89 @@ class TestInterruption:
         result = world.run()
         assert result.interrupted and world.src.calls == []
         assert self._journal(world)["failed_stage"] == "snapshot"
+
+    @pytest.mark.parametrize("where", ["ls-remote", "fsck", "issue links"])
+    def test_interrupted_verify_stage_is_resumed_by_retry_failed(
+        self, world: World, mocker: Any, where: str
+    ) -> None:
+        """Review: Ctrl-C inside the verify stage (git ls-remote of the refs check,
+        git fsck of a mirror, the per-issue link count) is an interruption, not a
+        failed verification; --retry-failed resumes at the parity step."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        armed = {"on": False}  # set once the parity step ran: the verify stage is next
+
+        def parity(repo: Any, *a: Any, **k: Any) -> RepoResult:
+            armed["on"] = True
+            return RepoResult(repo.name, True, "ok")
+
+        world.sync.side_effect = parity
+
+        def interrupt_git(*a: Any, **k: Any) -> Any:
+            cancel.request(signal.SIGINT)  # what git_ops raises for a stopped git
+            raise OperationCancelled(f"interrupted (SIGINT): git {where}")
+
+        if where == "ls-remote":
+            fake_ls = migrate._ls.side_effect  # type: ignore[attr-defined]
+            mocker.patch(
+                "gitbit.migrate._ls",
+                side_effect=lambda *a, **k: interrupt_git() if armed["on"] else fake_ls(*a, **k),
+            )
+        elif where == "fsck":
+            Path(world.cfg.global_config.mirrors_dir, "g__app").mkdir(parents=True)
+            mocker.patch(
+                "gitbit.verify.git_ops.fsck_mirror",
+                side_effect=lambda *a, **k: interrupt_git() if armed["on"] else None,
+            )
+        else:
+            world.src.set(world.sp, "issues", [{"iid": i} for i in (1, 2, 3)])
+            original = world.src.get_or_none
+
+            def get_or_none(path: str, params: Any = None) -> Any:
+                if armed["on"] and path.endswith("/links"):
+                    cancel.request(signal.SIGINT)  # the count stops at the next issue
+                return original(path, params)
+
+            world.src.get_or_none = get_or_none  # type: ignore[method-assign]
+
+        result = world.run()
+        assert result.interrupted and not result.success
+        assert "verification failed" not in result.message
+        assert "to resume: gitbit migrate -c migrate.json --retry-failed" in result.message
+        # No destructive advice: an interruption is no sign of lost data.
+        assert "If the import itself lost data" not in result.message
+        assert "--only g/app --force-overwrite" not in result.message
+        data = self._journal(world)
+        assert data["status"] == "interrupted" and data["failed_stage"] == "verify"
+        assert "import" in data["stages"] and "verify" not in data["stages"]
+        report = Path(world.cfg.global_config.work_dir) / "reports" / "g__app.json"
+        assert not report.exists()
+
+        cancel.reset()  # --retry-failed
+        armed["on"] = False
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, True, "ok")
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls.count("import") == 1  # resumed at the parity step
+        assert world.sync.call_count == 2  # the parity step ran again
+        assert self._journal(world)["status"] == "succeeded"
+        assert json.loads(report.read_text())["ok"] is True
+
+    @pytest.mark.parametrize("status, advised", [("failed", True), ("interrupted", False)])
+    def test_force_overwrite_advice_at_verify_only_for_a_real_failure(
+        self, world: World, status: str, advised: bool
+    ) -> None:
+        """Review: an interrupted verify must not point at the destructive option."""
+        jr = journal.Journal("g__app", "g/app", "g/app", status=status, stages=["import"])
+        jr.imported["5"] = "t"
+        hint = migrate._retry_hint(world.ctx, jr, "verify", needs_force=False)
+        verb = "resume" if status == "interrupted" else "retry"
+        assert f"; to {verb}: gitbit migrate -c migrate.json --retry-failed" in hint
+        assert ("If the import itself lost data" in hint) is advised
+        assert ("--only g/app --force-overwrite" in hint) is advised
 
     def test_default_sleep_stops_at_an_interruption(self) -> None:
         import signal
@@ -1481,7 +2038,8 @@ class TestInFlightUploads:
         ]
         result = world.run()
         assert result.success, result.message
-        assert world.dst.calls == ["import", "import"]
+        # The failed upload (gitbit's own, at g/app-<hex>) is deleted first.
+        assert world.dst.calls == ["import", "delete", "import"]
 
     def test_vanished_upload_counts_as_gone(self, world: World, caplog) -> None:
         self._precreated(world)
@@ -1567,6 +2125,95 @@ class TestForceOverwriteRestarts:
         assert world.dst.calls == ["import", "import"]
         assert world.src.calls.count("download") == 2
 
+    def _journal(self, world: World) -> dict:
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        return json.loads(path.read_text())
+
+    def test_interrupted_force_overwrite_keeps_ownership_and_retry_finishes_it(
+        self, world: World
+    ) -> None:
+        """Lab repro: migrate OK -> migrate --force-overwrite -> Ctrl-C during the
+        export -> --retry-failed was refused ('already contains data'): the
+        forced run had forgotten gitbit's import before importing anything."""
+        import signal
+
+        from gitbit import cancel
+
+        assert world.run().success
+        dest = world.dst.project("g/app")
+        world.ctx.force_overwrite = True
+        world.src.export_statuses = ["started"]
+        polls = {"n": 0}
+        original = world.src.export_status
+
+        def export_status(project_id: int) -> str:
+            polls["n"] += 1
+            if polls["n"] == 3:
+                cancel.request(signal.SIGINT)
+            return original(project_id)
+
+        world.src.export_status = export_status  # type: ignore[method-assign]
+        result = world.run()
+        assert result.interrupted
+        assert "to resume: gitbit migrate -c migrate.json --retry-failed" in result.message
+        assert "it exports and imports the project again" in result.message
+        assert "--force-overwrite is not needed" in result.message
+        data = self._journal(world)
+        assert data["imported"] == {str(dest["id"]): dest["created_at"]}
+        cancel.reset()
+        world.ctx.force_overwrite = False  # --retry-failed
+        world.src.export_status = original  # type: ignore[method-assign]
+        world.src.export_statuses = ["finished"]
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"]  # the forced re-import completed
+        new = world.dst.project("g/app")
+        assert self._journal(world)["imported"] == {str(new["id"]): new["created_at"]}
+
+    def test_failed_forced_import_names_the_retry_not_force(self, world: World) -> None:
+        assert world.run().success
+        world.ctx.force_overwrite = True
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        result = world.run()
+        assert not result.success
+        assert "to retry: gitbit migrate -c migrate.json --retry-failed" in result.message
+        world.ctx.force_overwrite = False
+        world.dst.import_statuses = [{"import_status": "finished"}]
+        assert world.run().success
+
+    def test_failed_force_over_data_gitbit_did_not_import_names_force_again(
+        self, world: World
+    ) -> None:
+        other = world.dst.add_project("g/app")
+        world.dst.set(other, "issues", [{}])
+        world.ctx.force_overwrite = True
+        world.src.export_statuses = ["started", "none"]  # the export fails
+        result = world.run()
+        assert not result.success and "export job failed" in result.message
+        assert "--force-overwrite is not needed" not in result.message
+        assert (
+            "to retry: gitbit migrate -c migrate.json --only g/app --force-overwrite"
+            in result.message
+        )
+        assert "gitbit did not import" in result.message
+        # Indeed: --retry-failed alone refuses it.
+        world.ctx.force_overwrite = False
+        world.src.export_statuses = ["finished"]
+        assert "refusing to overwrite" in world.run().message
+
+    def test_failed_import_over_data_gitbit_did_not_import_says_the_upload_may_settle(
+        self, world: World
+    ) -> None:
+        other = world.dst.add_project("g/app")
+        world.dst.set(other, "issues", [{}])
+        world.ctx.force_overwrite = True
+        world.dst.import_statuses = [{"import_status": "started"}]
+        world.cfg.global_config.stage_timeout = 60
+        result = world.run()
+        assert not result.success and "did not finish" in result.message
+        assert "it waits for the import GitLab may still be running" in result.message
+        assert "--only g/app --force-overwrite" in result.message
+
 
 class TestJournalScope:
     def _path(self, world: World) -> Path:
@@ -1611,10 +2258,8 @@ class TestJournalScope:
         data = json.loads(self._path(world).read_text())
         data["archive_time"] -= world.cfg.global_config.max_archive_age + 1
         self._path(world).write_text(json.dumps(data))
-        world.dst.import_statuses = [
-            {"import_status": "failed", "import_error": "boom"},
-            {"import_status": "finished"},
-        ]
+        # The failed import ended: it is not waited for again.
+        world.dst.import_statuses = [{"import_status": "finished"}]
         assert world.run().success
         assert world.src.calls.count("download") == 2
 
@@ -1681,6 +2326,36 @@ class TestSettleFollowUps:
         assert result.interrupted
         assert "to resume: gitbit migrate -c migrate.json --retry-failed" in result.message
         assert self._journal(world)["uploads"] == upload
+
+    def test_upload_gitlab_has_no_import_for_is_dropped(self, world: World, caplog) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._interrupt_during_import(world)
+        world.dst.import_statuses = [{"import_status": "none"}, {"import_status": "finished"}]
+        result = world.run()
+        assert result.success, result.message
+        assert "import (project ID" in caplog.text and ") none" in caplog.text
+        assert world.dst.calls == ["import", "import"] and world.dst.deleted == []
+
+    def test_earlier_upload_failing_while_awaited_is_deleted(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._interrupt_during_import(world)
+        upload = self._journal(world)["uploads"][0]
+        original = world.dst.import_status
+        polls = {"n": 0}
+
+        def fails_while_awaited(pid: int) -> dict:
+            polls["n"] += 1
+            if pid == upload and polls["n"] == 2:
+                world.dst.failed_imports[pid] = "boom"
+            if pid == upload and polls["n"] == 1:
+                return {"import_status": "started"}
+            return original(pid)
+
+        world.dst.import_status = fails_while_awaited  # type: ignore[method-assign]
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.deleted == [upload]
+        assert f"deleted gitbit's failed upload g/app-{upload:032x}" in result.message
 
     def test_reused_id_with_another_created_at_is_not_adopted(self, world: World) -> None:
         self._interrupt_during_import(world)  # create path: the upload is at the target path

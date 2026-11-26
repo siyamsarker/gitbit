@@ -241,6 +241,7 @@ def import_repo(
     timeout: int,
     dry_run: bool,
     git_follow_redirects: bool = False,
+    stage: str = "Import",
 ) -> RepoResult:
     """Fetch a source repository into a local bare mirror.
 
@@ -269,6 +270,7 @@ def import_repo(
                      The local mirror existence check is still performed, so
                      dry-run accurately reflects what a real run would do.
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
+        stage:       Names the step in the failure log line ('<stage> failed: ...').
 
     Returns:
         RepoResult(success=True) on completion.
@@ -304,7 +306,7 @@ def import_repo(
         return RepoResult(name=repo.name, success=True, message="import ok")
 
     except GitMirrorError as e:
-        logger.error("[%s] Import failed: %s", repo.name, e)
+        logger.error("[%s] %s failed: %s", repo.name, stage, e)
         return RepoResult(
             name=repo.name,
             success=False,
@@ -321,6 +323,7 @@ def export_repo(
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
     git_follow_redirects: bool = False,
+    stage: str = "Export",
 ) -> RepoResult:
     """Push a local mirror to the destination repository.
 
@@ -346,6 +349,7 @@ def export_repo(
                      skip the local mirror existence check.
         exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
+        stage:       Names the step in the failure log line ('<stage> failed: ...').
 
     Returns:
         RepoResult(success=True) on completion.
@@ -388,7 +392,7 @@ def export_repo(
         return RepoResult(name=repo.name, success=True, message="export ok")
 
     except GitMirrorError as e:
-        logger.error("[%s] Export failed: %s", repo.name, e)
+        logger.error("[%s] %s failed: %s", repo.name, stage, e)
         return RepoResult(
             name=repo.name,
             success=False,
@@ -405,6 +409,7 @@ def sync_repo(
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
     git_follow_redirects: bool = False,
+    stage_names: tuple[str, str] = ("Import", "Export"),
 ) -> RepoResult:
     """Run a complete import → export cycle for a single repository.
 
@@ -421,6 +426,8 @@ def sync_repo(
         dry_run:     When True, log all commands without executing them.
         exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
+        stage_names: How the failure log lines name the fetch and the push
+                     (migrate: 'Git parity fetch', 'Git parity push').
 
     Returns:
         The export RepoResult on success.
@@ -432,6 +439,7 @@ def sync_repo(
         timeout=timeout,
         dry_run=dry_run,
         git_follow_redirects=git_follow_redirects,
+        stage=stage_names[0],
     )
     if not result.success:
         # Short-circuit: skip export when import failed. The import result
@@ -444,6 +452,7 @@ def sync_repo(
         dry_run=dry_run,
         exclude_refs=exclude_refs,
         git_follow_redirects=git_follow_redirects,
+        stage=stage_names[1],
     )
 
 
