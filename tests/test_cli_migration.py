@@ -73,6 +73,27 @@ class TestMigrateCommand:
         assert state["repos"]["g__app"]["last_sync_status"] == "success"
         assert state["repos"]["g__app"]["last_command"] == "migrate"
 
+    def test_results_saved_by_a_concurrent_sync_all_are_kept(
+        self, world: World, config: str, mocker: Any
+    ) -> None:
+        """Audit M2: migrate's run lock is on work_dir, a sync-all's on its mirrors_dir;
+        both save ~/.gitbit/state.json. Neither may overwrite the other's results."""
+        from gitbit.state import save_state
+
+        save_state({"repos": {"Mirror": {"last_sync_status": "success"}}}, cli.STATE_FILE)
+        real = cli.run_parallel
+
+        def batch(*args: Any, **kwargs: Any) -> Any:
+            save_state({"repos": {"Mirror": {"last_sync_status": "failed"}}}, cli.STATE_FILE)
+            return real(*args, **kwargs)
+
+        mocker.patch("gitbit.cli.run_parallel", side_effect=batch)
+        result = invoke("migrate", "-c", config, "--yes", "--only", "g/app")
+        assert result.exit_code == 0, result.output
+        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert repos["Mirror"] == {"last_sync_status": "failed"}
+        assert repos["g__app"]["last_sync_status"] == "success"
+
     def test_confirmation_required(self, world: World, config: str) -> None:
         result = invoke("migrate", "-c", config, input="n\n")
         assert result.exit_code == 1

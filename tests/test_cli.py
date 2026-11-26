@@ -343,6 +343,26 @@ class TestSyncAll:
         assert result.exit_code == 0
         assert json.loads(cli.STATE_FILE.read_text()) == before
 
+    def test_results_saved_by_a_concurrent_run_are_kept(self, tmp_path):
+        """Audit M2: another gitbit run (other config, or migrate) saving its results
+        while this one runs must not be overwritten by this run's save."""
+        from gitbit import cli
+        from gitbit.state import save_state
+
+        config = _make_config_file(tmp_path)
+        save_state({"repos": {"Other": {"last_sync_status": "success"}}}, cli.STATE_FILE)
+
+        def batch(*args, **kwargs):
+            save_state({"repos": {"Other": {"last_sync_status": "failed"}}}, cli.STATE_FILE)
+            return [_ok()]
+
+        with patch("gitbit.cli.run_parallel", side_effect=batch):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 0
+        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert repos["Other"] == {"last_sync_status": "failed"}
+        assert repos["RepoA"]["last_sync_status"] == "success"
+
     def test_parallel_override(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()

@@ -761,9 +761,15 @@ def _run_selected(
     )
     print_summary(results)
     if not dry_run:  # a dry run transferred nothing: the last real result stays
-        record_results(state, results, command)
-        save_state(state, STATE_FILE)
+        _save_results(results, command)
     return results
+
+
+def _save_results(results: list[RepoResult], command: str) -> None:
+    """Merge these results (only) into the state file; see state.save_state."""
+    update: dict[str, Any] = {}
+    record_results(update, results, command)
+    save_state(update, STATE_FILE)
 
 
 # ---------------------------------------------------------------------------
@@ -1198,8 +1204,7 @@ def migrate_cmd(
                 )
                 print_summary(results)
                 if not dry_run:
-                    record_results(state, results, "migrate")
-                    save_state(state, STATE_FILE)
+                    _save_results(results, "migrate")
         except GitMirrorError as e:
             _echo(f"Error: {e}", err=True)
             sys.exit(1)
