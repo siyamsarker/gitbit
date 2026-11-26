@@ -28,6 +28,20 @@ def _isolated_home(
     monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _umask_022() -> Iterator[None]:
+    """Run the suite under umask 022 whatever the runner's.
+
+    Debian's and Ubuntu's default umask is 002: directories the tests create
+    came out group-writable, and gitbit (rightly) refused them, failing tests
+    that are not about the umask. Tests that exercise a umask set it
+    themselves (e.g. os.umask(0o002) for the umask-002 cases).
+    """
+    original = os.umask(0o022)
+    yield
+    os.umask(original)
+
+
 @pytest.fixture(autouse=True)
 def _restore_umask() -> Iterator[None]:
     """The CLI sets a process-wide umask of 077; never let it leak into other tests."""
