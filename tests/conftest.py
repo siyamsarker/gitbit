@@ -34,8 +34,9 @@ def _umask_022() -> Iterator[None]:
 
     Debian's and Ubuntu's default umask is 002: directories the tests create
     came out group-writable, and gitbit (rightly) refused them, failing tests
-    that are not about the umask. Tests that exercise a umask set it
-    themselves (e.g. os.umask(0o002) for the umask-002 cases).
+    that are not about the umask. Tests of the umask-002 cases create that
+    situation explicitly with chmod (e.g. work.chmod(0o775)); tests of
+    gitbit's own umask call os.umask() themselves.
     """
     original = os.umask(0o022)
     yield
