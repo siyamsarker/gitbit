@@ -94,6 +94,35 @@ class TestMigrateCommand:
         assert repos["Mirror"] == {"last_sync_status": "failed"}
         assert repos["g__app"]["last_sync_status"] == "success"
 
+    def test_a_crash_keeps_the_results_of_the_projects_already_finished(
+        self, world: World, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Audit M3: each project's result is saved as soon as it finishes."""
+        from gitbit.sync import RepoResult
+
+        class Crash(BaseException):
+            """SIGKILL / OOM / power loss: nothing after it runs."""
+
+        data = json.loads(world.cfg.model_dump_json(by_alias=True))
+        data["projects"] = [{"source_path": f"g/p{i}"} for i in range(4)]
+        path = tmp_path / "three.json"
+        path.write_text(json.dumps(data))
+
+        def migrate(project: Any, mirrors_dir: str, **kwargs: Any) -> RepoResult:
+            if project.name == "g__p2":
+                raise Crash()
+            return RepoResult(project.name, project.name == "g__p0", "done")
+
+        mocker.patch("gitbit.cli._preflight_or_exit")
+        mocker.patch("gitbit.cli.migrate_project", side_effect=migrate)
+        with pytest.raises(Crash):
+            invoke("migrate", "-c", str(path), "--yes", "--parallel", "1")
+        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert {n: e["last_sync_status"] for n, e in repos.items()} == {
+            "g__p0": "success",
+            "g__p1": "failed",
+        }
+
     def test_confirmation_required(self, world: World, config: str) -> None:
         result = invoke("migrate", "-c", config, input="n\n")
         assert result.exit_code == 1

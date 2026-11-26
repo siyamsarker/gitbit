@@ -7,8 +7,9 @@ sync/import/export operation. The state file is stored at:
     ~/.gitbit/state.json
 
 It is read before each batch command to support --retry-failed (which re-runs
-only repos that failed last time), and written after each batch command to
-capture the latest result for every processed repo.
+only repos that failed last time), and updated as each repository (or migrate
+project) finishes, so a crash (SIGKILL, OOM, reboot) loses only the results of
+the ones still running; the never-started ones are recorded at the end.
 
 State file format
 -----------------

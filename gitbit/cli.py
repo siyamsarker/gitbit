@@ -749,6 +749,7 @@ def _run_selected(
     if operation is not import_repo:
         extra["exclude_refs"] = cfg.global_config.exclude_refs
 
+    saved: list[RepoResult] = []
     results = run_parallel(
         operation,
         selected,
@@ -758,18 +759,33 @@ def _run_selected(
         dry_run=dry_run,
         fail_fast=fail_fast,
         extra_kwargs=extra,
+        # A dry run transferred nothing: the last real results stay.
+        on_result=None if dry_run else _saving_each(command, saved),
     )
     print_summary(results)
-    if not dry_run:  # a dry run transferred nothing: the last real result stays
-        _save_results(results, command)
+    if not dry_run:
+        _save_results(results[len(saved) :], command)  # the never-started ones
     return results
 
 
 def _save_results(results: list[RepoResult], command: str) -> None:
     """Merge these results (only) into the state file; see state.save_state."""
-    update: dict[str, Any] = {}
-    record_results(update, results, command)
-    save_state(update, STATE_FILE)
+    if results:
+        update: dict[str, Any] = {}
+        record_results(update, results, command)
+        save_state(update, STATE_FILE)
+
+
+def _saving_each(command: str, saved: list[RepoResult]) -> Callable[[RepoResult], None]:
+    """run_parallel's on_result: save each result as soon as it arrives and append
+    it to `saved` (run_parallel lists those first, then the never-started ones).
+    A crash (SIGKILL, OOM, reboot) then loses only the repos still running."""
+
+    def save(result: RepoResult) -> None:
+        saved.append(result)
+        _save_results([result], command)
+
+    return save
 
 
 # ---------------------------------------------------------------------------
@@ -1192,6 +1208,7 @@ def migrate_cmd(
                             abort=True,
                         )
                 cancel.check()  # e.g. SIGTERM / SIGHUP while the prompt was shown
+                saved: list[RepoResult] = []
                 results = run_parallel(
                     migrate_project,
                     selected,
@@ -1201,10 +1218,11 @@ def migrate_cmd(
                     dry_run=dry_run,
                     fail_fast=fail_fast,
                     extra_kwargs={"ctx": ctx},
+                    on_result=None if dry_run else _saving_each("migrate", saved),
                 )
                 print_summary(results)
                 if not dry_run:
-                    _save_results(results, "migrate")
+                    _save_results(results[len(saved) :], "migrate")  # never started
         except GitMirrorError as e:
             _echo(f"Error: {e}", err=True)
             sys.exit(1)

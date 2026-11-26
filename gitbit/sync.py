@@ -466,6 +466,7 @@ def run_parallel(
     dry_run: bool,
     fail_fast: bool = False,
     extra_kwargs: Optional[dict[str, Any]] = None,
+    on_result: Optional[Callable[[RepoResult], None]] = None,
 ) -> list[RepoResult]:
     """Execute a sync operation on multiple repositories concurrently.
 
@@ -506,6 +507,11 @@ def run_parallel(
                      mark all pending (not yet started) futures as skipped.
         extra_kwargs: Additional keyword arguments forwarded to every
                      operation call (e.g. exclude_refs for export/sync).
+        on_result:   Called with each started repo's result as soon as it
+                     finishes, in the calling thread (never concurrently), so
+                     the CLI can save it at once: a crash (SIGKILL, OOM,
+                     reboot) then loses only the repos still running. Not
+                     called for the repos that never started.
 
     Returns:
         List of RepoResult, exactly one per repo: the started ones in
@@ -556,6 +562,8 @@ def run_parallel(
                         "Fail-fast triggered by [%s] — cancelling remaining repos.", failed_repo
                     )
                 start_next()
+                if on_result is not None:
+                    on_result(result)
 
     for repo in queue:  # never started
         if cancel.requested():

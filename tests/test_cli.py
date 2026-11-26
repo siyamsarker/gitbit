@@ -45,6 +45,10 @@ def _fail(name: str = "RepoA") -> RepoResult:
     return RepoResult(name=name, success=False, message="clone failed")
 
 
+class _Crash(BaseException):
+    """Stands for SIGKILL, an OOM kill or a power loss: no code runs after it."""
+
+
 # ---------------------------------------------------------------------------
 # Main group
 # ---------------------------------------------------------------------------
@@ -342,6 +346,36 @@ class TestSyncAll:
             result = CliRunner().invoke(main, [command, "-c", config, "--dry-run"])
         assert result.exit_code == 0
         assert json.loads(cli.STATE_FILE.read_text()) == before
+
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
+    def test_a_crash_keeps_the_results_of_the_repos_already_finished(self, tmp_path, command):
+        """Audit M3: results were saved only after the whole batch, so a SIGKILL, OOM
+        kill or reboot lost every finished repository's outcome. Each one is now saved
+        as soon as it finishes."""
+        from gitbit import cli
+
+        operation = {"sync-all": "sync_repo", "import-all": "import_repo"}.get(
+            command, "export_repo"
+        )
+        repos = [
+            {"name": f"R{i}", "source": f"git@h:o/r{i}.git", "dest": f"git@b:o/r{i}.git"}
+            for i in range(4)
+        ]
+        config = _make_config_file(tmp_path, repos)
+
+        def op(repo, mirrors_dir, **kwargs):
+            if repo.name == "R2":
+                raise _Crash()  # nothing after this point runs
+            return RepoResult(repo.name, repo.name == "R0", "done")
+
+        with patch(f"gitbit.cli.{operation}", side_effect=op), pytest.raises(_Crash):
+            CliRunner().invoke(main, [command, "-c", config, "--parallel", "1"])
+        repos_saved = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert {name: e["last_sync_status"] for name, e in repos_saved.items()} == {
+            "R0": "success",
+            "R1": "failed",
+        }
+        assert repos_saved["R1"]["last_command"] == command
 
     def test_results_saved_by_a_concurrent_run_are_kept(self, tmp_path):
         """Audit M2: another gitbit run (other config, or migrate) saving its results
