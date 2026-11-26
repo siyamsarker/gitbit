@@ -210,13 +210,19 @@ def wait_exit(process: subprocess.Popen[Any], timeout: float) -> bool:
     The child stays a zombie, so its process group ID cannot be reused and
     the caller may still SIGKILL the group (grandchildren) before reap().
     kqueue (macOS, BSD) or waitid(WNOWAIT) (Linux) are used.
+
+    Only one of the two paths can run on a machine; the coverage gate leaves
+    out the other by these pragmas, keyed on this guard
+    (tests/coverage_platform.py).
     """
     if hasattr(select, "kqueue"):
-        return _wait_exit_kqueue(process, timeout)
-    return _wait_exit_waitid(process, timeout)  # pragma: no cover - Linux (no kqueue)
+        return _wait_exit_kqueue(process, timeout)  # pragma: with kqueue
+    return _wait_exit_waitid(process, timeout)  # pragma: without kqueue
 
 
-def _wait_exit_kqueue(process: subprocess.Popen[Any], timeout: float) -> bool:
+def _wait_exit_kqueue(  # pragma: with kqueue
+    process: subprocess.Popen[Any], timeout: float
+) -> bool:
     queue = select.kqueue()
     try:
         event = select.kevent(

@@ -464,16 +464,42 @@ class TestLfsConfigGuard:
 
 
 class TestCloneMirrorParity:
-    """N3: clone_mirror (init + configure + guard + fetch) equals `git clone --mirror`."""
+    """N3: clone_mirror (init + configure + guard + fetch) equals `git clone --mirror`.
+
+    remote.origin.tagopt is compared apart: newer git (2.54 here) writes
+    tagopt=--no-tags on `clone --mirror`, Debian's git 2.47.3 does not.
+    gitbit always writes it. It only switches off tag auto-following, and the
+    mirror's fetch refspec '+refs/*:refs/*' (with --prune) names every tag
+    explicitly, so the fetched tags are the same either way; writing it keeps
+    the mirror's config the same whatever git version created it.
+    test_tags_follow_the_source_exactly proves the tag set on every git.
+    """
 
     @staticmethod
-    def _describe(mirror: Path) -> tuple:
+    def _remote_config(mirror: Path) -> list[str]:
+        lines = git(mirror, "config", "--local", "--get-regexp", r"^remote\.").splitlines()
+        return [line for line in lines if not line.startswith("remote.origin.tagopt ")]
+
+    @classmethod
+    def _describe(cls, mirror: Path) -> tuple:
         return (
             refs(mirror),
             git(mirror, "symbolic-ref", "HEAD"),
-            git(mirror, "config", "--local", "--get-regexp", r"^remote\."),
+            cls._remote_config(mirror),
             git(mirror, "config", "--local", "--bool", "core.bare"),
         )
+
+    @staticmethod
+    def _tagopt(mirror: Path) -> str:
+        result = subprocess.run(
+            ["git", "config", "--local", "--get", "remote.origin.tagopt"],
+            cwd=mirror,
+            env=dict(_GIT_ENV),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return result.stdout.strip()
 
     @pytest.mark.parametrize("head", ["main", "feature"])
     def test_same_refs_head_and_remote_config(self, world, tmp_path: Path, head: str) -> None:
@@ -484,8 +510,39 @@ class TestCloneMirrorParity:
         actual = tmp_path / "actual.git"
         git_ops.clone_mirror(str(work), str(actual), env=dict(_GIT_ENV), timeout=60, dry_run=False)
         assert self._describe(actual) == self._describe(expected)
+        assert self._tagopt(actual) == "--no-tags"  # git's own: '--no-tags' or unset
+        assert self._tagopt(expected) in ("--no-tags", "")
+        # A clone by git 2.47 (no tagopt) compares equal too.
+        subprocess.run(
+            ["git", "config", "--local", "--unset-all", "remote.origin.tagopt"],
+            cwd=expected,
+            env=dict(_GIT_ENV),
+            capture_output=True,
+            timeout=60,
+        )
+        assert self._tagopt(expected) == ""
+        assert self._describe(actual) == self._describe(expected)
         assert git(actual, "symbolic-ref", "HEAD") == f"refs/heads/{head}"
         assert not Path(git_ops.partial_path(str(actual))).exists()
+
+    def test_tags_follow_the_source_exactly(self, world, tmp_path: Path) -> None:
+        """With tagopt=--no-tags the mirror still gets every new tag (also one
+        on a commit no branch reaches) and loses every deleted one."""
+        work, _, _, _ = world
+        actual = tmp_path / "actual.git"
+        git_ops.clone_mirror(str(work), str(actual), env=dict(_GIT_ENV), timeout=60, dry_run=False)
+        git(work, "tag", "-a", "-m", "annotated", "t-new")
+        git(work, "checkout", "-q", "--detach")
+        git(work, "commit", "-q", "--allow-empty", "-m", "dangling")
+        git(work, "tag", "t-dangling")
+        git(work, "checkout", "-q", "main")
+        for tag in [r for r in refs(actual) if r.startswith("refs/tags/")][:1]:
+            git(work, "tag", "-d", tag.removeprefix("refs/tags/"))
+        git_ops.fetch_mirror(str(actual), str(work), env=dict(_GIT_ENV), timeout=60, dry_run=False)
+        source_tags = {r: s for r, s in refs(work).items() if r.startswith("refs/tags/")}
+        mirror_tags = {r: s for r, s in refs(actual).items() if r.startswith("refs/tags/")}
+        assert mirror_tags == source_tags
+        assert {"refs/tags/t-new", "refs/tags/t-dangling"} <= set(mirror_tags)
 
     def test_empty_source(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):

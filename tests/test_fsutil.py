@@ -705,6 +705,27 @@ _SEARCH_ONLY = pytest.mark.skipif(
 )
 
 
+class TestOpenDirErrors:
+    """_open_dir() on every platform: a refused open of a real directory is the
+    OSError itself (the caller reports it); a link or a non-directory is an
+    UnsafePathError. (Linux opens even a mode-000 directory with O_PATH, so
+    the permission case is simulated.)"""
+
+    def test_denied_open_of_a_real_directory_raises_the_os_error(
+        self, tmp_path: Path, mocker
+    ) -> None:
+        (tmp_path / "d").mkdir()
+        mocker.patch("gitbit.fsutil.os.open", side_effect=PermissionError(13, "denied"))
+        with pytest.raises(PermissionError):
+            fsutil._open_dir(str(tmp_path / "d"), "shown/d")
+
+    def test_failed_open_of_a_link_is_refused_as_a_link(self, tmp_path: Path, mocker) -> None:
+        (tmp_path / "l").symlink_to(tmp_path)
+        mocker.patch("gitbit.fsutil.os.open", side_effect=OSError(errno.ELOOP, "loop"))
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            fsutil._open_dir(str(tmp_path / "l"), "shown/l")
+
+
 class TestSearchOnlyAncestor:
     """G1: ancestors are opened search-only, like path lookup itself needs."""
 

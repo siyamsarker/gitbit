@@ -86,3 +86,7 @@ addopts = "--cov=gitbit --cov-report=term-missing"
 
 [tool.coverage.run]
 source = ["gitbit"]
+# Excludes only the code path that cannot run on this platform (kqueue on
+# macOS/BSD, waitid on Linux), keyed on the guard gitbit itself uses; see
+# tests/coverage_platform.py.
+plugins = ["tests.coverage_platform"]

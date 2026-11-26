@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -385,7 +387,14 @@ class TestNoSignalAfterReap:
         cancel.release(process)
 
 
+_NO_KQUEUE = pytest.mark.skipif(
+    not hasattr(select, "kqueue"),
+    reason="select.kqueue exists only on macOS / BSD (Linux uses waitid)",
+)
+
+
 class TestWaitExit:
+    @_NO_KQUEUE
     def test_kqueue_wait_does_not_reap(self) -> None:
         process = cancel.spawn(["sleep", "60"])
         assert cancel._wait_exit_kqueue(process, 0.1) is False  # still running
@@ -395,6 +404,7 @@ class TestWaitExit:
         assert cancel.reap(process) == -signal.SIGKILL
         cancel.release(process)
 
+    @_NO_KQUEUE
     def test_kqueue_wait_for_a_vanished_pid(self, monkeypatch: pytest.MonkeyPatch) -> None:
         class Queue:
             def control(self, *a: Any) -> list:
@@ -402,8 +412,6 @@ class TestWaitExit:
 
             def close(self) -> None:
                 pass
-
-        import select
 
         monkeypatch.setattr(select, "kqueue", lambda: Queue())
         monkeypatch.setattr(select, "kevent", lambda *a, **k: None)
@@ -426,6 +434,39 @@ class TestWaitExit:
         assert all(c[2] & os.WNOHANG for c in calls)
         answers[:] = [None] * 1000
         assert cancel._wait_exit_waitid(proc, 0.05) is False
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="waitid(WNOWAIT) is gitbit's Linux path")
+    def test_real_waitid_wait_does_not_reap(self) -> None:
+        process = cancel.spawn(["sleep", "60"])
+        assert cancel._wait_exit_waitid(process, 0.1) is False  # still running
+        cancel.kill_group(process)
+        assert cancel._wait_exit_waitid(process, 10) is True
+        assert process.returncode is None  # a zombie, not reaped
+        assert cancel.reap(process) == -signal.SIGKILL
+        cancel.release(process)
+
+    def test_wait_exit_works_on_this_platform(self) -> None:
+        """The path wait_exit() chooses here (kqueue or waitid) sees a real exit."""
+        process = cancel.spawn(["true"])
+        assert cancel.wait_exit(process, 10) is True
+        assert process.returncode is None and cancel.reap(process) == 0
+        cancel.release(process)
+
+
+class TestSignalGroup:
+    @pytest.mark.parametrize("error", [ProcessLookupError, PermissionError])
+    def test_a_group_that_is_gone_is_ignored(self, mocker: Any, error: type) -> None:
+        """killpg on a group whose processes are all gone: ESRCH, or EPERM where
+        only a zombie leader is left (macOS)."""
+        process = cancel.spawn(["true"])
+        try:
+            assert cancel.wait_exit(process, 10)
+            killpg = mocker.patch("gitbit.cancel.os.killpg", side_effect=error)
+            cancel.kill_group(process)  # no error
+            killpg.assert_called_once_with(process.pid, signal.SIGKILL)
+        finally:
+            cancel.reap(process)
+            cancel.release(process)
 
 
 class TestExecute:
