@@ -733,7 +733,7 @@ def _run_selected(
     fail_fast: bool,
     retry_failed: bool,
 ) -> list[RepoResult]:
-    """Select repos, run the batch and persist results. Exits on bad selection."""
+    """Select repos, run the batch, persist results (not for a dry run). Exits on bad selection."""
     state = load_state(STATE_FILE)
     selected = _select_repos(cfg.repos, only, exclude, retry_failed, state)
     if selected is None:
@@ -760,8 +760,9 @@ def _run_selected(
         extra_kwargs=extra,
     )
     print_summary(results)
-    record_results(state, results, command)
-    save_state(state, STATE_FILE)
+    if not dry_run:  # a dry run transferred nothing: the last real result stays
+        record_results(state, results, command)
+        save_state(state, STATE_FILE)
     return results
 
 

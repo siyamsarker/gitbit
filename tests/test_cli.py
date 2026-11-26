@@ -328,6 +328,21 @@ class TestSyncAll:
         _, kwargs = mock_rp.call_args
         assert kwargs["dry_run"] is True
 
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
+    def test_dry_run_leaves_the_state_file_alone(self, tmp_path, command):
+        """Audit M1: a dry run transferred nothing, so it must not record 'success'
+        (nor 'failed') over the last real result."""
+        from gitbit import cli
+
+        cli.STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        before = {"repos": {"RepoA": {"last_sync_status": "failed", "last_error": "real"}}}
+        cli.STATE_FILE.write_text(json.dumps(before))
+        config = _make_config_file(tmp_path)
+        with patch("gitbit.cli.run_parallel", return_value=[_ok()]):
+            result = CliRunner().invoke(main, [command, "-c", config, "--dry-run"])
+        assert result.exit_code == 0
+        assert json.loads(cli.STATE_FILE.read_text()) == before
+
     def test_parallel_override(self, tmp_path):
         config = _make_config_file(tmp_path)
         runner = CliRunner()
