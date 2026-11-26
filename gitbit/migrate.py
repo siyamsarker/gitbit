@@ -160,20 +160,25 @@ def is_upload_path(target_path: str, path: str) -> bool:
     until it finishes: '<target path>-<32 lowercase hex digits>' (lab, 19.1 and
     19.6), in the same namespace.
 
-    The target part is compared ignoring case (GitLab's paths are
-    case-insensitive: the config may spell it differently than the server);
-    the suffix must be exactly GitLab's lowercase hex.
+    The target part is compared ignoring ASCII case (same_path); the suffix
+    must be exactly GitLab's lowercase hex.
     """
     head, suffix = path[: len(target_path)], path[len(target_path) :]
-    return (
-        head.casefold() == target_path.casefold()
-        and re.fullmatch(_UPLOAD_SUFFIX_RE, suffix) is not None
-    )
+    return same_path(head, target_path) and re.fullmatch(_UPLOAD_SUFFIX_RE, suffix) is not None
+
+
+# A-Z -> a-z only: GitLab paths are ASCII (letters, digits, '_', '.', '-').
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 def same_path(a: str, b: str) -> bool:
-    """True if two GitLab project paths name the same project (case-insensitive)."""
-    return a.casefold() == b.casefold()
+    """True if two GitLab project paths name the same project.
+
+    GitLab's paths are case-insensitive and ASCII, so only A-Z are folded:
+    str.casefold() would also equate e.g. the Kelvin sign (U+212A) with 'k'
+    or 'ß' with 'ss', which no GitLab path can contain.
+    """
+    return a.translate(_ASCII_LOWER) == b.translate(_ASCII_LOWER)
 
 
 @dataclass

@@ -661,6 +661,17 @@ class TestFailedUploadCleanup:
     def test_upload_path_ignores_the_case_of_the_target_only(self, path: str, ok: bool) -> None:
         assert migrate.is_upload_path("g/app", path) is ok
 
+    def test_only_ascii_letters_match_ignoring_case(self) -> None:
+        """Review I-a: GitLab paths are ASCII; casefold() would also match the
+        Kelvin sign (U+212A) with 'k' and 'ß' with 'ss'."""
+        suffix = "-" + "0" * 32
+        assert migrate.same_path("g/KIT", "g/kit")
+        assert not migrate.same_path("g/Kit", "g/kit")
+        assert not migrate.same_path("g/straße", "g/strasse")
+        assert migrate.is_upload_path("g/kit", "G/KIT" + suffix)
+        assert not migrate.is_upload_path("g/kit", "g/Kit" + suffix)
+        assert not migrate.is_upload_path("g/strasse", "g/straße" + suffix)
+
     def test_upload_not_in_the_journal_is_not_deleted(self, world: World) -> None:
         world.dst.add_project("g/app", name="App", empty_repo=True)
         jr = journal.Journal("g__app", "g/app", "g/app", source_url=SRC_URL, dest_url=DST_URL)
