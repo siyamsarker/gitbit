@@ -10,6 +10,23 @@ from gitbit.gitlab_api import Version
 
 _PROJECT_SUB = re.compile(r"^/projects/(\d+)/(.+)$")
 
+# GitLab's refusal of POST /projects/:id/export while an export is queued or
+# running (lib/api/project_export.rb, Project::ExportAlreadyInProgress).
+EXPORT_RUNNING_MESSAGE = (
+    "An export is already running or queued for this project. Please try again once it's done."
+)
+
+
+def export_running_error(project_id: int) -> GitLabAPIError:
+    """The GitLabAPIError GitLabClient raises for that HTTP 400 answer."""
+    return GitLabAPIError(
+        f"POST /projects/{project_id}/export returned HTTP 400: "
+        f'{{"message":"{EXPORT_RUNNING_MESSAGE}"}}',
+        status=400,
+        request=f"POST /projects/{project_id}/export",
+        server_message=EXPORT_RUNNING_MESSAGE,
+    )
+
 
 class FakeGitLab:
     """A tiny model of one GitLab server's REST API."""
@@ -179,12 +196,7 @@ class FakeGitLab:
         now = self._earlier_now or (self.earlier_export or [None])[0]
         if now in ("queued", "started", "regeneration_in_progress"):
             self.calls.append("schedule-refused")
-            raise GitLabAPIError(
-                f"POST /projects/{project_id}/export returned HTTP 400: "
-                '{"message":"An export is already running or queued for this project. '
-                "Please try again once it's done.\"}",
-                status=400,
-            )
+            raise export_running_error(project_id)
         self.calls.append("schedule")
         return self.schedule_time
 

@@ -255,12 +255,27 @@ class GitLabAPIError(GitMirrorError):
     """Raised when a GitLab REST API request fails or returns unexpected data.
 
     Carries the HTTP status code (None for network-level failures) so callers
-    can distinguish "not found" from permission and server errors.
+    can distinguish "not found" from permission and server errors. For an
+    HTTP error answer it also carries the request as '<METHOD> <API path>'
+    (e.g. 'POST /projects/6/export') and server_message: the "message" string
+    of a JSON object body ({"message": "..."}, GitLab's error format),
+    clean()ed, or None when the body is not such an object. Callers that act
+    on a specific GitLab answer match these fields, never the free text of
+    the exception message (which also echoes the path and the whole body).
     """
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        *,
+        request: str | None = None,
+        server_message: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.request = request
+        self.server_message = server_message
 
 
 class OperationCancelled(GitMirrorError):

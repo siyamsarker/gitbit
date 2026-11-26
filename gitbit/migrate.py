@@ -405,10 +405,24 @@ def _wait(
         ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else interval)
 
 
-def _export_already_running(error: GitLabAPIError) -> bool:
-    """True for GitLab's refusal to schedule an export while one is queued or
-    running (HTTP 400, _EXPORT_ALREADY_RUNNING); any other error is not."""
-    return error.status == 400 and _EXPORT_ALREADY_RUNNING in str(error).lower()
+def _export_already_running(error: GitLabAPIError, source_id: int) -> bool:
+    """True only for GitLab's own refusal to schedule this project's export
+    while one is queued or running: HTTP 400 to POST /projects/<source_id>/export
+    whose JSON body's "message" string STARTS WITH _EXPORT_ALREADY_RUNNING
+    (ignoring case).
+
+    Matched on GitLabAPIError's structured fields (request, server_message),
+    never on the exception text, which also echoes the request path and the
+    whole body (another field, or a path, could contain the phrase). A body
+    that is not a JSON object with a string message never matches.
+    """
+    message = error.server_message
+    return (
+        error.status == 400
+        and error.request == f"POST /projects/{source_id}/export"
+        and message is not None
+        and message.lower().startswith(_EXPORT_ALREADY_RUNNING)
+    )
 
 
 def _schedule_export(
@@ -447,7 +461,7 @@ def _schedule_export(
             try:
                 return before, ctx.src.schedule_export(source_id)
             except GitLabAPIError as e:
-                if not _export_already_running(e):
+                if not _export_already_running(e, source_id):
                     raise
             if start is None:
                 start = ctx.clock()

@@ -25,7 +25,7 @@ from gitbit.exceptions import (
 from gitbit.gitlab_api import Version
 from gitbit.migrate import MigrationContext, build_context, migrate_project
 from gitbit.sync import RepoResult
-from tests.fake_gitlab import FakeGitLab
+from tests.fake_gitlab import FakeGitLab, export_running_error
 
 SRC_URL = "https://old.example.com"
 DST_URL = "https://new.example.com"
@@ -875,12 +875,7 @@ class TestEarlierExportStillRunning:
             if refusals["left"]:
                 refusals["left"] -= 1
                 world.src.calls.append("schedule-refused")
-                raise GitLabAPIError(
-                    f"POST /projects/{project_id}/export returned HTTP 400: "
-                    '{"message":"An export is already running or queued for this project. '
-                    "Please try again once it's done.\"}",
-                    status=400,
-                )
+                raise export_running_error(project_id)
             return original(project_id)
 
         world.src.schedule_export = schedule_export  # type: ignore[method-assign]
@@ -943,18 +938,72 @@ class TestEarlierExportStillRunning:
         assert not result.success and "excluded_relations contains" in result.message
         assert calls["n"] == 1
 
-    @pytest.mark.parametrize("status", [None, 403, 500])
-    def test_the_same_text_with_another_status_is_not_waited_for(
-        self, world: World, status: Any
+    LAB_MESSAGE = (
+        "An export is already running or queued for this project. Please try again once "
+        "it's done."
+    )
+
+    @pytest.mark.parametrize(
+        "status, request_, server_message",
+        [
+            (403, "POST /projects/101/export", LAB_MESSAGE),  # another status
+            (500, "POST /projects/101/export", LAB_MESSAGE),
+            (None, None, None),  # no HTTP answer
+            # The phrase only elsewhere in the error: a path or another body field.
+            (400, "POST /projects/101/export", "excluded_relations contains unknown relations"),
+            # Not anchored at the start of GitLab's message.
+            (400, "POST /projects/101/export", "Error: An export is already running or queued"),
+            (400, "POST /projects/101/export", None),  # a 400 whose body is not JSON
+            (400, "POST /projects/999/export", LAB_MESSAGE),  # another project
+            (400, "GET /projects/101/export", LAB_MESSAGE),  # not the scheduling request
+        ],
+    )
+    def test_only_gitlabs_own_refusal_of_this_export_is_waited_for(
+        self, world: World, status: Any, request_: Any, server_message: Any
     ) -> None:
         calls = {"n": 0}
 
         def schedule_export(project_id: int) -> Any:
             calls["n"] += 1
-            raise GitLabAPIError("An export is already running or queued", status=status)
+            # The free text carries the phrase in every case (echoed body / path).
+            raise GitLabAPIError(
+                "POST /projects/101/export returned HTTP 400: "
+                '{"message":"x","note":"An export is already running or queued"}',
+                status=status,
+                request=request_,
+                server_message=server_message,
+            )
 
         world.src.schedule_export = schedule_export  # type: ignore[method-assign]
-        assert not world.run().success and calls["n"] == 1
+        result = world.run()
+        assert not result.success and calls["n"] == 1
+        assert "already queued or running" not in result.message
+
+    @pytest.mark.parametrize("case", ["exact", "lowercase"])
+    def test_gitlabs_refusal_matches_ignoring_case(self, case: str) -> None:
+        message = self.LAB_MESSAGE if case == "exact" else self.LAB_MESSAGE.lower()
+        error = GitLabAPIError(
+            "x", status=400, request="POST /projects/6/export", server_message=message
+        )
+        assert migrate._export_already_running(error, 6)
+        assert not migrate._export_already_running(error, 7)
+
+    def test_the_real_clients_error_for_the_lab_answer_matches(self) -> None:
+        """End to end through GitLabClient: the lab's HTTP 400 body is recognised."""
+        import responses
+
+        from gitbit.gitlab_api import GitLabClient
+
+        client = GitLabClient("https://old.example.com", "tok-1234", sleep=lambda s: None)
+        with responses.RequestsMock() as mock:
+            mock.post(
+                "https://old.example.com/api/v4/projects/6/export",
+                status=400,
+                body=json.dumps({"message": self.LAB_MESSAGE}),
+            )
+            with pytest.raises(GitLabAPIError) as exc:
+                client.schedule_export(6)
+        assert migrate._export_already_running(exc.value, 6)
 
 
 class TestImportFailures:
