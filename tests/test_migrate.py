@@ -25,7 +25,7 @@ from gitbit.exceptions import (
 from gitbit.gitlab_api import Version
 from gitbit.migrate import MigrationContext, build_context, migrate_project
 from gitbit.sync import RepoResult
-from tests.fake_gitlab import FakeGitLab
+from tests.fake_gitlab import FakeGitLab, export_running_error
 
 SRC_URL = "https://old.example.com"
 DST_URL = "https://new.example.com"
@@ -250,6 +250,21 @@ class TestPrecreatedDestination:
         assert world.dst.project("g/app")["name"] == "App"
         assert world.dst.updates == []  # GitLab restored the name itself
         assert "warnings" not in result.message
+
+    def test_temporary_name_sent_is_logged(self, world: World, caplog) -> None:
+        """Lab: the temporary name sent with an overwrite upload was never logged."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        with caplog.at_level(logging.INFO, logger="gitbit.migrate"):
+            assert world.run().success
+        sent = world.dst.imports[0]["name"]
+        assert f"[g__app] Importing into existing g/app as temporary name '{sent}'" in [
+            r.getMessage() for r in caplog.records if r.levelno == logging.INFO
+        ]
+
+    def test_a_new_project_logs_no_temporary_name(self, world: World, caplog) -> None:
+        with caplog.at_level(logging.INFO, logger="gitbit.migrate"):
+            assert world.run().success
+        assert "temporary name" not in caplog.text
 
     @pytest.mark.parametrize("version", ["19.1.10", "19.6.1"])
     def test_fake_models_both_gitlab_versions(self, world: World, version: str) -> None:
@@ -760,6 +775,20 @@ class TestExportFailures:
         result = world.run()
         assert not result.success and "export job failed" in result.message
 
+    def test_export_status_failed_fails_at_once(self, world: World) -> None:
+        """GitLab's export_status is 'failed' when the export job failed
+        (app/models/project.rb export_status); it is not waited out."""
+        world.src.export_statuses = ["started", "failed"]
+        result = world.run()
+        assert not result.success
+        assert "export of g/app failed: GitLab reports the export failed" in result.message
+        assert world.now < 100 and "download" not in world.src.calls
+
+    def test_an_earlier_failed_export_is_not_this_runs_failure(self, world: World) -> None:
+        world.src.export_before = "failed"
+        world.src.export_statuses = ["failed", "failed", "started", "finished"]
+        assert world.run().success
+
     def test_export_never_starts(self, world: World) -> None:
         world.src.export_statuses = ["none"]
         world.cfg.global_config.stage_timeout = 100000
@@ -782,6 +811,199 @@ class TestExportFailures:
         result = world.run()
         assert not result.success and "stale or incomplete" in result.message
         assert "import" not in world.dst.calls
+
+
+class TestEarlierExportStillRunning:
+    """Lab (18.11 -> 19.1): migrate --force-overwrite, Ctrl-C right after 'Exporting
+    from source', then --retry-failed at once: 'POST /projects/6/export returned
+    HTTP 400 "An export is already running or queued for this project…"'; the same
+    retry 10 s later succeeded. gitbit waits for that export to end, then
+    schedules its own: the running one may predate this run's snapshot."""
+
+    def test_lab_sequence_retry_waits_and_exports_exactly_once(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        assert world.run().success
+        world.ctx.force_overwrite = True
+        world.src.calls.clear()
+        original = world.src.export_status
+
+        def interrupted_after_scheduling(project_id: int) -> str:
+            if "schedule" in world.src.calls:
+                cancel.request(signal.SIGINT)
+                return "started"
+            return original(project_id)
+
+        world.src.export_status = interrupted_after_scheduling  # type: ignore[method-assign]
+        second = world.run()
+        assert second.interrupted and "download" not in world.src.calls
+        cancel.reset()
+
+        # --retry-failed at once: the interrupted run's export is still running.
+        world.src.export_status = original  # type: ignore[method-assign]
+        world.ctx.force_overwrite = False
+        world.src.calls.clear()
+        world.src.earlier_export = ["started", "started", "finished"]
+        third = world.run()
+        assert third.success, third.message
+        assert world.src.calls == ["schedule-refused", "schedule", "download"]
+
+    @pytest.mark.parametrize("settled", ["finished", "failed", "none"])
+    def test_waits_until_it_ends_then_schedules_its_own(
+        self, world: World, settled: str, caplog
+    ) -> None:
+        world.src.earlier_export = ["queued", "started", "started", settled]
+        with caplog.at_level(logging.INFO, logger="gitbit.migrate"):
+            result = world.run()
+        assert result.success, result.message
+        # Never the earlier export's archive: exactly one export of this run's own.
+        assert world.src.calls == ["schedule-refused", "schedule", "download"]
+        assert world.src.earlier_export == [settled]  # polled until it ended
+        assert (
+            "[g__app] GitLab is still running an earlier export of g/app (queued); waiting "
+            "for it to end before exporting (an export that may have started before this "
+            "run's source snapshot is never used)" in caplog.text
+        )
+
+    def test_another_export_started_meanwhile_is_waited_for_too(self, world: World) -> None:
+        original = world.src.schedule_export
+        refusals = {"left": 2}
+
+        def schedule_export(project_id: int) -> Any:
+            if refusals["left"]:
+                refusals["left"] -= 1
+                world.src.calls.append("schedule-refused")
+                raise export_running_error(project_id)
+            return original(project_id)
+
+        world.src.schedule_export = schedule_export  # type: ignore[method-assign]
+        assert world.run().success
+        assert world.src.calls == ["schedule-refused", "schedule-refused", "schedule", "download"]
+
+    def test_a_stuck_export_hits_the_timeout_with_a_clear_message(self, world: World) -> None:
+        world.src.earlier_export = ["started"]
+        result = world.run()
+        assert not result.success and not result.interrupted
+        assert result.message.startswith(
+            "an export of g/app that was already queued or running on the source (e.g. "
+            "started by an interrupted run) did not end within 600s (last status: started); "
+            "gitbit schedules its own export only after it ends and never uses that one (it "
+            "may predate this run's source snapshot) - if it is stuck, check the source "
+            "server's Sidekiq logs; to retry: gitbit migrate -c migrate.json --retry-failed"
+        ), result.message
+        assert world.src.calls == ["schedule-refused"]
+        assert world.dst.calls == []
+
+    def test_ctrl_c_while_waiting_is_an_interruption(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        world.src.earlier_export = ["started"]
+        original = world.src.export_status
+        polls = {"n": 0}
+
+        def export_status(project_id: int) -> str:
+            polls["n"] += 1
+            if polls["n"] == 3:
+                cancel.request(signal.SIGINT)
+            return original(project_id)
+
+        world.src.export_status = export_status  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and result.interrupted
+        assert result.message.startswith(
+            "interrupted (SIGINT) while waiting for an earlier export of g/app to end"
+        ), result.message
+        assert polls["n"] == 3 and world.src.calls == ["schedule-refused"]
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        data = json.loads(path.read_text())
+        assert data["status"] == "interrupted" and data["failed_stage"] == "export"
+
+    def test_any_other_http_400_still_fails_at_once(self, world: World) -> None:
+        calls = {"n": 0}
+
+        def schedule_export(project_id: int) -> Any:
+            calls["n"] += 1
+            raise GitLabAPIError(
+                f"POST /projects/{project_id}/export returned HTTP 400: "
+                '{"message":"excluded_relations contains unknown relations"}',
+                status=400,
+            )
+
+        world.src.schedule_export = schedule_export  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "excluded_relations contains" in result.message
+        assert calls["n"] == 1
+
+    LAB_MESSAGE = (
+        "An export is already running or queued for this project. Please try again once "
+        "it's done."
+    )
+
+    @pytest.mark.parametrize(
+        "status, request_, server_message",
+        [
+            (403, "POST /projects/101/export", LAB_MESSAGE),  # another status
+            (500, "POST /projects/101/export", LAB_MESSAGE),
+            (None, None, None),  # no HTTP answer
+            # The phrase only elsewhere in the error: a path or another body field.
+            (400, "POST /projects/101/export", "excluded_relations contains unknown relations"),
+            # Not anchored at the start of GitLab's message.
+            (400, "POST /projects/101/export", "Error: An export is already running or queued"),
+            (400, "POST /projects/101/export", None),  # a 400 whose body is not JSON
+            (400, "POST /projects/999/export", LAB_MESSAGE),  # another project
+            (400, "GET /projects/101/export", LAB_MESSAGE),  # not the scheduling request
+        ],
+    )
+    def test_only_gitlabs_own_refusal_of_this_export_is_waited_for(
+        self, world: World, status: Any, request_: Any, server_message: Any
+    ) -> None:
+        calls = {"n": 0}
+
+        def schedule_export(project_id: int) -> Any:
+            calls["n"] += 1
+            # The free text carries the phrase in every case (echoed body / path).
+            raise GitLabAPIError(
+                "POST /projects/101/export returned HTTP 400: "
+                '{"message":"x","note":"An export is already running or queued"}',
+                status=status,
+                request=request_,
+                server_message=server_message,
+            )
+
+        world.src.schedule_export = schedule_export  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and calls["n"] == 1
+        assert "already queued or running" not in result.message
+
+    @pytest.mark.parametrize("case", ["exact", "lowercase"])
+    def test_gitlabs_refusal_matches_ignoring_case(self, case: str) -> None:
+        message = self.LAB_MESSAGE if case == "exact" else self.LAB_MESSAGE.lower()
+        error = GitLabAPIError(
+            "x", status=400, request="POST /projects/6/export", server_message=message
+        )
+        assert migrate._export_already_running(error, 6)
+        assert not migrate._export_already_running(error, 7)
+
+    def test_the_real_clients_error_for_the_lab_answer_matches(self) -> None:
+        """End to end through GitLabClient: the lab's HTTP 400 body is recognised."""
+        import responses
+
+        from gitbit.gitlab_api import GitLabClient
+
+        client = GitLabClient("https://old.example.com", "tok-1234", sleep=lambda s: None)
+        with responses.RequestsMock() as mock:
+            mock.post(
+                "https://old.example.com/api/v4/projects/6/export",
+                status=400,
+                body=json.dumps({"message": self.LAB_MESSAGE}),
+            )
+            with pytest.raises(GitLabAPIError) as exc:
+                client.schedule_export(6)
+        assert migrate._export_already_running(exc.value, 6)
 
 
 class TestImportFailures:

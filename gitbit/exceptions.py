@@ -15,6 +15,7 @@ Each subclass represents a distinct failure category with different handling:
   GitOperationError — Transient git failure. Retried automatically (up to 5x).
   AuthError         — Credential failure. NOT retried; bad creds always fail.
   DiskSpaceError    — Pre-flight guard triggered. Free up disk before retrying.
+  RemoteForbiddenError — The server refused a git operation (HTTP 403). NOT retried.
   RemoteNotFoundError — git says the remote repository does not exist. NOT retried.
   PrerequisiteError — A required tool or capability is missing (git too old,
                       git-lfs not installed). NOT retried.
@@ -39,6 +40,7 @@ Exception hierarchy:
     │       ├── TLSTrustOverrideError
     │       └── GitUrlRewriteError
     ├── RemoteRejectedError
+    ├── RemoteForbiddenError
     ├── RemoteNotFoundError
     ├── UnsafeLfsConfigError
     ├── LockError
@@ -97,8 +99,9 @@ class AuthError(GitMirrorError):
     Common causes:
       - SSH private key file does not exist or is not readable.
       - The environment variable referenced by token_env is unset or empty.
-      - Git reports 'Authentication failed' or 'Permission denied' in stderr.
-      - The remote returns HTTP 401 or HTTP 403.
+      - Git reports 'Authentication failed' or 'Permission denied (publickey' in stderr.
+      - The remote returns HTTP 401 (an HTTP 403 that names no credential failure
+        is RemoteForbiddenError: the server refused the operation itself).
 
     This exception intentionally bypasses all retry logic. Retrying a bad
     credential will always fail and may trigger rate-limiting or account
@@ -182,6 +185,20 @@ class RemoteRejectedError(GitMirrorError):
     """
 
 
+class RemoteForbiddenError(GitMirrorError):
+    """Raised when the server refuses a git operation with HTTP 403.
+
+    The credentials were accepted (a refused credential is HTTP 401, an
+    AuthError), but the server does not allow the operation, e.g. GitLab's
+    "You can't push code to an archived project." (lab: a push to an
+    archived destination), or a token whose user may not push. The message
+    starts with "Permission denied by the server (HTTP 403)" and quotes the
+    server's own message line ('remote: ...', cleaned) when git relayed one.
+
+    Never retried: the server's answer does not change between attempts.
+    """
+
+
 class RemoteNotFoundError(GitMirrorError):
     """Raised when git reports that the remote repository does not exist.
 
@@ -238,12 +255,27 @@ class GitLabAPIError(GitMirrorError):
     """Raised when a GitLab REST API request fails or returns unexpected data.
 
     Carries the HTTP status code (None for network-level failures) so callers
-    can distinguish "not found" from permission and server errors.
+    can distinguish "not found" from permission and server errors. For an
+    HTTP error answer it also carries the request as '<METHOD> <API path>'
+    (e.g. 'POST /projects/6/export') and server_message: the "message" string
+    of a JSON object body ({"message": "..."}, GitLab's error format),
+    clean()ed, or None when the body is not such an object. Callers that act
+    on a specific GitLab answer match these fields, never the free text of
+    the exception message (which also echoes the path and the whole body).
     """
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        *,
+        request: str | None = None,
+        server_message: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.request = request
+        self.server_message = server_message
 
 
 class OperationCancelled(GitMirrorError):

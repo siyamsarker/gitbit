@@ -10,6 +10,23 @@ from gitbit.gitlab_api import Version
 
 _PROJECT_SUB = re.compile(r"^/projects/(\d+)/(.+)$")
 
+# GitLab's refusal of POST /projects/:id/export while an export is queued or
+# running (lib/api/project_export.rb, Project::ExportAlreadyInProgress).
+EXPORT_RUNNING_MESSAGE = (
+    "An export is already running or queued for this project. Please try again once it's done."
+)
+
+
+def export_running_error(project_id: int) -> GitLabAPIError:
+    """The GitLabAPIError GitLabClient raises for that HTTP 400 answer."""
+    return GitLabAPIError(
+        f"POST /projects/{project_id}/export returned HTTP 400: "
+        f'{{"message":"{EXPORT_RUNNING_MESSAGE}"}}',
+        status=400,
+        request=f"POST /projects/{project_id}/export",
+        server_message=EXPORT_RUNNING_MESSAGE,
+    )
+
 
 class FakeGitLab:
     """A tiny model of one GitLab server's REST API."""
@@ -29,6 +46,13 @@ class FakeGitLab:
         self.data: dict[int, dict[str, list[Any]]] = {}
         self.export_statuses: list[str] = ["finished"]
         self.export_before = "none"
+        # An export an earlier (e.g. interrupted) run left on the server, as the
+        # export_status values GET /projects/:id/export returns before this run's
+        # export is scheduled: one per GET, the last repeats. While the latest
+        # one is queued, started or regeneration_in_progress, POST
+        # /projects/:id/export is refused (see schedule_export).
+        self.earlier_export: list[str] = []
+        self._earlier_now: Optional[str] = None
         self.schedule_time: Optional[float] = 1_800_000_000.0
         self.import_statuses: list[dict[str, Any]] = [{"import_status": "finished"}]
         self.imports: list[dict[str, Any]] = []
@@ -153,13 +177,26 @@ class FakeGitLab:
 
     def export_status(self, project_id: int) -> str:
         if "schedule" not in self.calls:
-            return self.export_before
+            if not self.earlier_export:
+                return self.export_before
+            self._earlier_now = self.earlier_export[0]
+            if len(self.earlier_export) > 1:
+                self.earlier_export.pop(0)
+            return self._earlier_now
         status = self.export_statuses[0]
         if len(self.export_statuses) > 1:
             self.export_statuses.pop(0)
         return status
 
     def schedule_export(self, project_id: int) -> Optional[float]:
+        """POST /projects/:id/export. GitLab refuses it while an export of the
+        project by the same user is queued or started (lib/api/project_export.rb
+        rescues Project::ExportAlreadyInProgress with HTTP 400; app/models/
+        project.rb check_duplicate_export!; lab: 18.11 -> 19.1)."""
+        now = self._earlier_now or (self.earlier_export or [None])[0]
+        if now in ("queued", "started", "regeneration_in_progress"):
+            self.calls.append("schedule-refused")
+            raise export_running_error(project_id)
         self.calls.append("schedule")
         return self.schedule_time
 

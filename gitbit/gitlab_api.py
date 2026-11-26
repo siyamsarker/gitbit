@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import json
 import logging
 import math
 import os
@@ -265,6 +266,25 @@ def _error_text(resp: requests.Response) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
+def _json_message(text: str) -> Optional[str]:
+    """The "message" string of a JSON object error body (GitLab's {"message":
+    "..."}), clean()ed and capped like an error body; None for anything else
+    (not JSON, not an object, no message, or a message that is not a string).
+
+    The body is server text of up to _ERROR_BODY_READ bytes: nesting deeper
+    than the parser's recursion limit raises RecursionError, not ValueError,
+    and counts as not JSON too.
+    """
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):  # json.JSONDecodeError is a ValueError
+        return None
+    message = data.get("message") if isinstance(data, dict) else None
+    if not isinstance(message, str):
+        return None
+    return truncate(clean(message), _ERROR_BODY_LIMIT)
+
+
 def _network_reason(error: BaseException) -> str:
     """'<exception class>' or '<class>: <OS reason>' for a network or I/O error.
 
@@ -425,7 +445,7 @@ class GitLabClient:
                 where = _origin_str(getattr(e, "gitbit_origin", self._origin))
                 if isinstance(self._verify, str):
                     advice = (
-                        f"the configured ca_bundle {self._verify} does not verify this server "
+                        f"The configured ca_bundle {self._verify} does not verify this server "
                         f"({where}): point ca_bundle at a PEM file containing the CA that "
                         "issued its certificate"
                     )
@@ -468,10 +488,13 @@ class GitLabClient:
             # secrets masked and terminal control removed from all of that, and
             # only then cut (cutting first could split a secret into pieces
             # clean() no longer recognises).
-            body = truncate(clean(_error_text(resp)), _ERROR_BODY_LIMIT)
+            text = _error_text(resp)
+            body = truncate(clean(text), _ERROR_BODY_LIMIT)
             raise GitLabAPIError(
                 f"{method} {path} returned HTTP {resp.status_code}: {body}",
                 status=resp.status_code,
+                request=f"{method} {path}",
+                server_message=_json_message(text),
             )
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -834,6 +857,11 @@ class GitLabClient:
             The server's clock at scheduling time (from the HTTP Date header) as
             a Unix timestamp, or None if the server sent no usable Date header.
             Used to reject a stale archive left over from an earlier export.
+
+        Raises:
+            GitLabAPIError: e.g. HTTP 400 "An export is already running or queued
+                            for this project..." while an export is queued or
+                            running (migrate._schedule_export waits for it).
         """
         resp = self._request("POST", f"/projects/{project_id}/export", ok=(200, 201, 202))
         resp = _required(resp, f"POST /projects/{project_id}/export")
@@ -843,7 +871,12 @@ class GitLabClient:
             return None
 
     def export_status(self, project_id: int) -> str:
-        """Return export_status: none, queued, started, finished, regeneration_in_progress."""
+        """Return export_status (GET /projects/:id/export) for the token's user.
+
+        none, queued, started, finished or regeneration_in_progress
+        (docs.gitlab.com/api/project_import_export), or failed (GitLab's
+        app/models/project.rb export_status: the export job failed).
+        """
         return str(self.get(f"/projects/{project_id}/export")["export_status"])
 
     def download_export(self, project_id: int, dest: str) -> int:

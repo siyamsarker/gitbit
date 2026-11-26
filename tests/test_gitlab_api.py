@@ -198,11 +198,98 @@ class TestTransport:
         with pytest.raises(GitLabAPIError) as exc:
             client.current_user()
         message = str(exc.value)
-        assert (
-            f"the configured ca_bundle /etc/ssl/wrong-ca.pem does not verify this server "
-            f"({BASE}:443)" in message
+        # Lab: the sentence after the full stop started with a lowercase 'the'.
+        assert message == (
+            f"GET /user: TLS certificate verification failed (SSLError) for {BASE}:443. "
+            f"The configured ca_bundle /etc/ssl/wrong-ca.pem does not verify this server "
+            f"({BASE}:443): point ca_bundle at a PEM file containing the CA that issued its "
+            "certificate"
         )
         assert "set " not in message and sleeps == []
+
+    # GitLab's answer to POST /projects/:id/export while an export is queued or
+    # running (lib/api/project_export.rb; lab 18.11 -> 19.1: HTTP 400).
+    EXPORT_RUNNING_BODY = (
+        '{"message":"An export is already running or queued for this project. '
+        "Please try again once it's done.\"}"
+    )
+
+    @responses.activate
+    def test_http_error_keeps_the_request_and_the_json_message(self, client: GitLabClient) -> None:
+        responses.post(f"{API}/projects/6/export", status=400, body=self.EXPORT_RUNNING_BODY)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.schedule_export(6)
+        assert exc.value.status == 400
+        assert exc.value.request == "POST /projects/6/export"
+        assert exc.value.server_message == (
+            "An export is already running or queued for this project. "
+            "Please try again once it's done."
+        )
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "An export is already running or queued for this project.",  # not JSON
+            '["An export is already running or queued"]',  # JSON, not an object
+            '{"message":{"base":["An export is already running or queued"]}}',  # not a string
+            '{"error":"An export is already running or queued"}',  # no message field
+            '{"message":"An export is already running or queued',  # cut off
+            "[" * 200_000,  # nested past the parser's recursion limit
+        ],
+    )
+    @responses.activate
+    def test_server_message_only_from_a_json_string_message(
+        self, client: GitLabClient, body: str
+    ) -> None:
+        responses.post(f"{API}/projects/6/export", status=400, body=body)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.schedule_export(6)
+        assert exc.value.server_message is None
+        assert exc.value.request == "POST /projects/6/export"
+
+    MIB = 1024 * 1024
+
+    @pytest.mark.parametrize(
+        "body, expected",
+        [
+            ("[" * MIB, None),  # nesting: RecursionError
+            ('{"message":' + "1" * MIB + "}", None),  # int digit limit: ValueError
+            ('{"message":"' + "\\u0041" * (MIB // 6) + '"}', "A" * 250),  # escapes
+            ('{"message":"a' + " " * MIB + 'b"}', "a" + " " * 249),  # blank run
+            (" " * MIB + '{"message":"ok"}', "ok"),
+        ],
+    )
+    def test_json_message_is_fast_on_a_huge_body(self, body: str, expected: Any) -> None:
+        """The error body is read up to 1 MiB of server text: parsing it stays fast."""
+        import time
+
+        from gitbit.gitlab_api import _json_message
+
+        start = time.monotonic()
+        message = _json_message(body)
+        assert time.monotonic() - start < 1.0
+        if expected is None:
+            assert message is None
+        else:
+            assert message is not None and message.startswith(expected)
+
+    @responses.activate
+    def test_server_message_is_cleaned(self, client: GitLabClient) -> None:
+        from gitbit.redact import register_secret
+
+        register_secret("glpat-message-SECRET")
+        responses.get(
+            f"{API}/user",
+            status=403,
+            body='{"message":"\\u001b[31mno\\u001b[0m glpat-message-SECRET"}',
+        )
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert exc.value.server_message == "no ***"
+
+    def test_errors_without_an_http_answer_have_no_request_fields(self) -> None:
+        error = GitLabAPIError("GET /user: ConnectionError (https://h:443): request failed")
+        assert error.status is None and error.request is None and error.server_message is None
 
     @responses.activate
     def test_error_message_redacts_token(self, client: GitLabClient) -> None:

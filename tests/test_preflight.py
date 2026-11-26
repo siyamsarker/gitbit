@@ -105,6 +105,32 @@ class TestProject:
         world.ctx.force_overwrite = True
         assert any("WILL BE DESTROYED" in m for m in messages(run(world), "warning"))
 
+    def test_foreign_data_refusal_names_the_exact_force_command(self, world: World) -> None:
+        """Lab: with foreign data and no journal, migrate stopped in preflight with
+        only '... already contains data; refusing to overwrite' - no way forward."""
+        existing = world.dst.add_project("g/app")
+        world.dst.set(existing, "issues", [{}])
+        world.ctx.config_path = "/srv/gitbit configs/migrate.json"
+        assert messages(run(world), "error") == [
+            "g/app already contains data that gitbit did not import (no matching journal); "
+            "refusing to overwrite it. Only if that data may be destroyed, run: gitbit "
+            "migrate -c '/srv/gitbit configs/migrate.json' --only g/app --force-overwrite "
+            "- this replaces the destination's data with the source project's"
+        ]
+
+    def test_already_migrated_refusal_names_the_exact_force_command(self, world: World) -> None:
+        from gitbit.journal import load_journal
+
+        assert world.run().success
+        journal = load_journal(world.ctx.work_dir, "g__app")
+        assert journal is not None
+        assert messages(run(world), "error") == [
+            f"g/app was already migrated by gitbit ({journal.updated_at}); refusing to "
+            "overwrite it. To migrate it again, run: gitbit migrate -c migrate.json --only "
+            "g/app --force-overwrite - this replaces the destination's data with the source "
+            "project's"
+        ]
+
     def test_import_size_limit_and_archived(self, world: World) -> None:
         world.dst.settings["max_import_size"] = 1  # MB
         world.sp["statistics"]["storage_size"] = 5 * 1024 * 1024

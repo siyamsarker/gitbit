@@ -15,7 +15,10 @@ failure (the failure is recorded; nothing is assumed to have worked):
                  import, or with --force-overwrite.
   4. Export    — schedule, wait, stream the archive to disk (kept as a
                  backup), check its integrity, and check its git bundle has
-                 exactly the source branches and tags from the snapshot.
+                 exactly the source branches and tags from the snapshot. An
+                 export still running on the source (e.g. from an
+                 interrupted run) is waited for and never used; this run's
+                 own export is scheduled after it ends (_schedule_export).
   5. Import    — upload with overwrite=true (with a unique temporary name
                  when overwriting, see temporary_name(): the finished project
                  takes the existing project's name), wait, and fail on any
@@ -111,7 +114,18 @@ _EXPORT_START_TIMEOUT = 600.0
 # writes export files when judging whether an archive is fresh.
 _CLOCK_SKEW = 120.0
 
+# export_status values (GET /projects/:id/export; docs.gitlab.com/api/
+# project_import_export, and app/models/project.rb export_status, which also
+# returns 'failed'): none, queued, started, finished, failed,
+# regeneration_in_progress. These mean an export job is queued or running.
 _EXPORT_RUNNING = ("queued", "started", "regeneration_in_progress")
+
+# GitLab refuses POST /projects/:id/export while an export of the project by
+# the same user is queued or started: HTTP 400 "An export is already running
+# or queued for this project. Please try again once it's done."
+# (lib/api/project_export.rb rescues Project::ExportAlreadyInProgress, raised
+# by app/models/project.rb check_duplicate_export!; lab: 18.11 -> 19.1).
+_EXPORT_ALREADY_RUNNING = "an export is already running or queued"
 
 # Download attempts for a finished export archive.
 _DOWNLOAD_ATTEMPTS = 3
@@ -391,6 +405,88 @@ def _wait(
         ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else interval)
 
 
+def _export_already_running(error: GitLabAPIError, source_id: int) -> bool:
+    """True only for GitLab's own refusal to schedule this project's export
+    while one is queued or running: HTTP 400 to POST /projects/<source_id>/export
+    whose JSON body's "message" string STARTS WITH _EXPORT_ALREADY_RUNNING
+    (ignoring case).
+
+    Matched on GitLabAPIError's structured fields (request, server_message),
+    never on the exception text, which also echoes the request path and the
+    whole body (another field, or a path, could contain the phrase). A body
+    that is not a JSON object with a string message never matches.
+    """
+    message = error.server_message
+    return (
+        error.status == 400
+        and error.request == f"POST /projects/{source_id}/export"
+        and message is not None
+        and message.lower().startswith(_EXPORT_ALREADY_RUNNING)
+    )
+
+
+def _schedule_export(
+    ctx: MigrationContext, project: MigrationProject, source_id: int
+) -> tuple[str, Optional[float]]:
+    """Schedule this run's own export; return (export_status read just before
+    scheduling it, server time of the scheduling or None).
+
+    An export still queued or running on the source - e.g. one an
+    interrupted run scheduled - makes GitLab refuse the request (HTTP 400,
+    _export_already_running). gitbit then polls GET /projects/:id/export
+    until that export ends (status finished, failed or none), and schedules
+    its own export again (repeated if yet another export started meanwhile).
+    It never downloads that earlier export: it may have started before this
+    run's source snapshot, and a change between its start and the snapshot
+    (an issue or comment, which the archive's bundle check cannot see) would
+    be missing from the destination although the freeze check passes.
+    POST /projects/:id/export first removes the user's previous export file
+    (lib/api/project_export.rb remove_export_for_user), so the earlier
+    export's archive is gone once this run's is scheduled; check_export()
+    still rejects an archive older than the scheduling.
+
+    The wait is bounded by stage_timeout from the first refusal and stops at
+    Ctrl-C / SIGTERM (OperationCancelled). Any other API error is raised.
+
+    Raises:
+        MigrationError:     The earlier export did not end within stage_timeout.
+        OperationCancelled: Interrupted while waiting.
+        GitLabAPIError:     Any other failure to read the status or schedule.
+    """
+    g = ctx.cfg.global_config
+    start: Optional[float] = None
+    while True:
+        before = ctx.src.export_status(source_id)
+        if start is None or before not in _EXPORT_RUNNING:
+            try:
+                return before, ctx.src.schedule_export(source_id)
+            except GitLabAPIError as e:
+                if not _export_already_running(e, source_id):
+                    raise
+            if start is None:
+                start = ctx.clock()
+                logger.warning(
+                    "[%s] GitLab is still running an earlier export of %s (%s); waiting for it "
+                    "to end before exporting (an export that may have started before this "
+                    "run's source snapshot is never used)",
+                    project.name,
+                    project.source_path,
+                    _server_text(before),
+                )
+        elapsed = ctx.clock() - start
+        if elapsed > g.stage_timeout:
+            raise MigrationError(
+                f"an export of {project.source_path} that was already queued or running on the "
+                "source (e.g. started by an interrupted run) did not end within "
+                f"{g.stage_timeout}s (last status: {_server_text(before)}); gitbit schedules "
+                "its own export only after it ends and never uses that one (it may predate "
+                "this run's source snapshot) - if it is stuck, check the source server's "
+                "Sidekiq logs"
+            )
+        cancel.check(f"while waiting for an earlier export of {project.source_path} to end")
+        ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else g.poll_interval)
+
+
 def export_project(
     ctx: MigrationContext, project: MigrationProject, source_id: int
 ) -> tuple[str, Optional[float]]:
@@ -399,8 +495,7 @@ def export_project(
     Returns:
         (archive path, server time when the export was scheduled or None).
     """
-    before = ctx.src.export_status(source_id)
-    scheduled_at = ctx.src.schedule_export(source_id)
+    before, scheduled_at = _schedule_export(ctx, project, source_id)
     saw_running = False
 
     def done(status: str, elapsed: float) -> bool:
@@ -417,6 +512,13 @@ def export_project(
         return saw_running or before != "finished" or elapsed >= _EXPORT_SWITCH_WINDOW
 
     def failed(status: str, elapsed: float) -> Optional[str]:
+        # Like 'none', 'failed' may still describe an earlier export until this
+        # run's job is seen queued or running (or the start timeout passed).
+        if status == "failed" and (saw_running or elapsed > _EXPORT_START_TIMEOUT):
+            return (
+                "GitLab reports the export failed (check the source server's Sidekiq logs "
+                "and the project's export errors)"
+            )
         if status == "none" and (saw_running or elapsed > _EXPORT_START_TIMEOUT):
             return (
                 "GitLab reports no export (the export job failed or never started; "
@@ -490,7 +592,7 @@ def import_project(
     and before 19.6 fails an upload without a name in its import job (see
     GitLabClient.import_project). The finished project takes the existing
     project's name (_restore_name() covers a GitLab that leaves the
-    temporary one).
+    temporary one). The temporary name is logged (info) before the upload.
 
     Once the upload is accepted, the journal records the new
     project's ID and created_at, so a failed or interrupted wait leaves the
@@ -502,6 +604,13 @@ def import_project(
     """
     if plan.dest is not None:
         name = temporary_name(plan.path)
+        # Logged so a project GitLab leaves under this name can be traced to this run.
+        logger.info(
+            "[%s] Importing into existing %s as temporary name %r",
+            project.name,
+            project.target_path,
+            name,
+        )
     else:
         name = str(plan.source.get("name") or plan.path)
     try:
@@ -514,7 +623,7 @@ def import_project(
             server_version=ctx.dst_version,
         )
     except GitLabAPIError as e:
-        force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
+        force = force_overwrite_command(ctx, project.source_path)
         if plan.dest is None:
             raise MigrationError(
                 f"import upload failed: {e}. The server may still have started the import: "
@@ -1163,6 +1272,12 @@ def _command(ctx: MigrationContext, *args: str) -> str:
     return " ".join(shlex.quote(a) for a in ("gitbit", "migrate", "-c", ctx.config_path, *args))
 
 
+def force_overwrite_command(ctx: MigrationContext, source_path: str) -> str:
+    """'gitbit migrate -c <config> --only <source path> --force-overwrite', shell-quoted:
+    the command that replaces one destination project's data (named by every refusal)."""
+    return f"{_command(ctx, '--only', source_path)} --force-overwrite"
+
+
 def _save(ctx: MigrationContext, journal: Journal) -> None:
     save_journal(ctx.subdir(JOURNAL_DIR), journal)
 
@@ -1225,7 +1340,7 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
     gitbit's own import, so a plain rerun would refuse it.
     """
     verb = "resume" if journal.status == "interrupted" else "retry"
-    force = f"{_command(ctx, '--only', journal.source_path)} --force-overwrite"
+    force = force_overwrite_command(ctx, journal.source_path)
     if journal.uploads:
         what = (
             "it waits for the import GitLab may still be running (or imports again if it " "failed)"
@@ -1318,7 +1433,7 @@ def migrate_project(
                 current = plan.dest
         owned = previous is not None and previous.owns(plan.dest)
         if plan.dest is not None and not plan.dest_is_empty and not ctx.force_overwrite:
-            force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
+            force = force_overwrite_command(ctx, project.source_path)
             if not owned:
                 raise MigrationError(
                     f"destination project '{project.target_path}' already contains data that "
