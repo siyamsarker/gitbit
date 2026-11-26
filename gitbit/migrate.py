@@ -514,7 +514,7 @@ def import_project(
             server_version=ctx.dst_version,
         )
     except GitLabAPIError as e:
-        force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
+        force = force_overwrite_command(ctx, project.source_path)
         if plan.dest is None:
             raise MigrationError(
                 f"import upload failed: {e}. The server may still have started the import: "
@@ -1163,6 +1163,12 @@ def _command(ctx: MigrationContext, *args: str) -> str:
     return " ".join(shlex.quote(a) for a in ("gitbit", "migrate", "-c", ctx.config_path, *args))
 
 
+def force_overwrite_command(ctx: MigrationContext, source_path: str) -> str:
+    """'gitbit migrate -c <config> --only <source path> --force-overwrite', shell-quoted:
+    the command that replaces one destination project's data (named by every refusal)."""
+    return f"{_command(ctx, '--only', source_path)} --force-overwrite"
+
+
 def _save(ctx: MigrationContext, journal: Journal) -> None:
     save_journal(ctx.subdir(JOURNAL_DIR), journal)
 
@@ -1225,7 +1231,7 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
     gitbit's own import, so a plain rerun would refuse it.
     """
     verb = "resume" if journal.status == "interrupted" else "retry"
-    force = f"{_command(ctx, '--only', journal.source_path)} --force-overwrite"
+    force = force_overwrite_command(ctx, journal.source_path)
     if journal.uploads:
         what = (
             "it waits for the import GitLab may still be running (or imports again if it " "failed)"
@@ -1318,7 +1324,7 @@ def migrate_project(
                 current = plan.dest
         owned = previous is not None and previous.owns(plan.dest)
         if plan.dest is not None and not plan.dest_is_empty and not ctx.force_overwrite:
-            force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
+            force = force_overwrite_command(ctx, project.source_path)
             if not owned:
                 raise MigrationError(
                     f"destination project '{project.target_path}' already contains data that "

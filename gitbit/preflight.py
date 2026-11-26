@@ -33,7 +33,13 @@ from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError
 from .journal import load_journal
-from .migrate import MigrationContext, ProjectPlan, is_upload_path, resolve
+from .migrate import (
+    MigrationContext,
+    ProjectPlan,
+    force_overwrite_command,
+    is_upload_path,
+    resolve,
+)
 from .redact import clean
 from .verify import LinkTally, not_exported_attributes, positive_iid
 
@@ -504,8 +510,14 @@ def _existing_data_finding(
     """The destination holds data and --force-overwrite was not given.
 
     Fine (info) when the project's journal shows it is gitbit's own,
-    unfinished import: migrate resumes it. Otherwise an error.
+    unfinished import: migrate resumes it. Otherwise an error naming the exact
+    command that replaces the destination's data (migrate.force_overwrite_command,
+    with the config path as given).
     """
+    force = (
+        f"run: {force_overwrite_command(ctx, project.source_path)} - this replaces the "
+        "destination's data with the source project's"
+    )
     journal = load_journal(ctx.work_dir, project.name)
     if journal is not None and plan.dest is not None and int(plan.dest["id"]) in journal.uploads:
         return Finding(
@@ -527,12 +539,14 @@ def _existing_data_finding(
             "error",
             project.name,
             f"{project.target_path} was already migrated by gitbit ({journal.updated_at}); "
-            "refusing to overwrite it",
+            f"refusing to overwrite it. To migrate it again, {force}",
         )
     return Finding(
         "error",
         project.name,
-        f"{project.target_path} already contains data; refusing to overwrite",
+        f"{project.target_path} already contains data that gitbit did not import (no "
+        "matching journal); refusing to overwrite it. Only if that data may be destroyed, "
+        f"{force}",
     )
 
 
