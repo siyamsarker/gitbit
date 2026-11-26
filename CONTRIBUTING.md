@@ -1,101 +1,101 @@
-# Contributing to Gitbit
+# Contributing
 
-Thank you for your interest in contributing. Please read this guide before opening a PR.
+This page shows you how to set up Gitbit for development, run its checks, and send a change.
 
-## Development setup
+[README](README.md) | [Migration](docs/gitlab-migration.md) | [Configuration](docs/configuration.md) | [Security](docs/security.md) | [Contributing](CONTRIBUTING.md)
+
+---
+
+## Set up
+
+You need Python 3.11 or newer, git 2.31 or newer, git-lfs, and `make`.
 
 ```bash
 git clone https://github.com/siyamsarker/gitbit.git
 cd gitbit
-python3 -m venv .venv && . .venv/bin/activate
+python3 -m venv .venv
+. .venv/bin/activate
 pip install --require-hashes -r requirements/dev.txt
 pip install --no-deps --no-build-isolation -e .
 ```
 
-The first `pip install` installs the runtime and development dependencies (pytest, responses, mypy, flake8, black, isort, bandit, pip-audit, pip-tools) at the exact versions and SHA-256 hashes in `requirements/dev.txt`; pip refuses anything that does not match ([hash-checking mode](https://pip.pypa.io/en/stable/topics/secure-installs/)). The second installs gitbit itself in editable mode (`--no-deps`: nothing else is installed; `--no-build-isolation`: it is built with the locked `setuptools` rather than one downloaded unchecked). The tests do not need it; it only provides the `gitbit` command.
+The first `pip install` installs the runtime and development tools at the exact versions and SHA-256 hashes listed in `requirements/dev.txt`. pip refuses anything that does not match ([hash-checking mode](https://pip.pypa.io/en/stable/topics/secure-installs/)). The second line only adds the `gitbit` command, in editable mode: `--no-deps` installs nothing else, and `--no-build-isolation` builds with the locked `setuptools` instead of downloading one. The tests do not need it.
 
-## Release gate
-
-```bash
-make check                                     # lint, types, security, tests on python3
-make check-all PYTHONS="python3.11 python3.14" # the same, tests on every listed interpreter
-```
-
-`make check` runs Black, isort, flake8, strict mypy, `bandit -r gitbit -q`, `pip-audit -r <lock> --require-hashes --disable-pip` for both `requirements/runtime.txt` and `requirements/dev.txt` (the dev tools run on the release machine, so they are part of the supply chain) and the test suite with 100% coverage. Every interpreter in `PYTHONS` needs the dev dependencies.
-
-- **bandit** findings must be fixed, or, if the code is deliberate, justified on that line with `# nosec <ID> # <reason>` naming only that check (e.g. `# nosec B603 # argv list, never a shell`). Never use a bare `# nosec` or skip a whole check. Put the reason after a second `#`: bandit reads the words directly after `nosec` as check names.
-- **pip-audit** needs network access to pypi.org. If it reports a vulnerability, update that package (see below); if it cannot reach the service, the gate fails with a message saying so.
-
-## Dependencies and lock files
-
-Ranges live in `pyproject.toml` (`[project] dependencies` and the `dev` extra), each bounded below the next major version. The exact versions installed come from the hash-locked `requirements/runtime.txt` and `requirements/dev.txt`, generated with [pip-tools](https://pip-tools.pypa.io/) 7.7.0 on Python 3.11 (the oldest supported version). Never edit them by hand; after changing `pyproject.toml`, run:
+## Run the checks
 
 ```bash
-make lock LOCK_PYTHON=python3.11                                    # keep existing pins
-make lock LOCK_PYTHON=python3.11 LOCK_ARGS=--upgrade                # newest allowed versions
-make lock LOCK_PYTHON=python3.11 LOCK_ARGS="--upgrade-package requests"
+make check
 ```
 
-`LOCK_PYTHON` must be Python 3.11 with pip-tools 7.7.0 installed (it is in `requirements/dev.txt`); `make lock` refuses anything else so the files stay reproducible. Commit both files together with the `pyproject.toml` change.
+This is the gate every change must pass. It runs, in order:
 
-## Running the tests
+- **lint:** [Black](https://black.readthedocs.io/) and [isort](https://pycqa.github.io/isort/) in check mode, and [flake8](https://flake8.pycqa.org/),
+- **types:** [mypy](https://mypy.readthedocs.io/) in strict mode on `gitbit/`,
+- **security:** [bandit](https://bandit.readthedocs.io/) on `gitbit/`, and [pip-audit](https://pypi.org/project/pip-audit/) on both lock files. pip-audit needs network access to pypi.org; without it the gate fails and says so,
+- **tests:** the whole test suite, which must reach 100% coverage.
+
+To test on several Python versions, run `make check-all`. It runs lint, types and security once, then the tests on every interpreter in `PYTHONS` (by default `python3.11 python3.12 python3.13 python3.14`). Each interpreter needs the dev dependencies installed. Pick your own list like this:
 
 ```bash
-python -m pytest
+make check-all PYTHONS="python3.11 python3.14"
 ```
 
-The test suite runs with coverage enabled by default (configured in `pyproject.toml`). All tests must pass and coverage must remain at 100% before a PR is merged.
+Two more variables can help: `PYTHON` chooses the interpreter for `make check` (default `python3`), and `CACHE` chooses where the tool caches go (default `gitbit-check` in `$XDG_CACHE_HOME`, or in `~/.cache`; always outside the project folder).
 
-- `tests/test_git_integration.py` runs real `git` against local repositories to prove mirror semantics (forced updates, pruning, hidden-ref exclusion, credential hygiene). Prefer real-git tests over subprocess mocks for anything that changes what is pushed or fetched.
-- GitLab API calls are tested with [`responses`](https://github.com/getsentry/responses); migration logic uses the in-memory fake in `tests/fake_gitlab.py`.
-- An autouse fixture in `tests/conftest.py` points `HOME`, the state file and the log file at a temporary directory, so tests never touch your real `~/.gitbit`.
+## Tests
+
+```bash
+make test           # the tests, with the 100% coverage rule
+python -m pytest    # quicker to type, but does NOT enforce 100% coverage
+```
+
+Only `make test` and `make check` fail when coverage drops below 100%. Plain `pytest` shows the coverage report but passes anyway, so run `make check` before you send a change.
+
+Good to know:
+
+- The tests never touch your real `~/.gitbit`. A fixture in `tests/conftest.py` points `HOME`, the state file and the log file at a temporary folder. Keep it that way in new tests.
+- `tests/test_git_integration.py` runs real `git` against local repositories. Prefer real-git tests over mocked subprocesses for anything that changes what is fetched or pushed.
+- GitLab API calls are tested with [responses](https://github.com/getsentry/responses), and migration logic with the in-memory fake server in `tests/fake_gitlab.py`.
+- A few tests skip themselves when a tool is missing, for example `openssl`.
 
 ## Code style
 
-The project uses [Black](https://black.readthedocs.io/) for formatting and [isort](https://pycog.readthedocs.io/en/stable/isort.html) for import ordering. Run both before committing:
+- **Black** formats the code, with lines up to 100 characters. **isort** sorts imports (Black profile). Fix both with:
+
+  ```bash
+  python -m black gitbit tests
+  python -m isort gitbit tests
+  ```
+
+- **flake8** must pass (settings in `.flake8`).
+- **mypy strict** must pass: every function needs full type annotations.
+- **bandit** findings must be fixed. If the code is deliberate, justify it on that line with `# nosec <ID> # <reason>`, naming only that check, for example `# nosec B603 # argv list, never a shell`. Never use a bare `# nosec` or skip a whole check. Put the reason after a second `#`: bandit reads the words straight after `nosec` as check names.
+
+## Dependencies
+
+Version ranges live in `pyproject.toml`. The exact, hash-checked versions live in `requirements/runtime.txt` and `requirements/dev.txt`. Never edit those two files by hand. After you change `pyproject.toml`, regenerate them and commit them together with it:
 
 ```bash
-black gitbit/ tests/
-isort gitbit/ tests/
+make lock                                          # keep the existing pins
+make lock LOCK_ARGS=--upgrade                      # move everything to the newest allowed versions
+make lock LOCK_ARGS="--upgrade-package requests"   # move one package
 ```
 
-## Type checking
+`make lock` needs Python 3.11 with [pip-tools](https://pip-tools.pypa.io/) 7.7.0 (it is in `requirements/dev.txt`). Point `LOCK_PYTHON` at that interpreter if it is not called `python3.11`. `make lock` refuses anything else, so the files stay reproducible.
 
-Strict [mypy](https://mypy.readthedocs.io/) is required:
-
-```bash
-mypy gitbit/
-```
-
-All public functions must have full type annotations.
-
-## Linting
-
-```bash
-flake8 gitbit/ tests/
-```
-
-Line length is 100 characters (see `.flake8`).
-
-## Commit messages
-
-Use [Conventional Commits](https://www.conventionalcommits.org/):
-
-```
-feat: add support for per-repo auth overrides
-fix: quote SSH key path in GIT_SSH_COMMAND
-chore: update dependencies
-docs: expand authentication section in README
-test: add edge cases for safe_url with custom ports
-```
-
-## Submitting a pull request
+## Send a change
 
 1. Fork the repository and create a branch from `main`.
-2. Make your changes with tests covering the new behaviour.
-3. Ensure `make check` passes (pytest, mypy, flake8, `black --check`, `isort --check`, bandit and pip-audit).
-4. Open a PR against `main` with a clear description of what changed and why.
+2. Make your change, with tests for the new behaviour.
+3. If the change affects what users see or do, update the docs in the same change. Every command, option, default and message in the docs must match the code.
+4. Run `make check` until it passes.
+5. Write commit messages in the [Conventional Commits](https://www.conventionalcommits.org/) style, for example `fix: quote the SSH key path in GIT_SSH_COMMAND` or `docs: explain ca_bundle`.
+6. Open a pull request against `main` that says what changed and why.
 
-## Security issues
+## Reporting a security problem
 
-Please do **not** open a public issue for security vulnerabilities. Email the maintainer directly (see the repository contact) so the issue can be assessed and patched before public disclosure.
+Please **do not** open a public issue for a security problem. Contact the maintainer privately through their GitHub profile, [github.com/siyamsarker](https://github.com/siyamsarker), so the problem can be fixed before it is made public.
+
+---
+
+[Back to README](README.md) | Gitbit is MIT licensed
