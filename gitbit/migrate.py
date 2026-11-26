@@ -509,12 +509,24 @@ def import_project(
             server_version=ctx.dst_version,
         )
     except GitLabAPIError as e:
+        force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
+        if plan.dest is None:
+            raise MigrationError(
+                f"import upload failed: {e}. The server may still have started the import: "
+                f"check '{project.target_path}' on the destination. If it now holds a partial "
+                f"import, re-run with: {force} (this destroys what is there); otherwise: "
+                f"{_command(ctx, '--retry-failed')}"
+            ) from e
+        # An overwrite imports into a new project at '<target>-<32 hex>'; the
+        # target is only replaced when that import finishes.
+        preflight = " ".join(shlex.quote(a) for a in ("gitbit", "preflight", "-c", ctx.config_path))
         raise MigrationError(
-            f"import upload failed: {e}. The server may still have started the import: "
-            f"check '{project.target_path}' on the destination. If it now holds a partial "
-            f"import, re-run with: {_command(ctx, '--only', project.source_path)} "
-            f"--force-overwrite (this destroys what is there); otherwise: "
-            f"{_command(ctx, '--retry-failed')}"
+            f"import upload failed: {e}. The server may still have started the import, into "
+            f"a new project at '{project.target_path}-<32 hex digits>' ({preflight} lists "
+            "such a project; gitbit did not record it, so delete it by hand if it is there). "
+            f"Then: {_command(ctx, '--retry-failed')}. If that import finished meanwhile and "
+            f"replaced '{project.target_path}', re-run with: {force} (this destroys what is "
+            "there)"
         ) from e
     pid = int(created["id"])
     journal.record_import(created)

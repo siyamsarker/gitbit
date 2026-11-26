@@ -1548,6 +1548,28 @@ class TestJournalAndRetry:
         assert world.run().success
         assert world.src.calls == ["schedule", "download"]
 
+    def test_upload_failure_on_the_create_path_points_at_the_target(self, world: World) -> None:
+        world.dst.import_project = lambda archive, **kw: (_ for _ in ()).throw(  # type: ignore
+            GitLabAPIError("POST /projects/import failed: read timed out")
+        )
+        message = world.run().message
+        assert "check 'g/app' on the destination" in message
+        assert "g/app-<32 hex digits>" not in message
+
+    def test_upload_failure_on_the_overwrite_path_points_at_the_temporary_project(
+        self, world: World
+    ) -> None:
+        """Review L4: an overwrite import runs at '<target>-<32 hex>', not at the target."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.import_project = lambda archive, **kw: (_ for _ in ()).throw(  # type: ignore
+            GitLabAPIError("POST /projects/import failed: read timed out")
+        )
+        message = world.run().message
+        assert "a new project at 'g/app-<32 hex digits>'" in message
+        assert "gitbit preflight -c migrate.json" in message  # lists such a project
+        assert "check 'g/app' on the destination" not in message
+        assert "gitbit migrate -c migrate.json --retry-failed" in message
+
     def test_changed_archive_is_exported_again(self, world: World) -> None:
         world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
         assert not world.run().success
