@@ -1350,3 +1350,49 @@ class TestRemoteNotFoundRealGit:
             with pytest.raises(RemoteNotFoundError, match=r"repository '.*' not found"):
                 ls_remote(url, env=env, timeout=30)
         assert len(hits) == 1  # one attempt
+
+
+class TestRemoteForbiddenRealGit:
+    """Real git against a server that answers like GitLab's git HTTP controller
+    for an archived project: HTTP 403, text/plain body with the reason."""
+
+    @pytest.mark.parametrize("status, error", [(403, "forbidden"), (401, "auth")])
+    def test_http_status_from_real_git(self, mocker, status: int, error: str) -> None:
+        mocker.patch("gitbit.git_ops.ensure_tls_verification")  # plain http test server
+        from http.server import BaseHTTPRequestHandler
+
+        from gitbit.exceptions import RemoteForbiddenError
+        from tests import servers
+
+        hits: list[str] = []
+
+        class Refusing(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                body = b"You can't push code to an archived project."
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with servers.serve(Refusing) as server:
+            url = f"http://127.0.0.1:{server.server_port}/g/app.git"
+            # No credentials: git asks for none (prompting is off) and reports the 401.
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            expected = RemoteForbiddenError if error == "forbidden" else AuthError
+            with pytest.raises(expected) as exc:
+                ls_remote(url, env=env, timeout=30)
+        message = str(exc.value)
+        if error == "forbidden":
+            assert message.startswith(
+                "Permission denied by the server (HTTP 403): \"You can't push code to an "
+                'archived project." (exit 128): '
+            ), message
+        else:
+            assert message.startswith("Authentication failed"), message
+        assert len(hits) == 1  # one attempt: neither is retried
