@@ -19,7 +19,7 @@ pip install --require-hashes -r requirements/dev.txt
 pip install --no-deps --no-build-isolation -e .
 ```
 
-The first `pip install` installs the runtime and development tools at the exact versions and SHA-256 hashes listed in `requirements/dev.txt`. pip refuses anything that does not match ([hash-checking mode](https://pip.pypa.io/en/stable/topics/secure-installs/)). The second line only adds the `gitbit` command, in editable mode: `--no-deps` installs nothing else, and `--no-build-isolation` builds with the locked `setuptools` instead of downloading one. The tests do not need it.
+The first `pip install` installs the runtime and development tools at the exact versions and SHA-256 hashes listed in `requirements/dev.txt`. pip refuses anything that does not match ([hash-checking mode](https://pip.pypa.io/en/stable/topics/secure-installs/)). The second line only adds the `gitbit` command, in editable mode. `--no-deps` installs nothing else. `--no-build-isolation` builds with the locked `setuptools` instead of downloading one. The tests do not need this second step.
 
 ## Run the checks
 
@@ -94,7 +94,7 @@ make lock LOCK_ARGS="--upgrade-package requests"   # move one package
 
 ## Reporting a security problem
 
-Please **do not** open a public issue for a security problem. Contact the maintainer privately through their GitHub profile, [github.com/siyamsarker](https://github.com/siyamsarker), so the problem can be fixed before it is made public.
+Please **do not** report security problems in a public issue. Use the "Report a vulnerability" button on the repository's Security tab if it is available. Otherwise open an issue asking for a private contact, without any details of the problem.
 
 ---
 

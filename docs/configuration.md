@@ -8,7 +8,7 @@ This page lists every option in Gitbit's two config files: `repos.json` for mirr
 
 ## Before you start
 
-- Both files are plain JSON. You pass the file with `-c` (or `--config`) on every command.
+- Both files are plain JSON. You pass the file with `-c` (or `--config`) on every command that reads it.
 - Paths may start with `~` and may contain environment variables such as `$HOME`.
 - Tokens never go in these files. You put a token in an environment variable and write the variable's name in the file (`token_env`).
 - Keep both files out of version control. A clone of the Gitbit repository already ignores `repos.json` and `migrate.json`.
@@ -73,7 +73,7 @@ Each entry in the `repos` list is one repository.
 | `auth` | no | How to log in, for both source and destination. |
 | `source_auth` | no | How to log in to the source. Overrides `auth` for the source. |
 | `dest_auth` | no | How to log in to the destination. Overrides `auth` for the destination. |
-| `lfs` | no, default `false` | Also copy Git LFS files. Needs git-lfs. A repository that uses LFS while this is `false` fails, so no files go missing quietly. |
+| `lfs` | no, default `false` | Also copy Git LFS files. Needs git-lfs. If a branch or tag of the repository tracks files with LFS while this is `false`, the repository fails. LFS files that appear only in old history are not detected, so set `true` for any repository that has ever used LFS. |
 | `allow_insecure_http` | no, default `false` | Allow a plain `http://` URL on a side that uses an HTTPS token. The token is still never sent over `http://`, so that server must allow access without one. |
 
 **URLs.** `source` and `dest` can be:
@@ -86,10 +86,13 @@ Gitbit refuses a URL that:
 
 - has a user name or token in an `https://` or `http://` URL, such as `https://TOKEN@host/...` (use `token_env` instead; a user name in an SSH URL is fine),
 - has a password in an SSH URL,
-- uses `git://` or git's `something::address` helper form,
-- starts with `-`, or contains tabs, line breaks, other control characters or invisible characters.
+- uses git's `something::address` helper form (such as `ext::`),
+- starts with `-`, or contains tabs, line breaks, other control characters or invisible characters,
+- contains a space (only a local path may).
 
-Gitbit checks this when it loads the file, on every command. The error names the field, never the value.
+Gitbit checks this when it loads the file, on every command that reads it. The error names the field, never the value.
+
+A `git://` URL loads without an error, but the repository then fails when git runs: Gitbit lets git use only `https`, `http`, `ssh` and local paths. Use `https://` or SSH instead.
 
 ### auth
 
@@ -105,7 +108,7 @@ With no `auth`, `source_auth` or `dest_auth`, git uses your SSH agent and your d
 | :--- | :--- | :--- |
 | `type` | (required) | `"ssh"`. |
 | `private_key` | none | The key to use. Gitbit uses only this key, never another key from your agent. After following symlinks, the path may contain only letters, digits, spaces and `_ . / + @ : , -`. ssh itself refuses a key that others can read. |
-| `known_hosts_file` | none | A known_hosts file to use instead of `~/.ssh/known_hosts`, to pin server keys. It must be a regular file owned by you or root that others cannot write to, in folders others cannot write to (sticky folders such as `/tmp` are fine). Its path may contain only letters, digits and `_ . / + @ : , -`, with no spaces. |
+| `known_hosts_file` | none | A known_hosts file to use instead of `~/.ssh/known_hosts`, to pin server keys. It must be a regular file owned by you or root that nobody else can write to, in folders owned by you or root that nobody else can write to (sticky folders such as `/tmp` are fine). Its path may contain only letters, digits and `_ . / + @ : , -`, with no spaces. |
 | `ssh_host_key_policy` | `accept-new`, or `yes` with `known_hosts_file` | `accept-new` trusts a server the first time it is seen and refuses a changed key. `yes` accepts only keys already in the known_hosts file. Setting `accept-new` together with `known_hosts_file` weakens the pinning, and `validate` warns about it. |
 
 SSH never asks questions: if the key does not work, the run fails at once instead of waiting for a password.
@@ -127,7 +130,7 @@ gitbit sync-all -c repos.json
 | `type` | (required) | `"https"`. |
 | `token_env` | (required) | The name of the environment variable that holds the token. Use a different variable for each server. |
 | `username` | `oauth2` | The user name sent with the token. GitLab accepts `oauth2` for personal access tokens. |
-| `ca_bundle` | none | A PEM file with the certificate authority (CA) that signed the server's certificate. Use it for servers with an internal or self-signed certificate. Certificate checks are never turned off. |
+| `ca_bundle` | none | A PEM file (a text file holding the certificate) of the certificate authority (CA) that signed the server's certificate. Use it for servers with an internal or self-signed certificate. Certificate checks are never turned off. |
 
 The URL of a side that uses a token must start with `https://` (or set `allow_insecure_http`, see above).
 
@@ -214,9 +217,9 @@ The `gitlab` block is required. `global` is optional.
 | `lfs` | `false` | Must be `true` if the project stores Git LFS files; otherwise the project fails before anything is exported. Needs git-lfs. |
 | `wiki` | `true` | Also copy and verify the project's wiki. |
 
-Paths have at least two parts (`group/project`) and use letters, digits and `_ . -`; no part may start with `.`. Each project may appear only once, and two projects may not share a `dest_path`.
+Paths have at least two parts (`group/project`) and use letters, digits and `_ . -`; each part starts with a letter, digit or `_`, and `..` is not allowed. Each project may appear only once, and two projects may not share a `dest_path`.
 
-`--only` and `--exclude` take the project's path, for example `--only group/app`. In logs, state and file names a project is called by its path with `/` replaced by `__` (`group__app`).
+`--only` and `--exclude` take the project's `source_path` (not its `dest_path`), for example `--only group/app`. In logs, state and file names a project is called by its `source_path` with `/` replaced by `__` (`group__app`).
 
 ---
 

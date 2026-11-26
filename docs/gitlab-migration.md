@@ -43,7 +43,7 @@ Gitbit migrates what GitLab's export carries. GitLab's own page, [Import and exp
 | Members (see [user mapping](#user-mapping)) | Project topics and the CI/CD configuration file path |
 | | Anything at group level: create groups yourself |
 
-For each project, `gitbit preflight` counts what it can of the right-hand column (CI/CD variables, webhooks, deploy keys, access tokens, packages and so on), names the rest, and lists the topics and CI/CD configuration path that will not arrive. That tells you what to recreate by hand.
+For each project, `gitbit preflight` counts what it can of the right-hand column: CI/CD variables, webhooks, deploy keys, access tokens, packages and so on. It names the rest, and lists the topics and CI/CD configuration path that will not arrive. That tells you what to recreate by hand.
 
 ## What the servers need
 
@@ -65,6 +65,8 @@ GitLab gives an issue, comment or merge request to the same person on the new se
 - the person is a member of the project (an export made by an administrator includes inherited members).
 
 If any of these fails, GitLab gives the contribution to the administrator who ran the import. Gitbit cannot fix that afterwards.
+
+According to [GitLab's documentation](https://docs.gitlab.com/user/project/settings/import_export/), members with the Owner role are imported as Maintainers, and protected branch and tag access levels are kept only when an administrator runs the import. That is another reason to use admin tokens.
 
 To avoid it, read the user mapping warnings from `preflight`. It lists every member, author, assignee and commenter who will not map, with the reason: not a project member, no public email on the source, or no matching user on the destination. Then add them as members, set their public emails, or create their accounts, and run `preflight` again. The scan reads a limited number of issues, merge requests and comments per project (see the `preflight_*` options in [Configuration](configuration.md#global-1)), and `preflight` tells you when a project hit a limit.
 
@@ -126,7 +128,7 @@ gitbit migrate -c migrate.json --only group/app # or just one
 | An import was started but Gitbit did not see it end | Waits for that import first. It never uploads again while GitLab may still be importing. If GitLab is still busy after `stage_timeout`, the project fails with "GitLab is still importing"; retry later. |
 | It failed before the import | Starts again. A recent export archive is reused if the source has not changed. |
 | The import failed | Imports again. No `--force-overwrite` needed: the destination is Gitbit's own import, or still your empty project. |
-| It failed after the import | Continues at the git sync step if the source has not changed; otherwise exports and imports again. After a failed freeze check it always exports again. |
+| It failed after the import | Continues at the git sync step if the source has not changed; otherwise exports and imports again. After a failed freeze check it always exports again. If `verify` failed because GitLab's import lost data, a retry does not fix it. The failure message then also names the `--force-overwrite` command, which exports and imports again (and replaces the destination's data). |
 | The project was already migrated successfully | Refuses, because the project may already be in use. |
 | The destination now holds a project Gitbit did not import | Refuses. |
 
@@ -180,6 +182,7 @@ It prints one line per project and writes a JSON report, by default `<work_dir>/
 | `destination GitLab X is N minor versions ahead of source Y` | Upgrade the source along GitLab's upgrade path until the gap is at most two minor versions. |
 | `source token user '...' is not an administrator` (or `destination`) | Use a personal access token of an administrator, with the `api` scope. |
 | `cannot read the source GitLab version (...)` with `check the token in ...` | The token in that variable is wrong, expired or lacks the `api` scope. |
+| `Environment variable '...' is not set or empty` | Export the token variable named by `token_env` in the shell (or env file) that runs Gitbit. |
 | `TLS certificate verification failed` | Set `ca_bundle` for that server to a PEM file with the CA that signed its certificate. |
 | `'GitLab export' is not an enabled import source on the destination` | Enable it in *Admin > Settings > General > Import and export settings*. |
 | `destination group '...' does not exist` | Create the group on the new server. |

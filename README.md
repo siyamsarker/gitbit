@@ -4,7 +4,7 @@ Gitbit keeps copies of your Git repositories in sync, and moves GitLab projects 
 
 ## What Gitbit does
 
-**Mirroring.** You list your repositories in a small JSON file. Gitbit copies each one from its source to its destination: every branch, tag, note and other ref, plus Git LFS files when you turn them on. The destination ends up identical to the source, rewritten history and deleted branches included. Gitbit works through many repositories in parallel, retries network hiccups, and is happy to run unattended from cron or systemd.
+**Mirroring.** You list your repositories in a small JSON file. Gitbit copies each one from its source to its destination: every branch, tag, note and other ref (a ref is a name that points at a commit, such as a branch or tag), plus Git LFS files when you turn them on. The destination ends up identical to the source, rewritten history and deleted branches included. Gitbit works through many repositories in parallel, retries network hiccups, and is happy to run unattended from cron or systemd.
 
 **GitLab migration.** Gitbit moves whole projects between two self-hosted GitLab servers: code, issues, merge requests, wiki and more. It uses GitLab's own export and import, checks both servers before it starts, and compares source and destination when it is done, so you know what arrived. The [migration guide](docs/gitlab-migration.md) walks you through it.
 
@@ -39,7 +39,7 @@ pip install --require-hashes -r requirements/runtime.txt
 python -m gitbit --version
 ```
 
-Installed this way, you run Gitbit as `python -m gitbit` from inside the clone, with the virtual environment active. pipx picks the newest allowed dependency versions instead and does not check hashes.
+Installed this way, you run Gitbit as `python -m gitbit` from inside the clone, with the virtual environment active. To update, run `git pull && pip install --require-hashes -r requirements/runtime.txt` there. pipx picks the newest allowed dependency versions instead and does not check hashes.
 
 ## Quick start: mirror a repository
 
@@ -77,7 +77,7 @@ Installed this way, you run Gitbit as `python -m gitbit` from inside the clone, 
    gitbit status -c repos.json
    ```
 
-> **The destination becomes an exact copy of the source.** Branches and tags that exist only on the destination are deleted, and rewritten branches are force-updated. Point `dest` at a repository that is meant to be a mirror.
+> **The destination becomes an exact copy of the source.** Branches and tags that exist only on the destination are deleted, and rewritten branches are force-updated. Point `dest` at a repository that is meant to be a mirror. If the destination protects a branch against force pushes, a rewritten branch fails that repository. Gitbit never changes branch protection.
 
 The first run clones the source into a local mirror (by default in `~/.gitbit/mirrors`). Later runs only fetch what changed, then push.
 
@@ -97,7 +97,7 @@ Run a pilot with one or two projects first. The [GitLab migration guide](docs/gi
 
 | Command | What it does |
 | :--- | :--- |
-| `gitbit sync-all -c repos.json` | Fetch every source, then push every destination. |
+| `gitbit sync-all -c repos.json` | For each repository, fetch the source, then push to the destination. |
 | `gitbit import-all -c repos.json` | Fetch sources into the local mirrors only. Pushes nothing. |
 | `gitbit export-all -c repos.json` | Push the local mirrors to their destinations only. Run `import-all` first. |
 | `gitbit sync --source URL --dest URL` | Mirror one repository without a config file. |
@@ -126,9 +126,30 @@ Every command has `-h` / `--help`.
 
 `--only`, `--exclude` and `--retry-failed` cannot be combined.
 
-**`sync` options:** `--source URL` and `--dest URL` (required), `--name NAME` (mirror folder name, default `adhoc`), `--lfs`, `--mirrors-dir PATH` (default `~/.gitbit/mirrors`), `--git-follow-redirects`, `--timeout SECONDS` (default 300), `--dry-run`, `--verbose`. It uses your SSH agent or default credentials; for tokens, use a config file.
+**Options for `sync`.** It uses your SSH agent or default credentials; for tokens, use a config file.
 
-**`logs` options:** `-n`, `--tail N` (last N entries, default 100, `0` for all), `--level LEVEL` (this level and higher: `DEBUG`, `INFO`, `WARNING` or `ERROR`), `--command` (one of `sync-all`, `import-all`, `export-all`, `sync`, `validate`, `status`), `--repo NAME`, `--since` (`30m`, `2h`, `7d`, `2026-05-08` or `2026-05-08T10:30:00`), `-f`, `--follow` (keep printing new entries; `Ctrl-C` stops). Migration entries are in the log too; find a project's with `--repo group__app` (its path with `/` replaced by `__`).
+| Option | What it does |
+| :--- | :--- |
+| `--source URL`, `--dest URL` | Where to copy from and to. Required. |
+| `--name NAME` | Name of the local mirror folder. Default `adhoc`. |
+| `--lfs` | Also copy Git LFS files. |
+| `--mirrors-dir PATH` | Where the local mirror lives. Default `~/.gitbit/mirrors`. |
+| `--git-follow-redirects` | Let git follow HTTP redirects. |
+| `--timeout SECONDS` | Time limit for each git command. Default 300. |
+| `--dry-run`, `--verbose` | As above. |
+
+**Options for `logs`:**
+
+| Option | What it does |
+| :--- | :--- |
+| `-n`, `--tail N` | Show the last N entries. Default 100; `0` shows all. |
+| `--level LEVEL` | Show this level and higher: `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
+| `--command NAME` | Only entries from `sync-all`, `import-all`, `export-all`, `sync`, `validate` or `status`. |
+| `--repo NAME` | Only entries about this repository. |
+| `--since WHEN` | Only entries from `30m`, `2h` or `7d` ago, or from a date such as `2026-05-08` or `2026-05-08T10:30:00`. |
+| `-f`, `--follow` | Keep printing new entries until you press `Ctrl-C`. |
+
+Migration entries are in the log too. Find a project's with `--repo group__app`: its `source_path` with `/` replaced by `__`.
 
 A typical day:
 
@@ -146,7 +167,17 @@ A log line looks like this:
 
 ## Running on a schedule
 
-Run Gitbit as a dedicated user (here `gitbit`). Keep the tokens in a file only that user can read, for example `/etc/gitbit/tokens.env` with mode `0600`:
+Run Gitbit as a dedicated user, here `gitbit`. Set it up once (pipx must be installed, for example with `sudo apt install pipx` on Debian or Ubuntu):
+
+```bash
+sudo useradd --system --create-home gitbit
+sudo -u gitbit -H pipx install git+https://github.com/siyamsarker/gitbit.git
+sudo install -d -m 700 -o gitbit /etc/gitbit
+sudo install -m 600 -o gitbit /dev/null /etc/gitbit/tokens.env
+sudo install -m 600 -o gitbit repos.json /etc/gitbit/repos.json
+```
+
+Then put the tokens in `tokens.env`. Write plain `NAME=value` lines (no quotes, spaces or `export`), so cron and systemd read the file the same way:
 
 ```text
 OLD_GITLAB_TOKEN=glpat-...
@@ -155,7 +186,7 @@ NEW_GITLAB_TOKEN=glpat-...
 
 Gitbit keeps its state, logs and default mirrors in `~/.gitbit` of the user it runs as. `sync-all` exits with a non-zero code when any repository fails, so your scheduler can report it. If a run is still going when the next one starts, the new one stops at once with `Another gitbit run is using <dir>` and exits with code 1; the running one carries on. (The lock is per mirrors directory.)
 
-**cron** (in the `gitbit` user's crontab, `crontab -e`). `set -a` exports the variables the file sets, so Gitbit can see them. cron has a short `PATH`, so use the full path to `gitbit` (`command -v gitbit` shows it):
+**cron** (in the `gitbit` user's crontab: `sudo crontab -u gitbit -e`). `set -a` exports the variables the file sets, so Gitbit can see them. cron has a short `PATH`, so use the full path to `gitbit` (`command -v gitbit` shows it):
 
 ```text
 0 * * * * set -a && . /etc/gitbit/tokens.env && set +a && /home/gitbit/.local/bin/gitbit sync-all -c /etc/gitbit/repos.json
@@ -190,7 +221,7 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Enable it with `sudo systemctl daemon-reload && sudo systemctl enable --now gitbit-sync.timer`. `Persistent=true` makes up for a run missed while the machine was off. Read the output with `journalctl -u gitbit-sync`, or `gitbit logs` as the `gitbit` user.
+Enable it with `sudo systemctl daemon-reload && sudo systemctl enable --now gitbit-sync.timer`. `Persistent=true` makes up for a run missed while the machine was off. Read the output with `journalctl -u gitbit-sync`, or with `sudo -u gitbit /home/gitbit/.local/bin/gitbit logs`.
 
 ## Where Gitbit keeps its files
 
@@ -200,7 +231,7 @@ By default everything lives in `~/.gitbit` of the user running Gitbit. Everythin
 | :--- | :--- |
 | `~/.gitbit/state.json` | The last result for each repository and project, written by `sync-all`, `import-all`, `export-all` and `migrate`. `status` and `--retry-failed` read it. Each entry's status is `success`, `failed` or `interrupted`. |
 | `~/.gitbit/logs/gitbit.log` | The log. It rotates at 5 MB and keeps 5 older files. |
-| `~/.gitbit/mirrors/` | The default `mirrors_dir`: one bare mirror per repository, named after it. |
+| `~/.gitbit/mirrors/` | The default `mirrors_dir`: one bare mirror per repository, named after it. A bare mirror is a copy of the full history, without checked-out files. |
 | `~/.gitbit/migration/` | The default `work_dir` for migrations: export archives, reports, journals and mirrors. |
 | `<mirrors_dir>/.gitbit.lock` | The lock that stops two runs from using the same mirrors at once. `migrate` locks `<work_dir>/.gitbit.lock`. |
 
@@ -227,7 +258,8 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 - **Expect forced pushes.** The destination now always matches the source. A protected branch that refuses a forced update is reported as a failure.
 - **Delete the stray mirrors folder.** If you left out `mirrors_dir`, 0.3.x created a folder literally named `~` in the current directory (`./~/.gitbit/mirrors`). Gitbit now uses your real home and clones again there.
 - **Tighten old files once:** `chmod -R go-rwx ~/.gitbit` (and your own `mirrors_dir` or `work_dir`, if you set one). A `mirrors_dir` or `work_dir` outside `~/.gitbit` that others can write to is now refused; fix it with `chmod go-w <dir>`. Other local accounts can no longer read the mirrors directly.
-- **Internal CA or redirects:** set `ca_bundle` (Gitbit no longer passes `SSL_CERT_FILE` or `GIT_SSL_CAINFO` from your shell to git), and set `"git_follow_redirects": true` if your server redirects on purpose. Git settings that weaken TLS or rewrite URLs (`http.sslCAInfo`, `url.<base>.insteadOf`, ...) now stop the repository. See [Security](docs/security.md).
+- **Internal CA or redirects:** set `ca_bundle` (Gitbit no longer passes `SSL_CERT_FILE` or `GIT_SSL_CAINFO` from your shell to git), and set `"git_follow_redirects": true` if your server redirects on purpose. Git settings that weaken TLS or rewrite URLs (`http.sslCAInfo`, `url.<base>.insteadOf`, ...) now stop an HTTPS repository. See [Security](docs/security.md).
+- **A few checks are stricter:** names that differ only in case, `known_hosts_file` path characters, a committed `.lfsconfig`, and `GIT_SSH_COMMAND`. Run `gitbit validate` after upgrading; it catches the first two.
 
 ## Documentation
 

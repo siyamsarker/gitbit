@@ -24,7 +24,7 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 **TLS certificates are always checked**, for git, git-lfs and the GitLab API. There is no option to turn this off. For a server with an internal or self-signed certificate, point `ca_bundle` at the PEM file of the CA that signed it.
 
-**Your git config cannot weaken this.** Before each network step, Gitbit asks git which settings apply to that exact URL. It stops the repository if anything would turn certificate checks off, change TLS in another way (for example `http.sslCAInfo` or `http.sslCert`), add headers or cookies, or rewrite the URL (`url.<base>.insteadOf`). Proxy, timeout and similar settings are fine.
+**Your git config cannot weaken this.** Before each network step to an `https://` or `http://` remote, Gitbit asks git which settings apply to that exact URL. It stops the repository if anything would turn certificate checks off, change TLS in another way (for example `http.sslCAInfo` or `http.sslCert`), add headers or cookies, or rewrite the URL (`url.<base>.insteadOf`). Proxy, timeout and similar settings are fine.
 
 **Plain `http://` is refused** on a side that uses a token, unless you set `allow_insecure_http`. Even then, git never sends the token over `http://`.
 
@@ -38,7 +38,7 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 ## Private files and folders
 
-**Everything Gitbit writes is readable by you only.** Gitbit sets its file creation mask (umask) to `077` when it starts. Every file it, git or git-lfs creates is mode `0600` and every folder `0700`: mirrors, export archives, reports, the state file, logs and the lock file. Your shell's own umask does not matter.
+**Everything Gitbit writes is readable by you only.** Gitbit sets its file creation mask (umask) to `077` when it starts. Every file it, git or git-lfs creates can be read only by you (mode `0600` or stricter), and every folder is `0700`: mirrors, export archives, reports, the state file, logs and the lock file. Your shell's own umask does not matter.
 
 **Shared folders are refused.** Other users who can write to a mirror folder could change what Gitbit later pushes. So Gitbit refuses a `mirrors_dir`, `work_dir` or report folder that belongs to someone else or that your group or everyone can write to. Fix it with `chmod go-w <folder>`, or use a private folder. Folders inside `~/.gitbit` belong to Gitbit, so it simply tightens them. A report path such as `--report /tmp/report.json` is refused, because `/tmp` is shared; use a folder of your own.
 
@@ -52,7 +52,7 @@ Text that comes from GitLab or from git (error messages, `remote:` lines, issue 
 
 ## Retries and timeouts
 
-Temporary network failures are retried, up to 5 attempts per git command. Failures that will not go away are not retried: a rejected login, an HTTP 403 refusal (the token worked, but the server said no, for example for an archived project), a refused push (such as a protected branch) and a missing prerequisite. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds; a longer request fails instead of stalling the run.
+Temporary network failures are retried, up to 5 attempts per git command. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch) and a missing prerequisite. An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. A longer request fails instead of stalling the run.
 
 ## What a migration leaves behind on purpose
 
