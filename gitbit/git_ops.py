@@ -243,7 +243,7 @@ _AUTH_FAILURE_PATTERNS = (
 _FORBIDDEN_PATTERN = "the requested url returned error: 403"
 
 # What git relays of a text/plain HTTP error body: one 'remote: <line>' per line.
-_REMOTE_LINE_RE = re.compile(r"^remote:[ \t]*(\S.*?)\s*$", re.MULTILINE)
+_REMOTE_PREFIX = "remote:"
 
 # Characters of the server's message kept in a RemoteForbiddenError's first line.
 _SERVER_MESSAGE_LIMIT = 200
@@ -351,13 +351,24 @@ def _server_message(stderr: str) -> str:
     _SERVER_MESSAGE_LIMIT characters keeps the message on one line and
     cannot expose part of a secret.
     """
-    match = _REMOTE_LINE_RE.search(stderr)
-    if match is None:
-        return ""
-    line = match.group(1)
-    if len(line) > _SERVER_MESSAGE_LIMIT:
-        line = line[:_SERVER_MESSAGE_LIMIT] + "..."
-    return f': "{line}"'
+    # A plain scan, linear in len(stderr) - no regex: git relays the whole
+    # error body (any size), and a pattern such as '(\S.*?)\s*$' backtracks
+    # quadratically on a long blank run inside a line (review: 40 000 blanks
+    # took 3.9 s). Each line is looked at once; the scan stops at the first
+    # 'remote:' line with text.
+    start, size = 0, len(stderr)
+    while start < size:
+        end = stderr.find("\n", start)
+        if end < 0:
+            end = size
+        if stderr.startswith(_REMOTE_PREFIX, start, end):
+            line = stderr[start + len(_REMOTE_PREFIX) : end].strip()
+            if line:
+                if len(line) > _SERVER_MESSAGE_LIMIT:
+                    line = line[:_SERVER_MESSAGE_LIMIT] + "..."
+                return f': "{line}"'
+        start = end + 1
+    return ""
 
 
 def _execute(

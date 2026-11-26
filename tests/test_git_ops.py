@@ -212,6 +212,47 @@ class TestRunCommand:
         )
         assert "glpat-forbidden-SECRET" not in str(exc.value)
 
+    @pytest.mark.parametrize(
+        "body, expected",
+        [
+            # Review: a long blank run inside a line made the old regex quadratic
+            # (40 000 blanks: 3.9 s; git relays a whole 1 MiB 403 body).
+            # The cut keeps the first 200 characters of the line, then '...'.
+            ("remote: a" + " " * 40_000 + "b", "a" + " " * 199 + "..."),
+            ("remote: a" + " \t" * 500_000 + "b", "a" + " \t" * 99 + " ..."),
+            # Only blank 'remote:' lines before the message: skipped.
+            ("remote:" + " " * 500_000 + "\n" * 2 + "remote: \t\nremote: why", "why"),
+            # A ~1 MiB first line.
+            ("remote: " + "x" * (1024 * 1024), "x" * 200 + "..."),
+            # ~1 MiB of lines, none from the server.
+            ("noise\n" * 175_000, None),
+        ],
+    )
+    def test_server_message_is_linear_on_huge_stderr(
+        self, mocker, body: str, expected: str | None
+    ) -> None:
+        import time
+
+        from gitbit.exceptions import RemoteForbiddenError
+
+        stderr = (
+            f"{body}\nfatal: unable to access 'https://h/g.git/': The requested URL returned "
+            "error: 403\n"
+        )
+        mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        start = time.monotonic()
+        with pytest.raises(RemoteForbiddenError) as exc:
+            _run_command(["git", "push"])
+        assert time.monotonic() - start < 1.0
+        first_line = str(exc.value).split("\n")[0]
+        quoted = "" if expected is None else f': "{expected}"'
+        assert first_line == (
+            f"Permission denied by the server (HTTP 403){quoted} (exit 128): git push"
+        )
+
     def test_http_403_is_not_retried(self, mocker) -> None:
         from gitbit.exceptions import RemoteForbiddenError
         from gitbit.git_ops import _retryable_run
