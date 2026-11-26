@@ -42,6 +42,9 @@ class TestLoad:
             {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "uploads": "1"},
             {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "uploads": ["1"]},
             {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "uploads": [True]},
+            # dest_name is sent to the server as the project's name: a string or null.
+            {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "dest_name": 5},
+            {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "dest_name": []},
         ],
     )
     def test_wrong_shape_is_ignored(self, tmp_path: Path, data: object, caplog) -> None:

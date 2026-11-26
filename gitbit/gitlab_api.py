@@ -423,11 +423,21 @@ class GitLabClient:
                 # attempt: fail at once (retrying cost about a minute). The hop
                 # that failed is named by its origin only (see _network_reason).
                 where = _origin_str(getattr(e, "gitbit_origin", self._origin))
+                if isinstance(self._verify, str):
+                    advice = (
+                        f"the configured ca_bundle {self._verify} does not verify this server "
+                        f"({where}): point ca_bundle at a PEM file containing the CA that "
+                        "issued its certificate"
+                    )
+                else:
+                    advice = (
+                        "If this server's certificate is issued by a private or self-signed "
+                        'CA, set "ca_bundle" for this server in the config to a PEM file '
+                        "containing that CA"
+                    )
                 raise GitLabAPIError(
                     f"{method} {path}: TLS certificate verification failed "
-                    f"({type(e).__name__}) for {where}. If this server's certificate is "
-                    'issued by a private or self-signed CA, set "ca_bundle" for this server '
-                    "in the config to a PEM file containing that CA"
+                    f"({type(e).__name__}) for {where}. {advice}"
                 ) from e
             except requests.RequestException as e:
                 where = _origin_str(getattr(e, "gitbit_origin", self._origin))
@@ -920,11 +930,15 @@ class GitLabClient:
         GitLab 18.7 introduced 'namespace_path' and deprecated 'namespace';
         the parameter matching the destination version is used.
 
-        `name` None sends no name. Overwriting an existing project must not
-        send one: GitLab (seen on 19.1 and 19.6) refuses an overwrite whose
-        name is the existing project's own with HTTP 400 "Project namespace
-        name has already been taken", and keeps the existing project's name
-        whatever other name is sent.
+        `name` None sends no name. A project name must be unique in its
+        namespace, so GitLab (19.1 and 19.6) refuses an overwrite whose name
+        is the existing project's own with HTTP 400 "Project namespace name
+        has already been taken". Without a name, GitLab before 19.6 (lab:
+        19.1.10) gives the import the archive's project name and its import
+        job then fails asynchronously with the same error whenever that is
+        the existing project's name; migrate therefore overwrites with a
+        unique temporary name (migrate.temporary_name). When an overwrite
+        finishes, the project takes the existing project's name.
         """
         ns_field = "namespace_path" if server_version >= Version(18, 7) else "namespace"
         opened: list[Any] = []
@@ -951,6 +965,24 @@ class GitLabClient:
     def import_status(self, project_id: int) -> dict[str, Any]:
         """Return GET /projects/:id/import (import_status, import_error, failed_relations)."""
         return dict(self.get(f"/projects/{project_id}/import"))
+
+    def delete_project(self, project_id: int) -> None:
+        """DELETE /projects/:id (GitLab answers 202 Accepted).
+
+        Per https://docs.gitlab.com/api/projects/#delete-a-project the request
+        "Marks a project for deletion": since GitLab 18.0 (also on Free) the
+        project is only deleted at the end of the instance's retention period
+        and stays visible (marked_for_deletion_on) until then; older CE
+        servers delete it at once, in a background job. Callers look the
+        project up again to tell which happened. Not retried (not a GET).
+        """
+        self._request("DELETE", f"/projects/{project_id}", ok=(200, 202, 204))
+
+    def update_project(self, project_id: int, **attributes: str) -> dict[str, Any]:
+        """PUT /projects/:id with the given attributes (e.g. name=...); return the project."""
+        resp = self._request("PUT", f"/projects/{project_id}", data=attributes)
+        resp = _required(resp, f"PUT /projects/{project_id}")
+        return dict(resp.json())
 
 
 def client_for(
