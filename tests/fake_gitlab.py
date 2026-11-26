@@ -34,6 +34,7 @@ class FakeGitLab:
         self.imports: list[dict[str, Any]] = []
         self.calls: list[str] = []
         self.searches: list[str] = []  # namespace_projects() searches (read-only)
+        self.pending_swaps: dict[int, str] = {}  # overwrite imports: project id -> target
         self._next_id = 100
 
     # -- helpers for tests ---------------------------------------------------
@@ -182,12 +183,30 @@ class FakeGitLab:
                 status=400,
             )
         if existing:
-            del self.projects[existing["id"]]
-            name = existing["name"]
+            # GitLab imports an overwrite into a new project at a temporary
+            # path and swaps it in (keeping the upload's ID and the existing
+            # name) when the import finishes; until then the target path still
+            # shows the existing project.
+            temporary = f"{full_path}-{self._next_id + 1:x}tmp"
+            created = self.add_project(temporary, name=existing["name"])
+            self.pending_swaps[created["id"]] = full_path
+            return created
         return self.add_project(full_path, name=name if name is not None else path)
+
+    def finish_import(self, project_id: int) -> None:
+        """Swap a finished overwrite import in at its target path."""
+        target = self.pending_swaps.pop(project_id, None)
+        if target is None or project_id not in self.projects:
+            return
+        old = self._find(target)
+        if old is not None and old["id"] != project_id:
+            del self.projects[old["id"]]
+        self.projects[project_id]["path_with_namespace"] = target
 
     def import_status(self, project_id: int) -> dict[str, Any]:
         status = self.import_statuses[0]
         if len(self.import_statuses) > 1:
             self.import_statuses.pop(0)
+        if status.get("import_status") == "finished":
+            self.finish_import(project_id)
         return dict(status)

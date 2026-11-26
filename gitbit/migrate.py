@@ -84,7 +84,7 @@ from .exceptions import (
 )
 from .fsutil import restrict_file, secure_mkdir
 from .gitlab_api import GitLabClient, Version
-from .journal import JOURNAL_DIR, Journal, load_journal, save_journal
+from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
 from .redact import clean, truncate
 from .sync import RepoResult, sync_repo
 from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
@@ -433,19 +433,29 @@ def import_project(
             f"--force-overwrite (this destroys what is there); otherwise: "
             f"{_command(ctx, '--retry-failed')}"
         ) from e
+    pid = int(created["id"])
     if journal is not None:
         journal.record_import(created)
+        journal.uploads.append(pid)
         journal.complete("import_started")
         _save(ctx, journal)
-    return await_import(ctx, project, int(created["id"]))
+    dest = await_import(ctx, project, pid)
+    if journal is not None:
+        journal.uploads.remove(pid)
+    return dest
 
 
 def await_import(ctx: MigrationContext, project: MigrationProject, pid: int) -> dict[str, Any]:
-    """Wait for the import into project `pid`; return the destination project.
+    """Wait for the import into project `pid` (an upload); return the destination project.
+
+    With overwrite=true GitLab imports into a new project and puts it at the
+    target path when the import finishes, keeping the upload's project ID. A
+    different project at the target path afterwards is not gitbit's import.
 
     Raises:
         MigrationError: If the import failed, finished with failed relations,
-                        timed out, or left no project at the target path.
+                        timed out, or the target path holds no project or
+                        another project than the upload.
     """
     last: dict[str, Any] = {}
 
@@ -476,21 +486,56 @@ def await_import(ctx: MigrationContext, project: MigrationProject, pid: int) -> 
             f"import finished with {len(relations)} failed relation(s) — data was NOT fully "
             f"imported: {detail}"
         )
-    # Look the result up by path: that is what users (and verify) see. With
-    # overwrite, GitLab may finish the import under a different project ID.
+    # Look the result up by path: that is what users (and verify) see.
     dest = ctx.dst.project(project.target_path, statistics=True)
     if dest is None:
         raise MigrationError(
             f"import reported success but no project exists at '{project.target_path}'"
         )
     if int(dest["id"]) != pid:
-        logger.info(
-            "[%s] Import finished as project ID %s (upload returned %s)",
-            project.name,
-            dest["id"],
-            pid,
+        raise MigrationError(
+            f"the import (project ID {pid}) finished, but '{project.target_path}' is project "
+            f"ID {dest['id']}, which gitbit did not import; check the destination (another "
+            "import or a user may have replaced it)"
         )
     return dest
+
+
+def _settle_uploads(ctx: MigrationContext, project: MigrationProject, journal: Journal) -> None:
+    """Resolve every upload of an earlier run whose import was not seen to end.
+
+    Each recorded upload is looked up by its project ID: gone, or its import
+    failed -> dropped; still running (or finished) -> waited for, so a second
+    import is never started while one may be running. A finished import
+    becomes the journal's completed import.
+    """
+    name = project.name
+    for pid in list(journal.uploads):
+        if ctx.dst.project(pid) is None:
+            logger.warning(
+                "[%s] gitbit's earlier upload (project ID %s) no longer exists", name, pid
+            )
+            journal.uploads.remove(pid)
+            continue
+        status = str(ctx.dst.import_status(pid).get("import_status"))
+        if status in ("failed", "none"):
+            logger.warning("[%s] gitbit's earlier import (project ID %s) %s", name, pid, status)
+            journal.uploads.remove(pid)
+            continue
+        logger.info(
+            "[%s] Waiting for gitbit's earlier import (project ID %s, %s)", name, pid, status
+        )
+        try:
+            dest = await_import(ctx, project, pid)
+        except MigrationError as e:
+            logger.warning("[%s] gitbit's earlier import did not succeed: %s", name, e)
+            journal.uploads.remove(pid)
+            continue
+        journal.uploads.remove(pid)
+        journal.record_import(dest)
+        journal.complete("import_started")
+        journal.complete("import")
+    _save(ctx, journal)
 
 
 def _legacy_wiki_mirror(ctx: MigrationContext, project: MigrationProject) -> Optional[str]:
@@ -795,9 +840,13 @@ def _sha256(path: str) -> str:
 
 
 def _archive_reusable(ctx: MigrationContext, journal: Journal) -> bool:
-    """True if the journal's export archive is still there, unchanged, in exports/."""
+    """True if the journal's export archive is still there, unchanged, in exports/,
+    and younger than max_archive_age (the snapshot was compared before)."""
     archive = journal.archive
     if not (journal.done("export") and archive and journal.archive_sha256):
+        return False
+    age = time.time() - (journal.archive_time or 0.0)
+    if not 0 <= age <= ctx.cfg.global_config.max_archive_age:
         return False
     if os.path.dirname(archive) != ctx.subdir("exports"):
         return False
@@ -814,27 +863,19 @@ def _resume_point(
 ) -> tuple[str, dict[str, Any]]:
     """Where to (re)start: 'export', 'import' or 'parity' (with the destination).
 
-    Called after the journal's snapshot was compared with the source's
-    current one (restart() if it changed), so completed stages are only
-    left when the source is unchanged:
+    Called after the earlier uploads were settled (_settle_uploads) and the
+    journal's snapshot was compared with the source's current one (restart()
+    if it changed), so completed stages are only left when the source is
+    unchanged:
       - gitbit's own import finished: resume at the parity step;
-      - gitbit's import was uploaded but not seen to finish: wait for it
-        (GitLab keeps running it); if it failed, import again;
-      - the export archive is still there with the same SHA-256: import it;
+      - the export archive is still there with the same SHA-256 and younger
+        than max_archive_age: import it;
       - otherwise: export again.
     """
     name = project.name
-    owned = current is not None and journal.owns(current)
-    if current is not None and owned and journal.done("import"):
+    if current is not None and journal.owns(current) and journal.done("import"):
         logger.info("[%s] Resuming at the git parity step (gitbit's import is complete)", name)
         return "parity", ctx.dst.project(project.target_path, statistics=True) or current
-    if current is not None and owned and journal.done("import_started"):
-        logger.info("[%s] Waiting for gitbit's earlier import to finish", name)
-        try:
-            return "parity", await_import(ctx, project, int(current["id"]))
-        except MigrationError as e:
-            logger.warning("[%s] The earlier import did not succeed (%s); importing again", name, e)
-            journal.stages.remove("import_started")
     if _archive_reusable(ctx, journal):
         logger.info("[%s] Re-using the export archive %s", name, journal.archive)
         return "import", {}
@@ -860,11 +901,18 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str) -> str:
             "imports again"
         )
     else:
-        what = "it imports the project again"
-    return (
+        what = "it waits for an import GitLab may still be running, else imports again"
+    hint = (
         f"; to retry: {command} - {what}. The destination is gitbit's own import "
         "(journal), so --force-overwrite is not needed"
     )
+    if stage == "verify":
+        hint += (
+            ". If the import itself lost data, export and import again instead (this "
+            "replaces the destination's data): "
+            f"{_command(ctx, '--only', journal.source_path)} --force-overwrite"
+        )
+    return hint
 
 
 def migrate_project(
@@ -889,7 +937,20 @@ def migrate_project(
     try:
         logger.info("[%s] Resolving %s -> %s", name, project.source_path, project.target_path)
         plan = resolve(ctx, project)
+        urls = (ctx.cfg.gitlab.source.url, ctx.cfg.gitlab.dest.url)
         previous = load_journal(ctx.work_dir, name)
+        if previous is not None:
+            differences = previous.mismatch(project.source_path, project.target_path, *urls)
+            if differences:
+                raise MigrationError(
+                    f"the journal {journal_path(ctx.work_dir, name)} belongs to another "
+                    f"migration ({'; '.join(differences)}); move it away to migrate "
+                    f"{project.source_path} from scratch"
+                )
+            if previous.uploads and not dry_run:
+                # Never start an import while an earlier one may still run.
+                _settle_uploads(ctx, project, previous)
+                plan = resolve(ctx, project)
         owned = previous is not None and previous.owns(plan.dest)
         if plan.dest is not None and not plan.dest_is_empty and not ctx.force_overwrite:
             force = f"{_command(ctx, '--only', project.source_path)} --force-overwrite"
@@ -908,6 +969,8 @@ def migrate_project(
         action = "overwrite existing" if plan.dest is not None else "create"
         if dry_run:
             resume = " (resuming gitbit's earlier, unfinished import)" if owned else ""
+            if previous is not None and previous.uploads:
+                resume = " (after waiting for gitbit's earlier import, which may still run)"
             return RepoResult(
                 name,
                 True,
@@ -918,8 +981,16 @@ def migrate_project(
         # Check (or create) the local directories before the servers do any work.
         for sub in ("exports", "reports", JOURNAL_DIR):
             ctx.subdir(sub)
-        journal = previous or Journal(name, project.source_path, project.target_path)
-        if not owned:
+        journal = previous or Journal(
+            name, project.source_path, project.target_path, source_url=urls[0], dest_url=urls[1]
+        )
+        if ctx.force_overwrite:
+            # --force-overwrite: export and import again, whatever was done.
+            if not owned:
+                journal.dest_precreated = plan.dest is not None
+            journal.restart()
+            journal.imported = {}
+        elif not owned:
             # The destination is not gitbit's import: start over (an export
             # archive of the unchanged source may still be re-used).
             journal.imported = {}
@@ -944,6 +1015,7 @@ def migrate_project(
             archive, scheduled_at = export_project(ctx, project, int(plan.source["id"]))
             check_export(archive, before, scheduled_at)
             journal.archive, journal.archive_sha256 = archive, _sha256(archive)
+            journal.archive_time = time.time()
             journal.complete("export")
             _save(ctx, journal)
         if start in ("export", "import"):

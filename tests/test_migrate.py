@@ -740,19 +740,6 @@ class TestAfterImport:
         with pytest.raises(MigrationError, match="disappeared"):
             migrate.snapshot(world.ctx, world.project)
 
-    def test_import_lands_under_different_id(self, world: World, caplog) -> None:
-        original = world.dst.import_project
-
-        def renumber(archive: str, **kw: Any) -> dict:
-            created = dict(original(archive, **kw))
-            created["id"] = 99999  # e.g. overwrite swapped projects
-            return created
-
-        world.dst.import_project = renumber  # type: ignore[method-assign]
-        caplog.set_level("INFO")
-        assert world.run().success
-        assert "Import finished as project ID" in caplog.text
-
     def test_import_finished_but_project_missing(self, world: World) -> None:
         original = world.dst.import_project
 
@@ -1436,3 +1423,197 @@ class TestReviewFollowUps:
     )
     def test_repo_confirmed_empty(self, attrs: dict, empty: bool) -> None:
         assert migrate._repo_confirmed_empty(attrs) is empty
+
+
+class TestInFlightUploads:
+    """Review: GitLab imports an overwrite into a new project at a temporary path
+    and swaps it in when done, so after an interrupt the target path still shows
+    the pre-created project; a rerun must wait for the same upload, never start
+    a second, concurrent import (fake_gitlab models the temporary path)."""
+
+    def _precreated(self, world: World) -> dict:
+        return world.dst.add_project("g/app", name="App", empty_repo=True)
+
+    def _interrupt_during_import(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        original = world.dst.import_status
+
+        def interrupted(pid: int) -> dict:
+            cancel.request(signal.SIGINT)
+            return {"import_status": "started"}
+
+        world.dst.import_status = interrupted  # type: ignore[method-assign]
+        result = world.run()
+        assert result.interrupted
+        cancel.reset()
+        world.dst.import_status = original  # type: ignore[method-assign]
+
+    def test_interrupt_during_import_then_retry_waits_for_the_same_upload(
+        self, world: World
+    ) -> None:
+        pre = self._precreated(world)
+        self._interrupt_during_import(world)
+        upload = world.dst.imports[0]
+        assert world.dst.project("g/app")["id"] == pre["id"]  # not swapped in yet
+        world.dst.import_statuses = [{"import_status": "started"}] * 2 + [
+            {"import_status": "finished"}
+        ]
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import"] and world.dst.imports == [upload]  # one upload
+        dest = world.dst.project("g/app")
+        assert dest["id"] != pre["id"] and dest["name"] == "App"
+        journal = json.loads(
+            (Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json").read_text()
+        )
+        assert journal["uploads"] == [] and str(dest["id"]) in journal["imported"]
+        assert journal["dest_precreated"] is True
+
+    def test_failed_upload_is_imported_again(self, world: World) -> None:
+        self._precreated(world)
+        self._interrupt_during_import(world)
+        world.dst.import_statuses = [
+            {"import_status": "failed", "import_error": "boom"},  # the earlier upload
+            {"import_status": "finished"},
+        ]
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"]
+
+    def test_vanished_upload_counts_as_gone(self, world: World, caplog) -> None:
+        self._precreated(world)
+        self._interrupt_during_import(world)
+        for pid in list(world.dst.pending_swaps):
+            del world.dst.projects[pid]  # someone deleted the temporary project
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"]
+        assert "no longer exists" in caplog.text
+
+    def test_upload_finishing_with_failed_relations_is_imported_again(self, world: World) -> None:
+        self._precreated(world)
+        self._interrupt_during_import(world)
+        bad = {"relation_name": "issues", "exception_class": "E", "exception_message": "x"}
+        world.dst.import_statuses = [
+            {"import_status": "finished", "failed_relations": [bad]},  # the status check
+            {"import_status": "finished", "failed_relations": [bad]},  # the wait
+            {"import_status": "finished"},
+        ]
+        assert world.run().success
+        assert world.dst.calls == ["import", "import"]
+
+    def test_dry_run_says_it_would_wait(self, world: World) -> None:
+        self._precreated(world)
+        self._interrupt_during_import(world)
+        result = world.run(dry_run=True)
+        assert result.success and "after waiting for gitbit's earlier import" in result.message
+
+    def test_import_finishing_as_another_project_fails(self, world: World) -> None:
+        original = world.dst.import_project
+
+        def renumber(archive: str, **kw: Any) -> dict:
+            created = dict(original(archive, **kw))
+            created["id"] = 99999  # the upload; the target path holds another project
+            return created
+
+        world.dst.import_project = renumber  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success
+        assert "which gitbit did not import" in result.message
+
+    def test_preflight_sees_a_running_upload_as_info(self, world: World, mocker: Any) -> None:
+        from gitbit.preflight import run_preflight
+
+        mocker.patch("gitbit.preflight.git_ops.ensure_git_version")
+        mocker.patch("gitbit.preflight.git_ops.lfs_available", return_value=True)
+        world.dst.import_statuses = [{"import_status": "started"}]
+        world.cfg.global_config.stage_timeout = 60
+        assert not world.run().success  # create path: the upload is at the target path
+        findings = run_preflight(world.ctx, world.cfg.projects)
+        assert any("may still be importing" in f.message for f in findings)
+        assert not any(f.level == "error" and "g/app" in f.message for f in findings)
+
+
+class TestForceOverwriteRestarts:
+    """Review: a completed import was never imported again, not even with
+    --force-overwrite, so a verify failure caused by the import was permanent."""
+
+    def test_verify_failure_hint_and_force_reimport(self, world: World) -> None:
+        original = world.dst.import_project
+
+        def drop_label(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.dst.data[created["id"]]["labels"] = []  # GitLab lost a label
+            return created
+
+        world.dst.import_project = drop_label  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "verification failed" in result.message
+        assert "gitbit migrate -c migrate.json --only g/app --force-overwrite" in result.message
+        world.dst.import_project = original  # type: ignore[method-assign]
+        world.ctx.force_overwrite = True
+        result = world.run()
+        assert result.success, result.message
+        assert world.src.calls.count("schedule") == 2  # exported again
+        assert world.dst.calls == ["import", "import"]
+
+    def test_force_after_success_migrates_again(self, world: World) -> None:
+        assert world.run().success
+        world.ctx.force_overwrite = True
+        assert world.run().success
+        assert world.dst.calls == ["import", "import"]
+        assert world.src.calls.count("download") == 2
+
+
+class TestJournalScope:
+    def _path(self, world: World) -> Path:
+        return Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("source_url", "https://other-old.example.com"),
+            ("dest_url", "https://other-new.example.com"),
+            ("source_path", "g/other"),
+            ("target_path", "h/app"),
+        ],
+    )
+    def test_journal_of_another_migration_is_refused(
+        self, world: World, key: str, value: str
+    ) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        data = json.loads(self._path(world).read_text())
+        assert data["source_url"] == SRC_URL and data["dest_url"] == DST_URL
+        data[key] = value
+        self._path(world).write_text(json.dumps(data))
+        result = world.run()
+        assert not result.success and "belongs to another migration" in result.message
+        assert key in result.message and "move it away" in result.message
+
+    def test_name_comes_from_the_file(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        data = json.loads(self._path(world).read_text())
+        data["name"] = "../../evil"
+        self._path(world).write_text(json.dumps(data))
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, True, "ok")
+        assert world.run().success
+        assert json.loads(self._path(world).read_text())["name"] == "g__app"
+        assert not (Path(world.cfg.global_config.work_dir).parent / "evil.json").exists()
+
+    def test_old_archive_is_exported_again(self, world: World) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        assert not world.run().success
+        data = json.loads(self._path(world).read_text())
+        data["archive_time"] -= world.cfg.global_config.max_archive_age + 1
+        self._path(world).write_text(json.dumps(data))
+        world.dst.import_statuses = [
+            {"import_status": "failed", "import_error": "boom"},
+            {"import_status": "finished"},
+        ]
+        assert world.run().success
+        assert world.src.calls.count("download") == 2

@@ -39,6 +39,9 @@ class TestLoad:
             {"version": 1, "name": "p"},  # required fields missing
             {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "stages": "x"},
             {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "imported": []},
+            {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "uploads": "1"},
+            {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "uploads": ["1"]},
+            {"version": 1, "name": "p", "source_path": "a", "target_path": "a", "uploads": [True]},
         ],
     )
     def test_wrong_shape_is_ignored(self, tmp_path: Path, data: object, caplog) -> None:
@@ -63,7 +66,9 @@ class TestOwnership:
         assert not journal.owns({"id": 8, "created_at": "2026-01-01T00:00:00Z"})
         assert not journal.owns(None)
         journal.record_import({"id": 9})  # a server that sends no created_at
-        assert journal.owns({"id": 9, "created_at": "anything"})
+        assert not journal.owns({"id": 9, "created_at": "anything"})  # both must match
+        journal.record_import({"id": 10, "created_at": "t"})
+        assert not journal.owns({"id": 10})
 
     def test_error_text_is_cleaned_when_saved(self, tmp_path: Path) -> None:
         from gitbit.redact import register_secret

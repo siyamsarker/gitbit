@@ -440,6 +440,13 @@ def _existing_data_finding(
     unfinished import: migrate resumes it. Otherwise an error.
     """
     journal = load_journal(ctx.work_dir, project.name)
+    if journal is not None and plan.dest is not None and int(plan.dest["id"]) in journal.uploads:
+        return Finding(
+            "info",
+            project.name,
+            f"{project.target_path} may still be importing gitbit's earlier upload; migrate "
+            "waits for it",
+        )
     if journal is not None and journal.owns(plan.dest):
         if journal.status != "succeeded":
             return Finding(
