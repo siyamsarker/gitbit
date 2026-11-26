@@ -33,6 +33,8 @@ class FakeGitLab:
         self.import_statuses: list[dict[str, Any]] = [{"import_status": "finished"}]
         self.imports: list[dict[str, Any]] = []
         self.calls: list[str] = []
+        self.searches: list[str] = []  # namespace_projects() searches (read-only)
+        self.pending_swaps: dict[int, str] = {}  # overwrite imports: project id -> target
         self._next_id = 100
 
     # -- helpers for tests ---------------------------------------------------
@@ -49,6 +51,7 @@ class FakeGitLab:
             "archived": False,
             "empty_repo": False,
             "last_activity_at": "2026-10-01T00:00:00Z",
+            "created_at": f"2026-11-25T00:{self._next_id // 60:02d}:{self._next_id % 60:02d}Z",
             "statistics": {"lfs_objects_size": 0, "storage_size": 1000},
         }
         project.update(attrs)
@@ -96,7 +99,20 @@ class FakeGitLab:
         return dict(p) if p else None
 
     def namespace(self, path: str) -> Optional[dict[str, Any]]:
-        return {"full_path": path} if path in self.namespaces else None
+        if path not in self.namespaces:
+            return None
+        return {"id": sorted(self.namespaces).index(path) + 1, "kind": "group", "full_path": path}
+
+    def namespace_projects(self, namespace: dict[str, Any], search: str) -> list[dict[str, Any]]:
+        """Projects directly in a namespace whose name contains `search` (GitLab:
+        case-insensitive substring search)."""
+        self.searches.append(search)
+        return [
+            dict(p)
+            for p in self.projects.values()
+            if p["path_with_namespace"].rsplit("/", 1)[0] == namespace["full_path"]
+            and search.lower() in str(p["name"]).lower()
+        ]
 
     def get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         items = self._resource(path)
@@ -137,16 +153,60 @@ class FakeGitLab:
         return 7
 
     def import_project(self, archive: str, **kwargs: Any) -> dict[str, Any]:
+        """POST /projects/import as GitLab 19.1 / 19.6 answered it in the lab.
+
+        A project's name must be unique in its namespace ("Project namespace
+        name has already been taken", HTTP 400) — also when overwriting the
+        project that has that name. With overwrite and no name (or another
+        name) the pre-existing project's name is kept. Without a name, a new
+        project is named after its path.
+        """
         self.calls.append("import")
         self.imports.append(dict(kwargs, archive=archive))
-        path = f"{kwargs['namespace']}/{kwargs['path']}"
-        existing = self._find(path)
+        namespace, path = kwargs["namespace"], kwargs["path"]
+        full_path = f"{namespace}/{path}"
+        name = kwargs.get("name")
+        existing = self._find(full_path)
+        if existing and not kwargs.get("overwrite"):
+            raise GitLabAPIError(
+                "POST /projects/import returned HTTP 400: "
+                '{"message":"Path has already been taken"}',
+                status=400,
+            )
+        if name is not None and any(
+            p["path_with_namespace"].rsplit("/", 1)[0] == namespace and p["name"] == name
+            for p in self.projects.values()
+        ):
+            raise GitLabAPIError(
+                "POST /projects/import returned HTTP 400: "
+                '{"message":"Project namespace name has already been taken"}',
+                status=400,
+            )
         if existing:
-            del self.projects[existing["id"]]
-        return self.add_project(path, name=kwargs["name"])
+            # GitLab imports an overwrite into a new project at a temporary
+            # path and swaps it in (keeping the upload's ID and the existing
+            # name) when the import finishes; until then the target path still
+            # shows the existing project.
+            temporary = f"{full_path}-{self._next_id + 1:x}tmp"
+            created = self.add_project(temporary, name=existing["name"])
+            self.pending_swaps[created["id"]] = full_path
+            return created
+        return self.add_project(full_path, name=name if name is not None else path)
+
+    def finish_import(self, project_id: int) -> None:
+        """Swap a finished overwrite import in at its target path."""
+        target = self.pending_swaps.pop(project_id, None)
+        if target is None or project_id not in self.projects:
+            return
+        old = self._find(target)
+        if old is not None and old["id"] != project_id:
+            del self.projects[old["id"]]
+        self.projects[project_id]["path_with_namespace"] = target
 
     def import_status(self, project_id: int) -> dict[str, Any]:
         status = self.import_statuses[0]
         if len(self.import_statuses) > 1:
             self.import_statuses.pop(0)
+        if status.get("import_status") == "finished":
+            self.finish_import(project_id)
         return dict(status)

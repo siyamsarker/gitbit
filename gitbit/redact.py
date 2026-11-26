@@ -22,7 +22,7 @@ is passed through clean() first.
                             left to show that a secret was there,
                             ' [secret redacted]' is appended.
   truncate(text)          — keep only the head and tail of cleaned text
-                            longer than MAX_UNTRUSTED_TEXT (64 KiB), where
+                            longer than MAX_UNTRUSTED_TEXT (65,536 characters), where
                             git or server output enters a message.
   RedactingFilter         — logging.Filter that applies clean() to every
                             record a handler emits, including its arguments
@@ -102,8 +102,8 @@ _MIN_FRAGMENT_LEN = 8
 _MASK = "***"
 
 # Longest untrusted text (git stderr, GitLab import errors) kept for a message:
-# truncate() keeps the first and last half of it. GitLab error bodies are cut
-# to 500 characters where they are read (gitlab_api).
+# truncate() keeps the first and last half of it. GitLab error bodies are
+# cleaned, then truncate()d to 500 characters where they are read (gitlab_api).
 MAX_UNTRUSTED_TEXT = 64 * 1024
 
 # Appended by clean() when it masked a secret but none of its '***' is left
@@ -297,14 +297,22 @@ def _interleaved_spans(
     forward = secret.forward
     spans: list[tuple[int, int]] = []
     state = 0
+    # Where the current run of non-zero states began: every partial match
+    # alive now (and so every match completed now) started at or after it.
+    # _span_start() uses it as a lower bound when it stops scanning early.
+    epoch = 0
     for index, (start, end, removed) in enumerate(tokens):
         if removed:
+            if not state:
+                epoch = start
             state |= 1  # a match may start anywhere in a removed token
             for char in text[start:end]:
                 state |= (state << 1) & forward.get(char, 0)
             state &= ~1
             if state & done:
-                spans.append((_span_start(text, tokens, index, end, secret, spans), end))
+                spans.append(
+                    (_span_start(text, tokens, index, end, secret, spans, epoch=epoch), end)
+                )
                 state &= ~done
         else:
             pos = start
@@ -312,11 +320,22 @@ def _interleaved_spans(
                 state = (state << 1) & forward.get(text[pos], 0)
                 pos += 1
                 if state & done:
-                    spans.append((_span_start(text, tokens, index, pos, secret, spans), pos))
+                    spans.append(
+                        (_span_start(text, tokens, index, pos, secret, spans, epoch=epoch), pos)
+                    )
                     state &= ~done
+            # A match may start inside this run with one of value's proper
+            # prefixes. One no longer than the run can end it, so at most
+            # end - start candidates are checked (ascending): the work is
+            # bounded by the run's length, not by the secret's.
+            alive = bool(state)
             for count in secret.prefix_ends.get(text[end - 1], ()):
-                if text.endswith(value[:count], start, end):  # a match may start here
+                if count > end - start:
+                    break
+                if text.endswith(value[:count], start, end):
                     state |= 1 << count
+                    if not alive:
+                        epoch = end - count  # the longest prefix starts first
     return spans
 
 
@@ -327,15 +346,27 @@ def _span_start(
     end: int,
     secret: _Secret,
     spans: list[tuple[int, int]],
+    *,
+    epoch: int,
 ) -> int:
     """Where the latest match ending at `end` (in tokens[index]) begins.
 
     The automaton of _interleaved_spans() run backwards from `end`. A match
     that begins in a removed token begins at that token's start; one that
     begins at the start of a token takes the removed tokens before it too.
-    Once the scan reaches the previous span's end, the two spans overlap and
-    are merged, so the previous span's start is returned: no character is
-    scanned backwards twice.
+
+    The scan never goes below the previous span's end (`limit`): no
+    character is scanned backwards twice, so overlapping matches of a
+    periodic secret ('aaaa…') cost O(N), not O(N * L). A match not complete
+    by then starts before `limit` and overlaps the previous span; its own
+    start is not known, so the earlier of the previous span's start and
+    `epoch` (with the removed tokens before it) is returned. `epoch` is
+    where the forward scan's current run of non-zero states began: the
+    partial match that became this match was alive ever since it started,
+    so it started at or after `epoch`. The returned start is therefore
+    never after the match's own start, whatever the previous span is; the
+    span may only grow to the left over text that kept a partial match of
+    the secret alive.
     """
     done = 1 << len(secret.value)
     backward = secret.backward
@@ -345,25 +376,66 @@ def _span_start(
     while True:
         start, _, removed = tokens[index]
         if stop <= limit:
-            return spans[-1][0]
+            return _earlier(spans[-1][0], tokens, epoch)
         if removed:
             for char in reversed(text[start:stop]):
                 state |= (state << 1) & backward.get(char, 0)
             found = start if state & done else -1
         else:
+            floor = max(start, limit)  # never below the previous span's end
             pos = stop
-            while not state & done and pos > start:
+            while not state & done and pos > floor:
                 pos -= 1
                 state = (state << 1) & backward.get(text[pos], 0)
+            if not state & done and floor > start:
+                return _earlier(spans[-1][0], tokens, epoch)
             found = pos if state & done else -1
         if found == start:
-            while index > 0 and tokens[index - 1][2] and tokens[index - 1][1] > limit:
+            # Take the removed tokens before it, except those inside the
+            # previous span (already covered: the spans are merged).
+            first = spans[-1][0] if spans else -1
+            while index > 0 and tokens[index - 1][2]:
+                if tokens[index - 1][1] <= limit and tokens[index - 1][0] >= first:
+                    break
                 index -= 1
             return tokens[index][0]
         if found >= 0:
             return found
         index -= 1
         stop = tokens[index][1]
+
+
+def _earlier(previous: int, tokens: list[tuple[int, int, bool]], epoch: int) -> int:
+    """The start for a match that overlaps the previous span (see _span_start()).
+
+    The match starts at or after `epoch`. If the previous span starts at or
+    before `epoch`, its start covers the match. Otherwise the match may begin
+    before it: `epoch`, with the removed tokens right before it. That walk
+    back happens at most once per epoch (the span returned then starts at or
+    before it), and the removed tokens before different epochs are disjoint,
+    so it stays O(N) in all.
+    """
+    return previous if previous <= epoch else _token_start(tokens, epoch)
+
+
+def _token_start(tokens: list[tuple[int, int, bool]], pos: int) -> int:
+    """pos, or if pos begins a token, the start of the removed tokens right before it.
+
+    A match that begins at the start of a token takes the removed tokens
+    before it (see _span_start()). Binary search: O(log N).
+    """
+    low, high = 0, len(tokens)
+    while low < high:  # first token starting at or after pos
+        mid = (low + high) // 2
+        if tokens[mid][0] < pos:
+            low = mid + 1
+        else:
+            high = mid
+    if low == len(tokens) or tokens[low][0] != pos:
+        return pos
+    while low > 0 and tokens[low - 1][2]:
+        low -= 1
+    return tokens[low][0]
 
 
 def _mask_spans(text: str, spans: list[tuple[int, int]]) -> tuple[str, int]:

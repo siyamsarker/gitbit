@@ -12,6 +12,13 @@ Only the endpoints the migration needs are implemented. Every request:
     bundle may replace the trust store but cannot disable verification);
     proxy variables keep working because trust_env stays enabled,
   - follows redirects itself (see "Redirects" below),
+  - fails at once on a TLS error (e.g. an untrusted certificate: retrying
+    cannot help), naming the server and the ca_bundle setting,
+  - never puts a request URL into a message or log line: requests' and
+    urllib3's exception texts embed it, and on a redirect hop to object
+    storage it carries a signed query string clean() cannot recognise; a
+    network error is reported as its class, the OS reason and the origin
+    (scheme://host:port) of the hop that failed (_network_reason),
   - retries idempotent requests (GET) on connection errors, HTTP 429 and
     HTTP 5xx with exponential backoff, honouring Retry-After (seconds or an
     HTTP-date) up to _MAX_RETRY_AFTER seconds; a server asking for a longer
@@ -20,7 +27,10 @@ Only the endpoints the migration needs are implemented. Every request:
     guarantees the request was not processed,
   - raises GitLabAPIError with a message passed through redact.clean():
     terminal control sequences in server text (an error body) are removed
-    and secrets masked, so neither reaches the console or the log.
+    and secrets masked, so neither reaches the console or the log. An error
+    body is read only up to 1 MiB (requests are streamed, so the rest never
+    arrives), cleaned whole, then cut to its first and last 250 characters
+    (redact.truncate) — never cut before it is cleaned.
 
 Large files are streamed in both directions: export archives are written to
 disk in chunks, and imports are uploaded with a streaming multipart encoder,
@@ -84,9 +94,10 @@ import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from urllib3.util import parse_url
 
+from . import cancel
 from .exceptions import GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file
-from .redact import clean, register_secret
+from .redact import clean, register_secret, truncate
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +110,12 @@ _VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+# Characters of an HTTP error body kept in a GitLabAPIError (head and tail).
+_ERROR_BODY_LIMIT = 500
+# Bytes of an HTTP error body read at most: a server can send any amount, and
+# redact.clean() is linear-time (1 MiB in well under a second).
+_ERROR_BODY_READ = 1024 * 1024
+_ERROR_BODY_CHUNK = 16 * 1024
 
 # (scheme, host, port) — two URLs with the same origin talk to the same server.
 _Origin = tuple[str, str, int]
@@ -153,7 +170,8 @@ def _redirect_target(current_url: str, location: str) -> tuple[str, _Origin]:
         prepared = _prepared(urljoin(current_url, location))
         return prepared, _origin(prepared)
     except (ValueError, requests.RequestException) as e:
-        raise GitLabAPIError(f"invalid redirect location: {e}") from e
+        # The parser's message quotes the URL (it may carry a signed query).
+        raise GitLabAPIError(f"invalid redirect location ({type(e).__name__})") from e
 
 
 def _resolve(host: str) -> list[str]:
@@ -205,6 +223,72 @@ def _required(resp: Optional[requests.Response], label: str) -> requests.Respons
     return resp
 
 
+class _CancellableReader:
+    """A binary file whose read() stops the upload at Ctrl-C / SIGTERM (cancel.py).
+
+    The interruption surfaces from inside requests as OperationCancelled, so
+    an archive upload stops at the next chunk instead of running to the end.
+    """
+
+    def __init__(self, fh: Any) -> None:
+        self._fh = fh
+
+    def read(self, size: int = -1) -> bytes:
+        cancel.check("during the archive upload")
+        return bytes(self._fh.read(size))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fh, name)
+
+
+def _error_text(resp: requests.Response) -> str:
+    """The first _ERROR_BODY_READ bytes of a streamed error response, decoded.
+
+    The rest is never read; the connection is closed. Undecodable bytes (or
+    an unknown charset) are replaced, never raised; a body that breaks off
+    yields what arrived.
+    """
+    data = bytearray()
+    try:
+        for chunk in resp.iter_content(chunk_size=_ERROR_BODY_CHUNK):
+            data += chunk
+            if len(data) >= _ERROR_BODY_READ:
+                break
+    except requests.RequestException:
+        pass  # show what arrived
+    finally:
+        resp.close()
+    raw = bytes(data[:_ERROR_BODY_READ])
+    try:
+        return raw.decode(resp.encoding or "utf-8", errors="replace")
+    except LookupError:  # the server named a charset Python does not know
+        return raw.decode("utf-8", errors="replace")
+
+
+def _network_reason(error: BaseException) -> str:
+    """'<exception class>' or '<class>: <OS reason>' for a network or I/O error.
+
+    Never str(error): requests and urllib3 put the full request URL into
+    their messages, and on a redirect hop to object storage it carries a
+    signed query string (X-Amz-Signature=...) that clean() cannot recognise.
+    Only the operating system's reason (strerror, e.g. 'Connection
+    refused') found in the exception's causes is added.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [error]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.strerror:
+            return f"{type(error).__name__}: {current.strerror}"
+        reason = getattr(current, "reason", None)
+        causes = [reason, current.__cause__, current.__context__, *current.args]
+        stack.extend(c for c in causes if isinstance(c, BaseException))
+    return type(error).__name__
+
+
 def _origin_str(origin: _Origin) -> str:
     """Format an origin for messages (never the full URL: it may carry a signature)."""
     return f"{origin[0]}://{origin[1]}:{origin[2]}"
@@ -250,6 +334,7 @@ class GitLabClient:
                    origin (case-insensitive exact match), e.g. object storage.
         resolver:  Returns the addresses of a hostname; used to refuse
                    redirects to loopback/link-local hosts (tests inject one).
+        max_pages: Most pages one paginate() call requests (100 items each).
     """
 
     def __init__(
@@ -264,8 +349,10 @@ class GitLabClient:
         clock: Callable[[], float] = time.time,
         allowed_redirect_hosts: Iterable[str] = (),
         resolver: Callable[[str], list[str]] = _resolve,
+        max_pages: int = 10000,
     ) -> None:
         register_secret(token)
+        self._max_pages = max_pages
         self.base_url = base_url.rstrip("/")
         self.api = f"{self.base_url}/api/v4"
         try:
@@ -312,6 +399,9 @@ class GitLabClient:
             if body_factory is not None:
                 data, headers = body_factory()
             try:
+                # Always streamed, so an error body is never read whole (see
+                # _error_text); a successful body is read here unless the
+                # caller streams it, so read errors are retried as before.
                 resp = self._send(
                     method,
                     url,
@@ -319,23 +409,44 @@ class GitLabClient:
                     params=params,
                     data=data,
                     headers=headers,
-                    stream=stream,
+                    stream=True,
                     body_factory=body_factory,
                 )
+                if resp.status_code in ok and not stream:
+                    try:
+                        resp.content  # noqa: B018 # read the body now
+                    except requests.RequestException as e:
+                        e.gitbit_origin = _origin(resp.url or url)  # type: ignore[attr-defined]
+                        raise
+            except requests.exceptions.SSLError as e:
+                # A certificate the trust store rejects is rejected again on every
+                # attempt: fail at once (retrying cost about a minute). The hop
+                # that failed is named by its origin only (see _network_reason).
+                where = _origin_str(getattr(e, "gitbit_origin", self._origin))
+                raise GitLabAPIError(
+                    f"{method} {path}: TLS certificate verification failed "
+                    f"({type(e).__name__}) for {where}. If this server's certificate is "
+                    'issued by a private or self-signed CA, set "ca_bundle" for this server '
+                    "in the config to a PEM file containing that CA"
+                ) from e
             except requests.RequestException as e:
+                where = _origin_str(getattr(e, "gitbit_origin", self._origin))
+                reason = f"{method} {path}: {_network_reason(e)} ({where})"
                 if idempotent and attempt < _MAX_ATTEMPTS:
-                    self._backoff(attempt, None, f"{method} {path}: {e}")
+                    self._backoff(attempt, None, reason)
                     continue
-                raise GitLabAPIError(clean(f"{method} {path} failed: {e}")) from e
+                raise GitLabAPIError(f"{reason}: request failed") from e
 
             if resp.status_code in ok:
                 return resp
             if resp.status_code == 404 and allow_404:
+                resp.close()
                 return None
             retryable = resp.status_code == 429 or (
                 idempotent and resp.status_code in _RETRY_STATUSES
             )
             if retryable and attempt < _MAX_ATTEMPTS:
+                resp.close()
                 self._backoff(
                     attempt,
                     resp.headers.get("Retry-After"),
@@ -343,8 +454,11 @@ class GitLabClient:
                     status=resp.status_code,
                 )
                 continue
-            # The body is server text: secrets masked, terminal control removed.
-            body = clean(resp.text[:500])
+            # The body is server text: at most _ERROR_BODY_READ bytes are read,
+            # secrets masked and terminal control removed from all of that, and
+            # only then cut (cutting first could split a secret into pieces
+            # clean() no longer recognises).
+            body = truncate(clean(_error_text(resp)), _ERROR_BODY_LIMIT)
             raise GitLabAPIError(
                 f"{method} {path} returned HTTP {resp.status_code}: {body}",
                 status=resp.status_code,
@@ -407,13 +521,17 @@ class GitLabClient:
                     verify=self._verify,
                     allow_redirects=False,
                 )
-            except requests.RequestException:
-                raise  # network errors: retried by the caller
+            except requests.RequestException as e:
+                # Network errors are retried by the caller, which names the hop
+                # that failed by this origin (never its URL: see _network_reason).
+                e.gitbit_origin = current  # type: ignore[attr-defined]
+                raise
             except ValueError as e:
                 # Even with allow_redirects=False, Session.send pre-parses the
                 # next redirect with urllib, which raises on e.g. 'http://[x]/'.
+                # Its message quotes the URL, so only the class is shown.
                 raise GitLabAPIError(
-                    clean(f"{label}: invalid redirect location or URL: {e}")
+                    f"{label}: invalid redirect location or URL ({type(e).__name__})"
                 ) from e
             location = resp.headers.get("Location")
             if resp.status_code not in _REDIRECT_STATUSES or not location:
@@ -570,16 +688,55 @@ class GitLabClient:
         return None if resp is None else resp.json()
 
     def paginate(self, path: str, params: Optional[dict[str, Any]] = None) -> Iterator[Any]:
-        """Yield every item of a paginated list endpoint (offset pagination)."""
+        """Yield every item of a paginated list endpoint (offset pagination).
+
+        Fail-closed whatever the server sends: only a page without an
+        X-Next-Page header ends the list. An empty page that announces more,
+        an X-Next-Page that does not move forward or is not a plain number of
+        at most 9 digits, a body that is not a list, more than max_pages
+        pages, or — when the list was read to its end — a count that
+        disagrees with X-Total all raise GitLabAPIError (not retried; the
+        message names the endpoint path, never a URL or query). A truncated
+        list can therefore never make a comparison pass.
+        """
         query = dict(params or {}, per_page=100, page=1)
-        while True:
+        listed = 0
+        total: Optional[int] = None
+        for _ in range(self._max_pages):
+            page = query["page"]
             resp = self._request("GET", path, params=query)
             resp = _required(resp, f"GET {path}")
-            yield from resp.json()
-            next_page = resp.headers.get("X-Next-Page", "")
-            if not next_page:
+            items = resp.json()
+            if not isinstance(items, list):
+                raise GitLabAPIError(f"GET {path}: the response is not a list")
+            header = resp.headers.get("X-Next-Page", "")
+            if header and not (header.isascii() and header.isdigit() and len(header) <= 9):
+                raise GitLabAPIError(f"GET {path}: invalid X-Next-Page header on page {page}")
+            reported = resp.headers.get("X-Total", "")
+            if reported.isascii() and reported.isdigit() and len(reported) <= 12:
+                total = int(reported)
+            if not items and header:
+                raise GitLabAPIError(
+                    f"GET {path}: empty page {page} although X-Next-Page announces page {header}"
+                )
+            listed += len(items)
+            yield from items
+            if not header:
+                if total is not None and listed != total:
+                    raise GitLabAPIError(
+                        f"GET {path}: {listed} items listed but X-Total says {total}; the "
+                        "list changed or was cut short — run it again"
+                    )
                 return
-            query["page"] = int(next_page)
+            if int(header) <= page:
+                raise GitLabAPIError(
+                    f"GET {path}: X-Next-Page {header} does not move forward from page {page}"
+                )
+            query["page"] = int(header)
+        raise GitLabAPIError(
+            f"GET {path}: more than {self._max_pages} pages (api_max_pages); refusing to "
+            "page on — raise api_max_pages in migrate.json if the list is really that long"
+        )
 
     def count(self, path: str, params: Optional[dict[str, Any]] = None) -> Optional[int]:
         """Return the number of items of a list endpoint, or None if it does not exist.
@@ -641,6 +798,20 @@ class GitLabClient:
         """Return a namespace (group or user) by full path, or None."""
         found = self.get_or_none(f"/namespaces/{self._id(path)}")
         return None if found is None else dict(found)
+
+    def namespace_projects(self, namespace: dict[str, Any], search: str) -> list[dict[str, Any]]:
+        """Projects directly in a namespace (from namespace()) matching `search`.
+
+        GitLab's search is a case-insensitive substring match on the name and
+        path; callers compare names themselves. A group's subgroups and
+        projects shared with it are left out; a user namespace lists the
+        user's own projects.
+        """
+        params = {"search": search, "simple": "true"}
+        if namespace.get("kind") == "user":
+            return list(self.paginate(f"/users/{self._id(namespace['path'])}/projects", params))
+        params.update(include_subgroups="false", with_shared="false")
+        return list(self.paginate(f"/groups/{self._id(namespace['id'])}/projects", params))
 
     # ------------------------------------------------------------------
     # Export
@@ -708,10 +879,14 @@ class GitLabClient:
             try:
                 with fh:
                     for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK):
+                        cancel.check("during the export download")
                         fh.write(chunk)
                         written += len(chunk)
             except (OSError, requests.RequestException) as e:
-                raise GitLabAPIError(clean(f"Export download failed: {e}")) from e
+                where = _origin_str(_origin(resp.url or self.api))
+                raise GitLabAPIError(
+                    f"Export download failed ({where}): {_network_reason(e)}"
+                ) from e
             finally:
                 resp.close()
             if expected.isdigit() and int(expected) != written:
@@ -736,7 +911,7 @@ class GitLabClient:
         *,
         namespace: str,
         path: str,
-        name: str,
+        name: Optional[str],
         overwrite: bool,
         server_version: Version,
     ) -> dict[str, Any]:
@@ -744,22 +919,25 @@ class GitLabClient:
 
         GitLab 18.7 introduced 'namespace_path' and deprecated 'namespace';
         the parameter matching the destination version is used.
+
+        `name` None sends no name. Overwriting an existing project must not
+        send one: GitLab (seen on 19.1 and 19.6) refuses an overwrite whose
+        name is the existing project's own with HTTP 400 "Project namespace
+        name has already been taken", and keeps the existing project's name
+        whatever other name is sent.
         """
         ns_field = "namespace_path" if server_version >= Version(18, 7) else "namespace"
         opened: list[Any] = []
 
         def body() -> tuple[Any, dict[str, str]]:
-            fh = open(archive, "rb")
+            fh = _CancellableReader(open(archive, "rb"))
             opened.append(fh)
-            encoder = MultipartEncoder(
-                fields={
-                    ns_field: namespace,
-                    "path": path,
-                    "name": name,
-                    "overwrite": "true" if overwrite else "false",
-                    "file": (os.path.basename(archive), fh, "application/gzip"),
-                }
-            )
+            fields: dict[str, Any] = {ns_field: namespace, "path": path}
+            if name is not None:
+                fields["name"] = name
+            fields["overwrite"] = "true" if overwrite else "false"
+            fields["file"] = (os.path.basename(archive), fh, "application/gzip")
+            encoder = MultipartEncoder(fields=fields)
             return encoder, {"Content-Type": encoder.content_type}
 
         try:
@@ -776,7 +954,11 @@ class GitLabClient:
 
 
 def client_for(
-    server: Any, *, timeout: int = 600, sleep: Callable[[float], None] = time.sleep
+    server: Any,
+    *,
+    timeout: int = 600,
+    sleep: Callable[[float], None] = time.sleep,
+    max_pages: int = 10000,
 ) -> GitLabClient:
     """Build a GitLabClient from a GitLabServerConfig, reading its token.
 
@@ -793,4 +975,5 @@ def client_for(
         timeout=timeout,
         sleep=sleep,
         allowed_redirect_hosts=server.allowed_redirect_hosts,
+        max_pages=max_pages,
     )

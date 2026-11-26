@@ -8,9 +8,16 @@ and reliability invariants that must hold for every git operation.
 Security guarantees
 -------------------
   shell=False always
-      Every subprocess.run() call receives a list of arguments, never a string
-      with shell=True. This prevents shell injection attacks even if a URL or
+      Every git child receives a list of arguments, never a string with
+      shell=True. This prevents shell injection attacks even if a URL or
       path contains shell metacharacters.
+
+  Interruptible, no orphans
+      Every git child runs in its own session (_execute via cancel.spawn), so
+      Ctrl-C / SIGTERM is handled by gitbit (cancel.py): the child's whole
+      process group gets SIGTERM, then SIGKILL after a grace period, and the
+      command raises OperationCancelled (never retried). A timeout kills the
+      whole group too.
 
   No credentials in URLs
       Tokens are supplied through an env-scoped credential helper (auth.py),
@@ -53,8 +60,10 @@ Reliability guarantees
 
   Fast-fail for errors that never succeed on retry
       AuthError (bad credentials), RemoteRejectedError (protected branch,
-      declined hook, hidden ref) and PrerequisiteError (git/git-lfs missing)
-      are siblings of GitOperationError, so the retry decorator ignores them.
+      declined hook, hidden ref), RemoteNotFoundError (git or GitLab
+      confirms the repository does not exist: see _NOT_FOUND_RE) and
+      PrerequisiteError (git/git-lfs missing) are siblings of
+      GitOperationError, so the retry decorator ignores them.
 
   Atomic clones
       clone_mirror() builds the mirror in '<mirrors>/.partial/<name>' and
@@ -141,6 +150,7 @@ import os
 import re
 import shutil
 import subprocess  # nosec B404 # gitbit drives git and git-lfs; see _run_command()
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
@@ -154,6 +164,7 @@ from tenacity import (
     wait_random,
 )
 
+from . import cancel
 from .auth import add_git_config, forced_git_config, redirect_policy
 from .config import DEFAULT_EXCLUDED_REFS
 from .exceptions import (
@@ -161,7 +172,9 @@ from .exceptions import (
     DiskSpaceError,
     GitOperationError,
     GitUrlRewriteError,
+    OperationCancelled,
     PrerequisiteError,
+    RemoteNotFoundError,
     RemoteRejectedError,
     TLSTrustOverrideError,
     TLSVerificationDisabledError,
@@ -223,6 +236,28 @@ _AUTH_FAILURE_PATTERNS = (
 # git's answer when the protocol allowlist (auth._allow_protocols) refuses a
 # transport: "fatal: transport 'ext' not allowed". Never retried.
 _TRANSPORT_REFUSED_RE = re.compile(r"transport '[^']*' not allowed")
+
+# Lines (lowercased) that confirm the remote repository does not exist. The
+# same on every attempt, so RemoteNotFoundError is raised and never retried.
+# Anchored to whole fatal:/remote: lines, exactly as git and GitLab print them:
+#   remote: A repository for this project does not exist yet.  (GitLab: a
+#       project without commits; seen in the lab)
+#   fatal: repository '<url>/' not found  (git's http transport on HTTP 404,
+#       e.g. a GitLab wiki without pages; gitbit always sends credentials, so
+#       GitLab answers 401, not 404, when they are refused)
+#   fatal: '<path>' does not appear to be a git repository  (git on a local
+#       path or a plain ssh server)
+# NOT confirmed (stays a GitOperationError): GitLab's "The project you were
+# looking for could not be found or you don't have permission to view it." -
+# it is also the answer when the token may not read the project - so any
+# stderr containing it is never a not-found, whatever else it says.
+_NOT_FOUND_RE = re.compile(
+    r"^(?:remote: a repository for this project does not exist yet\.?"
+    r"|fatal: repository '[^'\n]*' not found"
+    r"|fatal: '[^'\n]*' does not appear to be a git repository)\s*$",
+    re.MULTILINE,
+)
+_NOT_FOUND_AMBIGUOUS = "could not be found or you don't have permission"
 
 # Lowercase substrings that mean the remote received the push and refused it.
 # Retrying cannot change the outcome, so these fail immediately.
@@ -291,6 +326,73 @@ def _stderr_text(result: subprocess.CompletedProcess[str]) -> str:
     return truncate(clean(result.stderr.strip()))
 
 
+def _execute(
+    cmd: list[str],
+    *,
+    cwd: str | None,
+    env: dict[str, str] | None,
+    stdin: int,
+    capture_output: bool,
+    text: bool,
+    errors: str,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run() for git, with the child in its own session (cancel.spawn).
+
+    Same arguments and result as subprocess.run(). The child (and every
+    process it starts: git-remote-https, ssh, upload-pack, git-lfs, ...) is a
+    process group of its own, so cancel.request() can stop the whole group
+    on Ctrl-C / SIGTERM, and a timeout or any exception here kills the whole
+    group, not only git itself.
+
+    Raises:
+        OperationCancelled:        An interruption was requested before the start.
+        subprocess.TimeoutExpired: The command ran longer than `timeout`.
+        FileNotFoundError:         The executable does not exist.
+    """
+    # Output goes to unlinked temporary files, not pipes: git is then waited
+    # for without being reaped (cancel.wait_exit), so its process group can
+    # still be killed safely before reap() — and no pipe can fill up.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        process = cancel.spawn(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            stdout=out if capture_output else None,
+            stderr=err if capture_output else None,
+        )
+        try:
+            if cancel.requested():  # requested while it was starting
+                cancel.kill_group(process)
+            try:
+                exited = cancel.wait_exit(process, timeout)
+            except BaseException:  # KeyboardInterrupt (no handlers installed), ...
+                cancel.kill_group(process)
+                cancel.reap(process)
+                raise
+            if not exited or cancel.requested():
+                # Timed out, or interrupted: kill the whole group — also a
+                # grandchild that ignores SIGTERM — while git is un-reaped.
+                cancel.kill_group(process)
+            cancel.reap(process)
+        finally:
+            cancel.release(process)
+        if not exited:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        stdout, stderr = (_decoded(f, text, errors) if capture_output else None for f in (out, err))
+    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
+def _decoded(fh: Any, text: bool, errors: str) -> Any:
+    """A captured output file's content: bytes, or text with universal newlines."""
+    fh.seek(0)
+    data = fh.read()
+    if not text:
+        return data
+    return data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _run_command(
     cmd: list[str],
     *,
@@ -332,6 +434,7 @@ def _run_command(
 
     Raises:
         AuthError:           Non-zero exit and stderr matches an auth pattern.
+        RemoteNotFoundError: Non-zero exit and the remote repository does not exist.
         RemoteRejectedError: Non-zero exit and the remote refused the push.
         PrerequisiteError:   git refused the transport (protocol allowlist).
         GitOperationError:   Any other non-zero exit, a timeout, or a missing
@@ -353,7 +456,7 @@ def _run_command(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     try:
-        result = subprocess.run(  # nosec B603 # argv list, never a shell; config values after --
+        result = _execute(
             cmd,
             cwd=cwd,
             env=env,
@@ -367,6 +470,9 @@ def _run_command(
         raise GitOperationError(f"Command timed out after {timeout}s: {display}") from e
     except FileNotFoundError as e:
         raise GitOperationError(f"Executable not found: {cmd[0]}") from e
+    if result.returncode != 0 and cancel.requested():
+        # Stopped by the interruption (cancel.request() signals its group).
+        raise OperationCancelled(f"interrupted ({cancel.signal_name()}): {display}")
 
     if result.returncode != 0 and check:
         # Classify on all of stderr (a pattern may be in the part the message
@@ -387,6 +493,8 @@ def _run_command(
             raise AuthError(f"Authentication failed {detail}")
         if any(p in stderr_lower for p in _REJECTION_PATTERNS):
             raise RemoteRejectedError(f"Remote rejected the push {detail}")
+        if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
+            raise RemoteNotFoundError(f"Remote repository not found {detail}")
         raise GitOperationError(f"Command failed {detail}")
 
     return result

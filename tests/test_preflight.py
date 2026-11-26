@@ -154,3 +154,258 @@ class TestProject:
         assert "carol (c@x.com not found on destination)" in warning
         assert "alice" not in warning
         assert warning.endswith(" …")
+
+
+class TestDestinationName:
+    """GitLab refuses a project whose name another project in the namespace has."""
+
+    def test_name_taken_on_the_create_path_is_an_error(self, world: World) -> None:
+        world.dst.add_project("g/application", name="App")
+        errors = messages(run(world), "error")
+        assert any(
+            "'g/application' is already named 'App'" in m and "pre-create" in m for m in errors
+        ), errors
+
+    def test_substring_and_other_namespace_matches_are_not_clashes(self, world: World) -> None:
+        world.dst.add_project("g/app-tools", name="App tools")
+        world.dst.add_project("other/app", name="App")
+        assert messages(run(world), "error") == []
+
+    def test_precreated_destination_is_not_checked(self, world: World) -> None:
+        # Overwrite sends no name; GitLab keeps the pre-created project's own.
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        findings = run(world)
+        assert messages(findings, "error") == []
+        assert any("will overwrite empty project g/app" in m for m in messages(findings, "info"))
+        assert world.dst.searches == []
+
+
+class TestAttributesNotExported:
+    """Lab: topics and ci_config_path are not in GitLab's export archive. They are
+    not migrated (user decision); preflight lists the values that will be lost."""
+
+    def test_non_empty_values_are_listed(self, world: World) -> None:
+        world.sp["topics"] = ["payments", "backend"]
+        world.sp["ci_config_path"] = "ci/main.yml"
+        warning = next(m for m in messages(run(world), "warning") if "topics" in m)
+        assert "NOT carried by GitLab's export" in warning
+        assert "topics ['backend', 'payments']" in warning
+        assert "ci_config_path 'ci/main.yml'" in warning
+
+    def test_old_servers_tag_list_counts_as_topics(self, world: World) -> None:
+        world.sp["tag_list"] = ["legacy"]
+        assert any("topics ['legacy']" in m for m in messages(run(world), "warning"))
+
+    def test_empty_values_are_not_reported(self, world: World) -> None:
+        world.sp["topics"] = []
+        world.sp["ci_config_path"] = ""
+        assert not any("topics" in m for m in messages(run(world), "warning"))
+        assert not any("ci_config_path" in m for m in messages(run(world), "warning"))
+
+
+class TestNeverExportedWording:
+    def test_issue_links_are_named_as_gitlab_documents_them(self, world: World) -> None:
+        info = next(m for m in messages(run(world), "info") if "never exported" in m)
+        assert "links between issues and linked items" in info
+        assert "links to related merge requests" in info
+        assert "links between issues and merge requests" not in info
+
+
+class TestContributorMapping:
+    """Lab: bob authored an issue and a comment but was not a project member; the
+    import attributed both to root and preflight said nothing. GitLab maps
+    contributions only to users in the export's member list."""
+
+    def _users(self, world: World) -> None:
+        world.src.users_list = [
+            {"id": 1, "username": "alice", "public_email": "alice@x.com"},
+            {"id": 2, "username": "bob", "public_email": "bob@x.com"},
+            {"id": 3, "username": "carol", "public_email": ""},
+            {"id": 4, "username": "dave", "public_email": "dave@x.com"},
+        ]
+        world.dst.users_list = [{"email": e} for e in ("alice@x.com", "bob@x.com")]
+        world.src.set(world.sp, "members/all", [{"id": 1, "username": "alice"}])
+
+    @staticmethod
+    def _user(uid: int, name: str) -> dict:
+        return {"id": uid, "username": name}
+
+    def _warning(self, world: World) -> str:
+        return next(m for m in messages(run(world), "warning") if "contributor(s)" in m)
+
+    def test_non_member_authors_assignees_and_commenters_are_reported(self, world: World) -> None:
+        self._users(world)
+        alice, bob, carol, dave = (
+            self._user(i, n) for i, n in enumerate(("alice", "bob", "carol", "dave"), 1)
+        )
+        world.src.set(world.sp, "issues", [{"iid": 1, "author": bob, "assignees": [alice]}])
+        world.src.set(world.sp, "issues/1/notes", [{"author": carol}, {"author": alice}])
+        world.src.set(
+            world.sp,
+            "merge_requests",
+            [{"iid": 7, "author": alice, "assignees": [], "assignee": dave}],
+        )
+        world.src.set(world.sp, "merge_requests/7/notes", [{"author": bob}])
+        warning = self._warning(world)
+        assert warning.startswith("3 contributor(s) of issues, merge requests or comments")
+        assert "bob (not a project member)" in warning
+        assert "carol (not a project member; no public email on source)" in warning
+        assert "dave (not a project member; dave@x.com not found on destination)" in warning
+        assert "alice" not in warning  # a member who maps
+        assert "project_members" in warning or "member list" in warning
+
+    def test_members_and_mapped_contributors_raise_nothing(self, world: World) -> None:
+        self._users(world)
+        world.src.set(world.sp, "issues", [{"iid": 1, "author": self._user(1, "alice")}])
+        assert not any("contributor(s)" in m for m in messages(run(world), "warning"))
+
+    def test_unknown_source_user_is_reported(self, world: World) -> None:
+        self._users(world)
+        world.src.set(world.sp, "issues", [{"iid": 1, "author": self._user(9, "ghost")}])
+        assert "ghost (not a project member; unknown user on source)" in self._warning(world)
+
+    def test_item_budget_is_split_between_issues_and_merge_requests(self, world: World) -> None:
+        self._users(world)
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice, bob = self._user(1, "alice"), self._user(2, "bob")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in range(1, 11)])
+        world.src.set(
+            world.sp, "merge_requests", [{"iid": i, "author": alice} for i in range(1, 4)]
+        )
+        world.src.set(world.sp, "merge_requests/2/notes", [{"author": bob}])
+        findings = run(world)
+        assert "bob" in next(m for m in messages(findings, "warning") if "contributor(s)" in m)
+        capped = next(m for m in messages(findings, "warning") if "scan capped" in m)
+        assert "issues: 2 read, more not read; merge requests: 2 read, more not read" in capped
+        assert "preflight_author_scan_limit = 4" in capped
+
+    def test_unused_share_goes_to_the_other_kind(self, world: World) -> None:
+        self._users(world)
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice = self._user(1, "alice")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in range(1, 4)])
+        world.src.set(world.sp, "merge_requests", [{"iid": 1, "author": alice}])
+        assert not any("scan capped" in m for m in messages(run(world), "warning"))
+
+    @pytest.mark.parametrize("total", [0, 10**9, None])
+    def test_server_totals_are_never_used(self, world: World, total: Any) -> None:
+        """A server can lie in X-Total; caps and the report come from the scan."""
+        self._users(world)
+        calls: list[str] = []
+
+        def lying_count(path: str, params: Any = None) -> Any:
+            calls.append(path)
+            return total
+
+        world.src.count = lying_count  # type: ignore[method-assign]
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice = self._user(1, "alice")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in range(1, 7)])
+        world.src.set(world.sp, "merge_requests", [{"iid": 1, "author": alice}])
+        capped = next(m for m in messages(run(world), "warning") if "scan capped" in m)
+        # Issues get half (2), merge requests need 1, the spare one goes to issues.
+        assert "issues: 3 read, more not read; merge requests: 1 read (all)" in capped
+        assert not any(c.endswith(("/issues", "/merge_requests")) for c in calls)
+
+    def test_exactly_the_limit_is_not_capped(self, world: World) -> None:
+        self._users(world)
+        world.cfg.global_config.preflight_author_scan_limit = 4
+        alice = self._user(1, "alice")
+        world.src.set(world.sp, "issues", [{"iid": i, "author": alice} for i in (1, 2)])
+        world.src.set(world.sp, "merge_requests", [{"iid": i, "author": alice} for i in (1, 2)])
+        assert not any("scan capped" in m for m in messages(run(world), "warning"))
+
+    def test_limit_setting_is_validated(self, world: World) -> None:
+        from pydantic import ValidationError
+
+        from gitbit.config import MigrationGlobal
+
+        g = MigrationGlobal()
+        assert (g.preflight_author_scan_limit, g.preflight_notes_per_item_limit) == (20000, 1000)
+        assert g.preflight_notes_limit == 100000
+        for field in (
+            "preflight_author_scan_limit",
+            "preflight_notes_per_item_limit",
+            "preflight_notes_limit",
+        ):
+            with pytest.raises(ValidationError):
+                MigrationGlobal(**{field: 0})
+
+
+class TestContributorScanSafety:
+    """Security review of the contributor scan."""
+
+    @pytest.mark.parametrize("iid", ["../../users", "1/../2", -1, 0, None, "１", True, 1.5])
+    def test_unusable_iid_is_never_put_into_a_path(self, world: World, iid: Any) -> None:
+        paths: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            paths.append(path)
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        world.src.set(world.sp, "issues", [{"iid": iid, "author": {"id": 2, "username": "bob"}}])
+        world.src.set(world.sp, "merge_requests", [])
+        findings = run(world)
+        assert not any("/notes" in p for p in paths), paths
+        warning = next(m for m in messages(findings, "warning") if "unverifiable" in m)
+        assert "1 issue or merge request" in warning
+
+    def test_numeric_string_iid_is_used_as_an_int(self, world: World) -> None:
+        paths: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            paths.append(path)
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        world.src.set(world.sp, "issues", [{"iid": "12"}])
+        run(world)
+        assert f"/projects/{world.sp['id']}/issues/12/notes" in paths
+
+    def _counting(self, world: World) -> dict:
+        consumed = {"notes": 0}
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            for item in original(path, params):
+                if path.endswith("/notes"):
+                    consumed["notes"] += 1
+                yield item
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        return consumed
+
+    def test_huge_discussion_does_not_starve_merge_requests(self, world: World) -> None:
+        """One issue with 10,000 comments: the comments stop at the per-item limit
+        and the merge requests (and their authors) are still scanned."""
+        world.cfg.global_config.preflight_notes_per_item_limit = 500
+        consumed = self._counting(world)
+        world.src.set(world.sp, "issues", [{"iid": 1}])
+        world.src.set(world.sp, "issues/1/notes", [{"author": {"id": 9, "username": "x"}}] * 10_000)
+        world.src.set(
+            world.sp, "merge_requests", [{"iid": 1, "author": {"id": 8, "username": "mrauthor"}}]
+        )
+        findings = run(world)
+        assert consumed["notes"] <= 501  # the comment that hit the limit may be read
+        warning = next(m for m in messages(findings, "warning") if "contributor(s)" in m)
+        assert "mrauthor" in warning and "x (" in warning
+        capped = next(m for m in messages(findings, "warning") if "scan capped" in m)
+        assert "comments cut at 500 on 1 item(s) (preflight_notes_per_item_limit)" in capped
+        assert "more not read" not in capped  # the item budget was not hit
+
+    def test_overall_comment_budget(self, world: World) -> None:
+        world.cfg.global_config.preflight_notes_limit = 3
+        consumed = self._counting(world)
+        note = {"author": {"id": 9, "username": "x"}}
+        world.src.set(world.sp, "issues", [{"iid": i} for i in (1, 2, 3)])
+        for i in (1, 2, 3):
+            world.src.set(world.sp, f"issues/{i}/notes", [note, note])
+        world.src.set(world.sp, "merge_requests", [{"iid": 1}])
+        capped = next(m for m in messages(run(world), "warning") if "scan capped" in m)
+        assert consumed["notes"] <= 4  # 3 read + the one that showed more were left
+        # Issue 2 stopped at the budget; issue 3 and the merge request were not read.
+        assert "comments of 3 item(s) not (fully) read: preflight_notes_limit = 3" in capped
+        assert "comments cut at" not in capped

@@ -29,6 +29,10 @@ State file format
   }
 }
 
+last_sync_status is "success", "failed" or "interrupted" (Ctrl-C / SIGTERM
+stopped the run before the repo finished, or before it started);
+--retry-failed selects the failed and the interrupted ones.
+
 Atomic, private writes
 ----------------------
 save_state() uses fsutil.atomic_write(): a new temporary file (unique name,
@@ -150,9 +154,12 @@ def record_results(state: dict[str, Any], results: list["RepoResult"], command: 
     repos = state.setdefault("repos", {})
     now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     for result in results:
+        status = "success" if result.success else "failed"
+        if not result.success and getattr(result, "interrupted", False):
+            status = "interrupted"
         repos[result.name] = {
             "last_sync_at": now,
-            "last_sync_status": "success" if result.success else "failed",
+            "last_sync_status": status,
             "last_error": None if result.success else clean(result.message),
             "last_command": command,
         }
@@ -162,8 +169,9 @@ def get_failed_repos(state: dict[str, Any]) -> list[str]:
     """Return the names of all repos whose last sync ended in failure.
 
     Reads ``state["repos"]`` and collects every repo name where
-    ``last_sync_status == "failed"``. The order of the returned list matches
-    the order the keys appear in the state dict (insertion order in Python 3.7+).
+    ``last_sync_status`` is ``"failed"`` or ``"interrupted"`` (the run was
+    stopped with Ctrl-C / SIGTERM before the repo finished or started), in
+    the order the keys appear in the state dict.
 
     Args:
         state: The state dict as returned by ``load_state()``.
@@ -175,5 +183,5 @@ def get_failed_repos(state: dict[str, Any]) -> list[str]:
     return [
         name
         for name, info in state.get("repos", {}).items()
-        if isinstance(info, dict) and info.get("last_sync_status") == "failed"
+        if isinstance(info, dict) and info.get("last_sync_status") in ("failed", "interrupted")
     ]

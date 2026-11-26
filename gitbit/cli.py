@@ -59,14 +59,22 @@ Architecture notes
   Exit codes:
     0 — all repos succeeded (or no errors found for validate).
     1 — one or more repos failed, config is invalid, or errors were found.
+    130 / 143 / 129 / 131 — a command that runs git (sync, sync-all,
+          import-all, export-all, preflight, migrate, verify) was interrupted
+          by SIGINT (Ctrl-C) / SIGTERM / SIGHUP / SIGQUIT: no new repo or
+          project started, running git commands were stopped (cancel.py), and
+          the results so far were saved (batch commands record the
+          interrupted ones as 'interrupted').
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import os
 import re
+import shlex
 import sys
 import threading
 import time
@@ -75,12 +83,12 @@ from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Callable, Protocol, TypeVar, cast
+from typing import Any, Callable, Iterator, Protocol, TypeVar, cast
 
 import click
 from pydantic import ValidationError
 
-from . import __version__, git_ops
+from . import __version__, cancel, git_ops
 from .config import (
     Config,
     MigrationConfig,
@@ -649,30 +657,64 @@ def _run_batch(
         _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
-    try:
-        git_ops.ensure_git_version()
-        # Hold the lock for the whole run, including the state read/write, so
-        # two concurrent runs can neither race on mirrors nor clobber state.
-        _prepare_data_dir(cfg.global_config.mirrors_dir)
-        with run_lock(cfg.global_config.mirrors_dir):
-            results = _run_selected(
-                command,
-                operation,
-                cfg,
-                dry_run,
-                parallel,
-                timeout,
-                only,
-                exclude,
-                fail_fast,
-                retry_failed,
-            )
-    except GitMirrorError as e:
-        _echo(f"Error: {e}", err=True)
-        sys.exit(1)
+    resume = f"gitbit {command} -c {shlex.quote(config_path)} --retry-failed"
+    with _interruptible(resume, _SAVED):
+        try:
+            git_ops.ensure_git_version()
+            # Hold the lock for the whole run, including the state read/write, so
+            # two concurrent runs can neither race on mirrors nor clobber state.
+            _prepare_data_dir(cfg.global_config.mirrors_dir)
+            with run_lock(cfg.global_config.mirrors_dir):
+                results = _run_selected(
+                    command,
+                    operation,
+                    cfg,
+                    dry_run,
+                    parallel,
+                    timeout,
+                    only,
+                    exclude,
+                    fail_fast,
+                    retry_failed,
+                )
+        except GitMirrorError as e:
+            _echo(f"Error: {e}", err=True)
+            sys.exit(1)
 
     if any(not r.success for r in results):
         sys.exit(1)
+
+
+_SAVED = "Finished results were saved; the interrupted and never-started ones are recorded as such."
+
+
+@contextlib.contextmanager
+def _interruptible(resume: str, note: str = "") -> Iterator[None]:
+    """Run a command's git work with SIGINT, SIGTERM, SIGHUP and SIGQUIT handled.
+
+    The handlers (cancel.install_handlers, main thread) stay installed until
+    the block ends, i.e. until the results and the state are saved: a second
+    Ctrl-C only escalates the stop of git, it cannot interrupt the save. If an
+    interruption was requested, the command then exits with 128 + the signal
+    number (130 SIGINT, 143 SIGTERM, 129 SIGHUP, 131 SIGQUIT), also when the
+    block itself ended with an error exit.
+    """
+    cancel.reset()
+    restore = cancel.install_handlers()
+    try:
+        yield
+    except SystemExit:
+        if not cancel.requested():
+            raise
+    finally:
+        restore()
+    if cancel.requested():
+        _echo(
+            f"Interrupted ({cancel.signal_name()}). {note + ' ' if note else ''}"
+            f"Re-run with: {resume}",
+            err=True,
+        )
+        sys.exit(cancel.exit_code())
 
 
 def _run_selected(
@@ -959,20 +1001,21 @@ def sync_single(
         _echo(f"Error: {e.errors()[0]['msg']}", err=True)
         sys.exit(1)
 
-    try:
-        git_ops.ensure_git_version()
-        _prepare_data_dir(mirrors_dir)
-        with run_lock(mirrors_dir):
-            result = sync_repo(
-                repo,
-                mirrors_dir,
-                timeout=secs,
-                dry_run=dry_run,
-                git_follow_redirects=git_follow_redirects,
-            )
-    except GitMirrorError as e:
-        _echo(f"Error: {e}", err=True)
-        sys.exit(1)
+    with _interruptible("the same gitbit sync command"):
+        try:
+            git_ops.ensure_git_version()
+            _prepare_data_dir(mirrors_dir)
+            with run_lock(mirrors_dir):
+                result = sync_repo(
+                    repo,
+                    mirrors_dir,
+                    timeout=secs,
+                    dry_run=dry_run,
+                    git_follow_redirects=git_follow_redirects,
+                )
+        except GitMirrorError as e:
+            _echo(f"Error: {e}", err=True)
+            sys.exit(1)
 
     if result.success:
         _echo(f"Success: {result.message}")
@@ -990,8 +1033,9 @@ _force_overwrite_option = click.option(
     is_flag=True,
     default=False,
     help=(
-        "Allow overwriting destination projects that already contain data. "
-        "Their existing data is DESTROYED."
+        "Allow overwriting destination projects that already contain data, and "
+        "export and import each selected project again from scratch (also after a "
+        "completed import). Their existing data is DESTROYED."
     ),
 )
 
@@ -1002,7 +1046,9 @@ def _load_migration(
     """Load migrate.json and connect to both servers; exit 1 on any error."""
     try:
         cfg = load_migration_config(config_path)
-        return cfg, build_context(cfg, force_overwrite=force_overwrite)
+        ctx = build_context(cfg, force_overwrite=force_overwrite, config_path=config_path)
+        ctx.config_path = config_path  # for the exact commands in messages
+        return cfg, ctx
     except GitMirrorError as e:
         _echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -1068,7 +1114,8 @@ def preflight_cmd(
     if selected is None:
         sys.exit(1)
     _echo(f"Pre-flight for {len(selected)} project(s) from {config_path}")
-    _preflight_or_exit(ctx, selected)
+    with _interruptible(f"gitbit preflight -c {shlex.quote(config_path)}"):
+        _preflight_or_exit(ctx, selected)
     _echo("Pre-flight passed.")
 
 
@@ -1106,45 +1153,60 @@ def migrate_cmd(
     _setup_logging(verbose, "migrate")
     cfg, ctx = _load_migration(config_path, force_overwrite)
     work_dir = cfg.global_config.work_dir
-    try:
-        _prepare_data_dir(work_dir)
-        with run_lock(work_dir):
-            state = load_state(STATE_FILE)
-            selected = _select_repos(
-                cfg.projects, _project_names(only), _project_names(exclude), retry_failed, state
-            )
-            if selected is None:
-                sys.exit(1)
-            if not selected:
-                sys.exit(0)
-            _preflight_or_exit(ctx, selected)
-            if not dry_run and not yes:
-                click.confirm(
-                    f"\nMigrate {len(selected)} project(s) from {cfg.gitlab.source.url} to "
-                    f"{cfg.gitlab.dest.url}? Destination projects at the same paths are "
-                    "overwritten, and the source must be frozen",
-                    abort=True,
+    resume = f"gitbit migrate -c {shlex.quote(config_path)} --retry-failed"
+    with _interruptible(resume, _SAVED):
+        try:
+            _prepare_data_dir(work_dir)
+            with run_lock(work_dir):
+                state = load_state(STATE_FILE)
+                selected = _select_repos(
+                    cfg.projects,
+                    _project_names(only),
+                    _project_names(exclude),
+                    retry_failed,
+                    state,
                 )
-            results = run_parallel(
-                migrate_project,
-                selected,
-                cfg.global_config.mirrors_dir,
-                workers=parallel or cfg.global_config.parallel,
-                timeout=cfg.global_config.timeout,
-                dry_run=dry_run,
-                fail_fast=fail_fast,
-                extra_kwargs={"ctx": ctx},
-            )
-            print_summary(results)
-            if not dry_run:
-                record_results(state, results, "migrate")
-                save_state(state, STATE_FILE)
-    except GitMirrorError as e:
-        _echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    if not dry_run:
-        _echo(f"Reports and export archives: {work_dir}")
+                if selected is None:
+                    sys.exit(1)
+                if not selected:
+                    sys.exit(0)
+                _preflight_or_exit(ctx, selected)
+                if not dry_run and not yes:
+                    with cancel.default_sigint():  # Ctrl-C at the prompt aborts
+                        click.confirm(
+                            f"\nMigrate {len(selected)} project(s) from "
+                            f"{cfg.gitlab.source.url} to {cfg.gitlab.dest.url}? Destination "
+                            "projects at the same paths are overwritten, and the source must "
+                            "be frozen",
+                            abort=True,
+                        )
+                cancel.check()  # e.g. SIGTERM / SIGHUP while the prompt was shown
+                results = run_parallel(
+                    migrate_project,
+                    selected,
+                    cfg.global_config.mirrors_dir,
+                    workers=parallel or cfg.global_config.parallel,
+                    timeout=cfg.global_config.timeout,
+                    dry_run=dry_run,
+                    fail_fast=fail_fast,
+                    extra_kwargs={"ctx": ctx},
+                )
+                print_summary(results)
+                if not dry_run:
+                    record_results(state, results, "migrate")
+                    save_state(state, STATE_FILE)
+        except GitMirrorError as e:
+            _echo(f"Error: {e}", err=True)
+            sys.exit(1)
+        if not dry_run:
+            _echo(f"Reports, journals and export archives: {work_dir}")
     if any(not r.success for r in results):
+        if not dry_run:
+            _echo(
+                "Re-run the failed or interrupted projects with: "
+                f"gitbit migrate -c {shlex.quote(config_path)} --retry-failed "
+                "(each project's message above says what that run will do)"
+            )
         sys.exit(1)
 
 
@@ -1181,24 +1243,34 @@ def verify_cmd(
     if selected is None:
         sys.exit(1)
     reports: list[VerifyReport] = []
-    for project in selected:
+    resume = f"gitbit verify -c {shlex.quote(config_path)}"
+    with _interruptible(resume, "The report covers the projects verified so far."):
+        for project in selected:
+            if cancel.requested():
+                break
+            try:
+                report = verify_project(ctx, project)
+            except GitMirrorError as e:
+                report = VerifyReport(project.name, project.source_path, project.target_path)
+                report.checks.append(Check("verify", False, str(e)))
+            reports.append(report)
+            tag = "OK  " if report.ok else "FAIL"
+            _echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")
         try:
-            report = verify_project(ctx, project)
+            path = report_path or os.path.join(
+                ctx.subdir("reports"), f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
+            )
+            done = {r.project for r in reports}
+            write_report(
+                reports,
+                path,
+                interrupted=cancel.requested(),
+                unverified=[p.source_path for p in selected if p.name not in done],
+            )
         except GitMirrorError as e:
-            report = VerifyReport(project.name, project.source_path, project.target_path)
-            report.checks.append(Check("verify", False, str(e)))
-        reports.append(report)
-        tag = "OK  " if report.ok else "FAIL"
-        _echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")
-    try:
-        path = report_path or os.path.join(
-            ctx.subdir("reports"), f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
-        )
-        write_report(reports, path)
-    except GitMirrorError as e:
-        _echo(f"Error: cannot write the report: {e}", err=True)
-        sys.exit(1)
-    _echo(f"\nReport: {path}")
+            _echo(f"Error: cannot write the report: {e}", err=True)
+            sys.exit(1)
+        _echo(f"\nReport: {path}")
     if not all(r.ok for r in reports):
         sys.exit(1)
 

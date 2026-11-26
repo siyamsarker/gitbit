@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 import requests
@@ -172,6 +172,18 @@ class TestTransport:
             client.schedule_export(1)
 
     @responses.activate
+    def test_certificate_error_is_not_retried(self, client: GitLabClient, sleeps: list) -> None:
+        responses.get(
+            f"{API}/user",
+            body=requests.exceptions.SSLError("[SSL: CERTIFICATE_VERIFY_FAILED] self-signed"),
+        )
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert len(responses.calls) == 1 and sleeps == []
+        assert f"TLS certificate verification failed (SSLError) for {BASE}:443" in str(exc.value)
+        assert '"ca_bundle"' in str(exc.value)
+
+    @responses.activate
     def test_error_message_redacts_token(self, client: GitLabClient) -> None:
         responses.get(f"{API}/user", status=401, body="bad token glpat-api-token-xyz")
         with pytest.raises(GitLabAPIError) as exc:
@@ -201,6 +213,117 @@ class TestTransport:
         with pytest.raises(GitLabAPIError) as exc:
             client.current_user()
         assert_no_token(str(exc.value))
+
+    @responses.activate
+    @pytest.mark.parametrize("offset", [1, 5, 9, 15])
+    def test_error_body_is_cleaned_before_it_is_cut(
+        self, client: GitLabClient, offset: int
+    ) -> None:
+        """WP-SEC2 review: the body was cut at 500 characters and then cleaned, so
+        a secret across the cut lost its tail and only its head was shown. Now the
+        whole body is cleaned first, then cut (redact.truncate) to 500 characters."""
+        from gitbit.redact import register_secret
+        from tests.test_redact import longest_secret_run
+
+        secret = "glpat-BODYcutQ7wz-0042"
+        register_secret(secret)
+        at = 250 - offset  # the kept head ends `offset` characters into the secret
+        body = "." * at + secret + "." * 2000 + "TAIL"
+        responses.get(f"{API}/user", status=403, body=body)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        message = str(exc.value)
+        assert longest_secret_run(message, secret) < 4, message
+        assert "characters omitted ...]" in message and message.endswith("TAIL")
+
+    @responses.activate
+    @pytest.mark.parametrize("method", ["GET", "POST"])
+    def test_huge_error_body_is_read_only_up_to_the_cap(
+        self, client: GitLabClient, method: str
+    ) -> None:
+        """Security review: the whole error body was read and cleaned. Only the
+        first _ERROR_BODY_READ bytes are read now (then cleaned whole, then cut)."""
+        import io
+        import time
+
+        from gitbit.gitlab_api import _ERROR_BODY_READ
+
+        class Endless(io.RawIOBase):
+            """50 MB of 'x' that counts how much of it was read."""
+
+            size, sent = 50 * 1024 * 1024, 0
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                n = min(len(buffer), self.size - self.sent)
+                buffer[:n] = b"x" * n
+                self.sent += n
+                return n
+
+        raw = Endless()
+        url = f"{API}/user" if method == "GET" else f"{API}/projects/1/export"
+        responses.add(method, url, status=400, body=io.BufferedReader(raw))
+        start = time.perf_counter()
+        with pytest.raises(GitLabAPIError, match="HTTP 400") as exc:
+            if method == "GET":
+                client.current_user()
+            else:
+                client.schedule_export(1)
+        assert time.perf_counter() - start < 1.0
+        assert raw.sent <= _ERROR_BODY_READ + 256 * 1024, raw.sent
+        assert "characters omitted ...]" in str(exc.value)
+
+    @responses.activate
+    @pytest.mark.parametrize("offset", [1, 5, 9, 15])
+    def test_secret_across_the_tail_cut_of_an_error_body_is_masked(
+        self, client: GitLabClient, offset: int
+    ) -> None:
+        from gitbit.redact import register_secret
+        from tests.test_redact import longest_secret_run
+
+        secret = "glpat-TAILcutQ7wz-0042"
+        register_secret(secret)
+        # The kept tail (last 250 characters) starts `offset` characters before
+        # the secret ends.
+        body = "HEAD" + "." * 2000 + secret + "." * (250 - offset)
+        responses.get(f"{API}/user", status=403, body=body)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        assert longest_secret_run(str(exc.value), secret) < 4, str(exc.value)
+
+    @responses.activate
+    def test_error_body_that_breaks_off_is_still_an_api_error(self, client: GitLabClient) -> None:
+        import io
+
+        class Broken(io.RawIOBase):
+            done = False
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                if self.done:
+                    raise OSError("connection reset")
+                self.done = True
+                buffer[:12] = b"partial body"
+                return 12
+
+        responses.post(f"{API}/projects/1/export", status=400, body=io.BufferedReader(Broken(), 12))
+        with pytest.raises(GitLabAPIError, match="returned HTTP 400"):
+            client.schedule_export(1)
+
+    @responses.activate
+    def test_error_body_in_an_unknown_charset_is_decoded_safely(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/user",
+            status=403,
+            body=b"denied \xff\xfe",
+            content_type="text/plain; charset=no-such-codec",
+        )
+        with pytest.raises(GitLabAPIError, match="HTTP 403: denied"):
+            client.current_user()
 
     @pytest.mark.parametrize("url", ["https://gl.exa\tmple.com", "https://[gl/"])
     def test_unparseable_base_url_is_an_api_error(self, url: str) -> None:
@@ -238,6 +361,19 @@ class TestTransport:
         responses.get(f"{API}/application/settings", json={"import_sources": []})
         assert client.namespace("g/sub") == {"id": 9}
         assert client.app_settings() == {"import_sources": []}
+
+    @responses.activate
+    def test_namespace_projects_of_a_group_and_of_a_user(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/groups/9/projects", json=[{"name": "App"}])
+        responses.get(f"{API}/users/alice/projects", json=[{"name": "Tool"}])
+        group = {"id": 9, "kind": "group", "full_path": "g/sub", "path": "sub"}
+        user = {"id": 4, "kind": "user", "full_path": "alice", "path": "alice"}
+        assert client.namespace_projects(group, "App") == [{"name": "App"}]
+        assert client.namespace_projects(user, "Tool") == [{"name": "Tool"}]
+        group_query = responses.calls[0].request.params
+        assert group_query["search"] == "App" and group_query["include_subgroups"] == "false"
+        assert group_query["with_shared"] == "false"
+        assert responses.calls[1].request.params["search"] == "Tool"
 
 
 def public_dns(host: str) -> list[str]:
@@ -912,6 +1048,32 @@ class TestImport:
         assert b'name="overwrite"\r\n\r\ntrue' in body
         assert b"archive-bytes" in body
 
+    @staticmethod
+    def _fields(request: requests.PreparedRequest) -> bytes:
+        body = request.body.read() if hasattr(request.body, "read") else request.body
+        return body if isinstance(body, bytes) else body.to_string()
+
+    @responses.activate
+    def test_name_is_sent_only_when_given(self, client: GitLabClient, tmp_path: Path) -> None:
+        """Lab (GitLab 19.1 / 19.6): overwriting a project with the same `name`
+        fails with HTTP 400 'Project namespace name has already been taken'; the
+        overwrite must be sent without a name (GitLab keeps the project's own)."""
+        responses.post(f"{API}/projects/import", status=201, json={"id": 1})
+        for name in ("App", None):
+            client.import_project(
+                self._archive(tmp_path),
+                namespace="g",
+                path="app",
+                name=name,
+                overwrite=name is None,
+                server_version=Version(19, 6),
+            )
+        with_name, without_name = (self._fields(c.request) for c in responses.calls)
+        assert b'name="name"\r\n\r\nApp' in with_name
+        assert b'name="name"' not in without_name
+        assert b'name="path"\r\n\r\napp' in without_name
+        assert b'name="overwrite"\r\n\r\ntrue' in without_name
+
     @responses.activate
     def test_upload_retried_on_429_with_fresh_body(
         self, client: GitLabClient, tmp_path: Path
@@ -953,3 +1115,307 @@ class TestClientFor:
         assert c.api == API
         assert c._session.verify == "/ca.pem"
         assert c._redirect_hosts == frozenset({"minio.internal"})
+
+
+class TestNoSignedUrlInMessages:
+    """Security review: requests' exception text embeds the full request URL. On
+    a redirect hop to object storage that URL carries a signed query string
+    (X-Amz-Signature=...), which clean() cannot recognise as a secret. Messages
+    name the origin of the hop that failed, never its path or query."""
+
+    SIGNED = "https://objects.example.net/bucket/exports/p7.tar.gz?X-Amz-Signature=SECRETSIG"
+
+    def _assert_safe(self, text: str) -> None:
+        assert "SECRETSIG" not in text and "X-Amz" not in text
+        assert "/bucket/exports" not in text and "p7.tar.gz" not in text
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "error, expected",
+        [
+            (
+                requests.exceptions.SSLError(f"certificate verify failed for url: {SIGNED}"),
+                "TLS certificate verification failed",
+            ),
+            (
+                requests.exceptions.ConnectionError(
+                    f"HTTPSConnectionPool(host='objects.example.net', port=443): Max retries "
+                    f"exceeded with url: {SIGNED} (Caused by NewConnectionError('refused'))"
+                ),
+                "ConnectionError",
+            ),
+        ],
+        ids=["ssl", "connection"],
+    )
+    def test_failed_redirect_hop_is_named_by_origin_only(
+        self,
+        storage_client: GitLabClient,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        error: Exception,
+        expected: str,
+    ) -> None:
+        responses.get(
+            f"{API}/projects/7/export/download", status=302, headers={"Location": self.SIGNED}
+        )
+        responses.get(self.SIGNED, body=error)
+        with pytest.raises(GitLabAPIError) as exc:
+            storage_client.download_export(7, str(tmp_path / "a.tar.gz"))
+        message = str(exc.value)
+        assert expected in message
+        assert "https://objects.example.net:443" in message
+        assert "gl.example.com" not in message.split(":", 1)[1]  # the failing hop, not the API
+        self._assert_safe(message)
+        self._assert_safe(caplog.text)  # retry log lines too
+
+    @responses.activate
+    def test_ssl_error_message_has_class_and_fixed_reason(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/user",
+            body=requests.exceptions.SSLError("weird text ?token=SECRETSIG /secret/path"),
+        )
+        with pytest.raises(GitLabAPIError) as exc:
+            client.current_user()
+        message = str(exc.value)
+        assert message.startswith(
+            "GET /user: TLS certificate verification failed (SSLError) for "
+            "https://gl.example.com:443."
+        )
+        assert '"ca_bundle"' in message
+        assert "SECRETSIG" not in message and "/secret/path" not in message
+
+    @responses.activate
+    def test_broken_download_stream_names_origin_only(
+        self, storage_client: GitLabClient, tmp_path: Path
+    ) -> None:
+        import io
+
+        class Broken(io.RawIOBase):
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                raise OSError(f"connection reset while reading {self_signed}")
+
+        self_signed = self.SIGNED
+        responses.get(
+            f"{API}/projects/7/export/download", status=302, headers={"Location": self.SIGNED}
+        )
+        responses.get(self.SIGNED, body=io.BufferedReader(Broken()))
+        with pytest.raises(GitLabAPIError) as exc:
+            storage_client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert "Export download failed" in str(exc.value)
+        assert "https://objects.example.net:443" in str(exc.value)
+        self._assert_safe(str(exc.value))
+
+    def test_invalid_redirect_location_message_has_no_url(self) -> None:
+        from gitbit.gitlab_api import _redirect_target
+
+        with pytest.raises(GitLabAPIError) as exc:
+            _redirect_target(f"{API}/x", "https://[::1/path?X-Amz-Signature=SECRETSIG")
+        assert "invalid redirect location" in str(exc.value)
+        self._assert_safe(str(exc.value))
+        assert "SECRETSIG" not in str(exc.value)
+
+    @responses.activate
+    def test_operating_system_reason_is_kept(self, client: GitLabClient, sleeps: list) -> None:
+        refused = ConnectionRefusedError(61, "Connection refused")
+        error = requests.exceptions.ConnectionError(f"pool url: {self.SIGNED}")
+        error.__context__ = refused
+        responses.post(f"{API}/projects/1/export", body=error)
+        with pytest.raises(GitLabAPIError) as exc:
+            client.schedule_export(1)
+        assert str(exc.value) == (
+            "POST /projects/1/export: ConnectionError: Connection refused "
+            "(https://gl.example.com:443): request failed"
+        )
+
+    @responses.activate
+    def test_body_that_breaks_off_is_retried_and_named_by_origin(
+        self, client: GitLabClient, sleeps: list, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import io
+
+        class Broken(io.RawIOBase):
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                raise OSError("reset while reading /api/v4/user?private_token=SECRETSIG")
+
+        responses.get(f"{API}/user", status=200, body=io.BufferedReader(Broken()))
+        responses.get(f"{API}/user", json={"username": "u"})
+        assert client.current_user() == {"username": "u"}
+        assert len(sleeps) == 1
+        assert "https://gl.example.com:443" in caplog.text
+        assert "SECRETSIG" not in caplog.text
+
+
+class TestInterruption:
+    @responses.activate
+    def test_download_stops_at_the_next_chunk(
+        self, client: GitLabClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import signal
+
+        from gitbit import cancel, gitlab_api
+        from gitbit.exceptions import OperationCancelled
+
+        monkeypatch.setattr(gitlab_api, "_DOWNLOAD_CHUNK", 4)
+        responses.get(f"{API}/projects/7/export/download", body=b"0123456789abcdef")
+        real_check = cancel.check
+        chunks = {"n": 0}
+
+        def check(where: str = "") -> None:
+            chunks["n"] += 1
+            if chunks["n"] == 2:
+                cancel.request(signal.SIGINT)
+            real_check(where)
+
+        monkeypatch.setattr(cancel, "check", check)
+        dest = tmp_path / "a.tar.gz"
+        with pytest.raises(OperationCancelled, match="during the export download"):
+            client.download_export(7, str(dest))
+        assert not dest.exists() and not (tmp_path / "a.tar.gz.part").exists()
+
+    def test_upload_reader_stops_at_an_interruption(self, tmp_path: Path) -> None:
+        import io
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+        from gitbit.gitlab_api import _CancellableReader
+
+        reader = _CancellableReader(io.BytesIO(b"archive-bytes"))
+        assert reader.read(7) == b"archive" and reader.tell() == 7
+        cancel.request(signal.SIGTERM)
+        with pytest.raises(OperationCancelled, match="during the archive upload"):
+            reader.read(4)
+
+    @responses.activate
+    def test_upload_is_not_sent_after_an_interruption(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        archive = tmp_path / "e.tar.gz"
+        archive.write_bytes(b"archive-bytes")
+        responses.post(f"{API}/projects/import", status=201, json={"id": 1})
+        cancel.request(signal.SIGINT)
+        with pytest.raises(OperationCancelled):
+            client.import_project(
+                str(archive),
+                namespace="g",
+                path="a",
+                name=None,
+                overwrite=True,
+                server_version=Version(19, 6),
+            )
+
+
+class TestAdversarialPagination:
+    """Review: paginate followed X-Next-Page forever, and later ended silently on
+    anomalies — a truncated list can make a verify comparison pass. Only a page
+    without X-Next-Page ends a list; every anomaly is a (non-retried) error that
+    names the endpoint path, never a URL or query."""
+
+    @responses.activate
+    def test_last_page_without_next_page_ends_the_list(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": "2"})
+        responses.get(f"{API}/users", json=[], headers={"X-Next-Page": ""})
+        assert list(client.paginate("/users")) == [{"id": 1}]
+
+    @responses.activate
+    def test_empty_page_announcing_more_is_an_error(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[], headers={"X-Next-Page": "2"})
+        with pytest.raises(GitLabAPIError, match="GET /users: empty page 1") as exc:
+            list(client.paginate("/users"))
+        assert "per_page" not in str(exc.value) and len(responses.calls) == 1
+
+    @responses.activate
+    @pytest.mark.parametrize("next_page", ["1", "0"])
+    def test_next_page_must_move_forward(self, client: GitLabClient, next_page: str) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": next_page})
+        with pytest.raises(GitLabAPIError, match="does not move forward"):
+            list(client.paginate("/users"))
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    @pytest.mark.parametrize("junk", ["2a", "-3", "\uff12", "1e3", " 4", "9" * 5000, "1234567890"])
+    def test_junk_next_page_is_an_api_error(self, client: GitLabClient, junk: str) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Next-Page": junk})
+        with pytest.raises(GitLabAPIError, match="invalid X-Next-Page") as exc:
+            list(client.paginate("/users"))
+        assert len(str(exc.value)) < 200
+
+    @responses.activate
+    def test_page_cap_is_an_api_error(self, sleeps: list) -> None:
+        client = GitLabClient(BASE, "glpat-api-token-xyz", sleep=sleeps.append, max_pages=3)
+        for page in range(1, 10):
+            responses.get(
+                f"{API}/users", json=[{"id": page}], headers={"X-Next-Page": str(page + 1)}
+            )
+        with pytest.raises(GitLabAPIError, match="more than 3 pages"):
+            list(client.paginate("/users"))
+        assert len(responses.calls) == 3
+
+    @responses.activate
+    def test_count_disagreeing_with_x_total_is_an_error(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}], headers={"X-Total": "5"})
+        with pytest.raises(GitLabAPIError, match="1 items listed but X-Total says 5"):
+            list(client.paginate("/users"))
+
+    @responses.activate
+    def test_matching_x_total_passes(self, client: GitLabClient) -> None:
+        responses.get(
+            f"{API}/users", json=[{"id": 1}], headers={"X-Total": "2", "X-Next-Page": "2"}
+        )
+        responses.get(f"{API}/users", json=[{"id": 2}], headers={"X-Total": "2"})
+        assert len(list(client.paginate("/users"))) == 2
+
+    @responses.activate
+    def test_a_list_body_is_required(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json={"not": "a list"})
+        with pytest.raises(GitLabAPIError, match="not a list"):
+            list(client.paginate("/users"))
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "pages",
+        [
+            [([], {"X-Next-Page": "2"})],  # empty page announcing more
+            [([{"name": "bug"}], {"X-Next-Page": "1"})],  # repeated page
+            [([{"name": "bug"}], {"X-Total": "3"})],  # truncated
+            [([{"name": "bug"}], {"X-Next-Page": "x"})],  # junk
+        ],
+        ids=["empty-with-next", "repeat", "x-total", "junk"],
+    )
+    def test_verify_never_passes_on_a_truncated_list(
+        self, client: GitLabClient, pages: list
+    ) -> None:
+        """Through verify: the destination label list is cut short by the
+        server; the comparison must not pass."""
+        from gitbit.verify import api_checks
+        from tests.fake_gitlab import FakeGitLab
+
+        src = FakeGitLab()
+        sp = src.add_project("g/a")
+        src.set(sp, "labels", [{"name": "bug"}, {"name": "feature"}, {"name": "ui"}])
+        for name in ("issues", "merge_requests", "releases", "snippets", "milestones"):
+            responses.get(f"{API}/projects/5/{name}", json=[], headers={"X-Total": "0"})
+        responses.get(f"{API}/projects/5/wikis", json=[])
+        for body, headers in pages:
+            responses.get(f"{API}/projects/5/labels", json=body, headers=headers)
+        dp = {"id": 5, "name": "a", "default_branch": "main", "description": ""}
+        with pytest.raises(GitLabAPIError):
+            api_checks(src, client, sp, dp)  # type: ignore[arg-type]
+
+    def test_client_for_passes_the_page_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TOK", "glpat-client-for")
+        server = SimpleNamespace(
+            url=BASE, token_env="TOK", ca_bundle=None, allowed_redirect_hosts=[]
+        )
+        assert client_for(server, max_pages=7)._max_pages == 7

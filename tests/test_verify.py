@@ -274,3 +274,70 @@ class TestFsckCheck:
         )
         check = fsck_check(str(tmp_path), timeout=10)
         assert not check.ok and check.detail == "error: object corrupt"
+
+
+class TestPrecreatedName:
+    def test_name_mismatch_is_a_warning_only_for_a_precreated_destination(self) -> None:
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp = src.add_project("g/a", name="App")
+        dp = dst.add_project("g/a", name="Renamed")
+        created = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert not created["name"].ok and created["name"].severity == "error"
+        precreated = {
+            c.name: c
+            for c in api_checks(src, dst, sp, dp, dest_precreated=True)  # type: ignore[arg-type]
+        }
+        name = precreated["name"]
+        assert not name.ok and name.severity == "warning"
+        assert "GitLab kept its name" in name.detail
+        same = api_checks(src, dst, sp, dict(dp, name="App"), dest_precreated=True)  # type: ignore
+        assert next(c for c in same if c.name == "name").ok
+
+
+class TestGroupLabels:
+    def test_parent_group_labels_on_the_source_are_ignored(self) -> None:
+        """Lab (18.11 and 19.4): GET /projects/:id/labels?include_ancestor_groups=false
+        still lists the parent group's labels (is_project_label false). Group
+        labels are not part of a project export, so they are not compared."""
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp = src.add_project("g/a")
+        dp = dst.add_project("g/a")
+        src.set(
+            sp,
+            "labels",
+            [
+                {"name": "bug", "is_project_label": True},
+                {"name": "group-wide", "is_project_label": False},
+                {"name": "legacy"},  # servers without the field: a project label
+            ],
+        )
+        dst.set(dp, "labels", [{"name": "bug"}, {"name": "legacy"}])
+        labels = next(c for c in api_checks(src, dst, sp, dp) if c.name == "labels")  # type: ignore
+        assert labels.ok and labels.detail == "all 2 present"
+        dst.set(dp, "labels", [{"name": "bug"}])
+        labels = next(c for c in api_checks(src, dst, sp, dp) if c.name == "labels")  # type: ignore
+        assert not labels.ok and labels.detail == "1 missing: legacy"
+
+
+class TestAttributesNotExported:
+    def test_topics_and_ci_config_path_are_warnings(self) -> None:
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp = src.add_project("g/a", topics=["b", "a"], ci_config_path="ci/x.yml")
+        dp = dst.add_project("g/a", topics=[], ci_config_path=None)
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        for name in ("topics", "ci_config_path"):
+            assert not checks[name].ok and checks[name].severity == "warning"
+            assert "not in GitLab's export" in checks[name].detail
+        assert "['a', 'b']" in checks["topics"].detail
+        dp.update(topics=["a", "b"], ci_config_path="ci/x.yml")
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert checks["topics"].ok and checks["ci_config_path"].ok
+
+    def test_unset_on_both_sides_passes(self) -> None:
+        src, dst = FakeGitLab(), FakeGitLab()
+        sp, dp = src.add_project("g/a"), dst.add_project("g/a", ci_config_path="")
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert checks["topics"].ok and checks["ci_config_path"].ok
+        sp["tag_list"] = ["old"]  # GitLab < 14.0 calls them tag_list
+        checks = {c.name: c for c in api_checks(src, dst, sp, dp)}  # type: ignore[arg-type]
+        assert not checks["topics"].ok

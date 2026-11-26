@@ -1023,6 +1023,17 @@ class MigrationGlobal(BaseModel):
                        local mirrors and verification reports.
         exclude_refs:  GitLab-internal ref namespaces never pushed or pruned.
         git_follow_redirects: As GlobalConfig.git_follow_redirects (default False).
+        preflight_author_scan_limit: Issues plus merge requests read per project
+                       to check their authors and assignees for user mapping
+                       (each kind gets at least half).
+        preflight_notes_per_item_limit: Comments read per issue or merge request.
+        preflight_notes_limit: Comments read per project in all.
+        api_max_pages: Most pages (of 100 items) one API list may have; more is
+                       an error (a misbehaving server cannot page forever).
+        max_archive_age: Seconds an export archive of an earlier run may be
+                       re-used (same source snapshot and SHA-256); older ones
+                       are exported again.
+                       preflight says which of these limits a project hit.
     """
 
     parallel: int = Field(default=2, ge=1, le=8)
@@ -1033,6 +1044,11 @@ class MigrationGlobal(BaseModel):
     work_dir: str = Field(default="~/.gitbit/migration", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
     git_follow_redirects: bool = False
+    preflight_author_scan_limit: int = Field(default=20000, ge=2)
+    preflight_notes_per_item_limit: int = Field(default=1000, ge=1)
+    preflight_notes_limit: int = Field(default=100000, ge=1)
+    api_max_pages: int = Field(default=10000, ge=1)
+    max_archive_age: int = Field(default=3600, ge=0)
 
     @field_validator("work_dir")
     @classmethod

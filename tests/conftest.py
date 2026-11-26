@@ -49,6 +49,16 @@ def _restore_excepthooks() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_interruption() -> Iterator[None]:
+    """An interruption requested by one test (cancel.request()) never leaks into another."""
+    from gitbit import cancel
+
+    cancel.reset()
+    yield
+    cancel.reset()
+
+
+@pytest.fixture(autouse=True)
 def _no_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the retry count but skip the backoff sleeps so tests stay fast."""
     from gitbit import git_ops

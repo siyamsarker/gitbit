@@ -11,8 +11,12 @@ EE → CE data loss warning; local git and git-lfs; free disk space.
 
 Project checks: source project exists; destination group exists; destination
 project absent / empty / non-empty; LFS usage versus the 'lfs' setting;
-import size limit; data GitLab does not export (counted where the API allows);
-project members who will not be mapped to the same user on the destination.
+import size limit; data GitLab does not export (counted where the API allows)
+and project attributes it leaves out (topics, ci_config_path); project
+members, and authors / assignees / commenters of issues and merge requests,
+who will not be mapped to the same user on the destination (see
+_contributor_findings for GitLab's rule; preflight_author_scan_limit caps
+the scan per project).
 """
 
 from __future__ import annotations
@@ -20,21 +24,27 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError
-from .migrate import MigrationContext, resolve
+from .journal import load_journal
+from .migrate import MigrationContext, ProjectPlan, resolve
 from .redact import clean
+from .verify import not_exported_attributes
 
 logger = logging.getLogger(__name__)
 
 # Data that GitLab's project export does not include, per GitLab's docs
-# (https://docs.gitlab.com/user/project/settings/import_export/), with the
-# API endpoint used to count it where one exists.
+# (https://docs.gitlab.com/user/project/settings/import_export/, "Project
+# items that are not exported"), with the API endpoint used to count it where
+# one exists. The docs list "Links between issues and linked items" and
+# "Links to related merge requests"; GitLab has no project-wide endpoint for
+# issue links (only GET /projects/:id/issues/:iid/links, one request per
+# issue), so they are named without a count.
 NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
     ("CI/CD variables", "/variables"),
     ("webhooks", "/hooks"),
@@ -46,7 +56,8 @@ NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
     ("project access tokens", "/access_tokens"),
     ("pipeline schedules (variables are not exported)", "/pipeline_schedules"),
     ("CI/CD job artifacts and traces", None),
-    ("links between issues and merge requests", None),
+    ("links between issues and linked items", None),
+    ("links to related merge requests", None),
 )
 
 
@@ -137,13 +148,12 @@ def _members_findings(
 ) -> list[Finding]:
     out: list[Finding] = []
     unmapped: list[str] = []
+    member_ids: set[Any] = set()
     for member in ctx.src.paginate(f"/projects/{source['id']}/members/all"):
-        user = src_users.get(member["id"], {})
-        public_email = (user.get("public_email") or "").strip().lower()
-        if not public_email:
-            unmapped.append(f"{member.get('username')} (no public email on source)")
-        elif public_email not in dst_emails:
-            unmapped.append(f"{member.get('username')} ({public_email} not found on destination)")
+        member_ids.add(member["id"])
+        problem = _mapping_problem(member["id"], src_users, dst_emails)
+        if problem:
+            unmapped.append(f"{member.get('username')} ({problem})")
     if unmapped:
         out.append(
             Finding(
@@ -155,7 +165,308 @@ def _members_findings(
                 + (" …" if len(unmapped) > 20 else ""),
             )
         )
+    out.extend(_contributor_findings(ctx, project, source, member_ids, src_users, dst_emails))
     return out
+
+
+def _name_clash(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+) -> list[Finding]:
+    """An error if another destination project in the namespace has the source's name.
+
+    A new project gets the source project's name, and GitLab refuses a name
+    another project in the namespace already has (HTTP 400 "Project namespace
+    name has already been taken"). An existing destination project is
+    overwritten without a name, so this is checked only when creating.
+    """
+    name = str(plan.source.get("name") or plan.path)
+    clashes = sorted(
+        str(p.get("path_with_namespace") or p.get("path"))
+        for p in ctx.dst.namespace_projects(plan.dest_namespace, name)
+        if p.get("name") == name
+    )
+    if not clashes:
+        return []
+    return [
+        Finding(
+            "error",
+            project.name,
+            f"destination project '{clashes[0]}' is already named '{name}' in '{plan.namespace}'; "
+            'GitLab would refuse the import ("Project namespace name has already been taken"). '
+            f"Rename that project, or pre-create {project.target_path} (gitbit then imports into "
+            "it and GitLab keeps its name)",
+        )
+    ]
+
+
+def _mapping_problem(
+    user_id: Any, src_users: dict[int, dict[str, Any]], dst_emails: set[str]
+) -> Optional[str]:
+    """Why GitLab will not map this source user to a destination user, or None."""
+    user = src_users.get(user_id)
+    if user is None:
+        return "unknown user on source"
+    public_email = (user.get("public_email") or "").strip().lower()
+    if not public_email:
+        return "no public email on source"
+    if public_email not in dst_emails:
+        return f"{public_email} not found on destination"
+    return None
+
+
+def _iid(value: Any) -> Optional[int]:
+    """A server-sent iid as a positive int, or None if it is not one.
+
+    It goes into an API path, so only an int or a string of ASCII digits is
+    accepted (never '../x', a negative number, a bool or a fullwidth digit).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    return None
+
+
+_END = object()
+
+
+@dataclass
+class _Scan:
+    """Result of _contributors(). Truncation is what the scan itself saw, never
+    a server-reported total."""
+
+    users: dict[Any, str] = field(default_factory=dict)
+    read: dict[str, int] = field(default_factory=dict)  # kind -> items read
+    more: dict[str, bool] = field(default_factory=dict)  # kind -> items left unread
+    notes_cut: int = 0  # items whose comments stopped at the per-item limit
+    notes_budget_hit: int = 0  # items whose comments were (partly) left: budget used up
+    unverifiable: int = 0  # issues / merge requests without a usable iid
+
+
+class _Lister:
+    """A lazily paginated list read in parts, with one item of look-ahead."""
+
+    def __init__(self, items: Any) -> None:
+        self._items = iter(items)
+        self._next: Any = _END
+        self.done = False
+
+    def take(self) -> Any:
+        """The next item, or _END (and done) when the list is exhausted."""
+        item, self._next = self._next, _END
+        if item is _END:
+            item = next(self._items, _END)
+        self.done = item is _END
+        return item
+
+    def peek_more(self) -> bool:
+        """True if an item is left (reads at most one more item / page)."""
+        if self._next is _END and not self.done:
+            self._next = next(self._items, _END)
+            self.done = self._next is _END
+        return not self.done
+
+
+def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
+    """Users who authored or are assigned to issues and merge requests, or wrote
+    their comments.
+
+    Three budgets (MigrationGlobal) keep preflight bounded and fair:
+      - preflight_author_scan_limit issues plus merge requests: issues are
+        read up to half of it, then merge requests up to what is left, then
+        more issues if the merge requests needed less;
+      - preflight_notes_per_item_limit comments per item;
+      - preflight_notes_limit comments in all.
+    Lists are paginated lazily (no further page once a budget is used up),
+    and whether something was left unread is decided by the scan itself (one
+    item of look-ahead), never by server-reported totals.
+    """
+    g = ctx.cfg.global_config
+    scan = _Scan()
+    params = {"state": "all", "scope": "all"}
+    listers = {
+        kind: _Lister(ctx.src.paginate(f"/projects/{source_id}/{kind}", params))
+        for kind in ("issues", "merge_requests")
+    }
+    notes_left = [g.preflight_notes_limit]
+
+    def add(person: Any) -> None:
+        if isinstance(person, dict) and person.get("id") is not None:
+            scan.users.setdefault(person["id"], str(person.get("username")))
+
+    def item_notes(kind: str, iid: int) -> None:
+        if notes_left[0] <= 0:
+            scan.notes_budget_hit += 1
+            return
+        allowed = min(g.preflight_notes_per_item_limit, notes_left[0])
+        taken = 0
+        for note in ctx.src.paginate(f"/projects/{source_id}/{kind}/{iid}/notes"):
+            if taken >= allowed:  # a comment is left unread
+                if allowed < g.preflight_notes_per_item_limit:
+                    scan.notes_budget_hit += 1
+                else:
+                    scan.notes_cut += 1
+                break
+            taken += 1
+            add(note.get("author"))
+        notes_left[0] -= taken
+
+    def read(kind: str, budget: int) -> int:
+        lister, count = listers[kind], 0
+        while count < budget:
+            item = lister.take()
+            if item is _END:
+                break
+            count += 1
+            add(item.get("author"))
+            add(item.get("assignee"))
+            for person in item.get("assignees") or []:
+                add(person)
+            iid = _iid(item.get("iid"))
+            if iid is None:
+                scan.unverifiable += 1
+            else:
+                item_notes(kind, iid)
+        scan.read[kind] = scan.read.get(kind, 0) + count
+        return count
+
+    limit = g.preflight_author_scan_limit
+    issues = read("issues", limit - limit // 2)
+    merge_requests = read("merge_requests", limit - issues)
+    read("issues", limit - issues - merge_requests)  # what merge requests did not need
+    for kind, lister in listers.items():
+        scan.more[kind] = lister.peek_more()
+    return scan
+
+
+def _contributor_findings(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    source: dict[str, Any],
+    member_ids: set[Any],
+    src_users: dict[int, dict[str, Any]],
+    dst_emails: set[str],
+) -> list[Finding]:
+    """Contributors whose issues, merge requests or comments will not be mapped.
+
+    GitLab's import maps a contribution to a destination user only through
+    the export's member list (tree/project/project_members.ndjson), and only
+    when, per https://docs.gitlab.com/user/project/settings/import_export/:
+    "Required users must exist on the destination GitLab instance" and
+    "Users must set a public email in their profiles on the source GitLab
+    instance that matches their confirmed primary email address on the
+    destination GitLab instance" — "If any of the previous conditions are not
+    met, user contributions are not mapped correctly. Instead, all GitLab
+    user associations are changed to the user who performed the import." An
+    export made with administrator access includes inherited members ("Inherited
+    project members as direct project members (if you have ... administrator
+    access to the instance)"), so the member list is GET .../members/all. The
+    lab confirmed that a non-member's issue and comment went to the importing
+    admin.
+    """
+    g = ctx.cfg.global_config
+    scan = _contributors(ctx, source["id"])
+    unmapped: list[str] = []
+    for user_id, username in scan.users.items():
+        if user_id in member_ids:
+            continue  # members are reported by _members_findings
+        reasons = ["not a project member"]
+        problem = _mapping_problem(user_id, src_users, dst_emails)
+        if problem:
+            reasons.append(problem)
+        unmapped.append(f"{username} ({'; '.join(reasons)})")
+    out: list[Finding] = []
+    if unmapped:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"{len(unmapped)} contributor(s) of issues, merge requests or comments will NOT "
+                "be mapped (GitLab maps contributions only to users in the export's member "
+                "list, project_members.ndjson); their work will be attributed to the importing "
+                "admin. Add them as project members on the source (with a public email that "
+                "matches their destination account) before migrating: "
+                + ", ".join(unmapped[:20])
+                + (" …" if len(unmapped) > 20 else ""),
+            )
+        )
+    capped: list[str] = []
+    if any(scan.more.values()):
+        counts = "; ".join(
+            f"{kind.replace('_', ' ')}: {scan.read[kind]} read"
+            + (", more not read" if scan.more[kind] else " (all)")
+            for kind in ("issues", "merge_requests")
+        )
+        capped.append(f"{counts} (preflight_author_scan_limit = {g.preflight_author_scan_limit})")
+    if scan.notes_cut:
+        capped.append(
+            f"comments cut at {g.preflight_notes_per_item_limit} on {scan.notes_cut} item(s) "
+            "(preflight_notes_per_item_limit)"
+        )
+    if scan.notes_budget_hit:
+        capped.append(
+            f"comments of {scan.notes_budget_hit} item(s) not (fully) read: "
+            f"preflight_notes_limit = {g.preflight_notes_limit} was used up"
+        )
+    if capped:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                "contributor scan capped: " + "; ".join(capped) + ". Contributors of what was "
+                "not read were not checked; raise the limits in migrate.json to check them all",
+            )
+        )
+    if scan.unverifiable:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                f"{scan.unverifiable} issue or merge request(s) had no usable iid from the "
+                "server; the authors of their comments are unverifiable and were not checked",
+            )
+        )
+    return out
+
+
+def _existing_data_finding(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+) -> Finding:
+    """The destination holds data and --force-overwrite was not given.
+
+    Fine (info) when the project's journal shows it is gitbit's own,
+    unfinished import: migrate resumes it. Otherwise an error.
+    """
+    journal = load_journal(ctx.work_dir, project.name)
+    if journal is not None and plan.dest is not None and int(plan.dest["id"]) in journal.uploads:
+        return Finding(
+            "info",
+            project.name,
+            f"{project.target_path} may still be importing gitbit's earlier upload; migrate "
+            "waits for it",
+        )
+    if journal is not None and journal.owns(plan.dest):
+        if journal.status != "succeeded":
+            return Finding(
+                "info",
+                project.name,
+                f"{project.target_path} holds gitbit's own unfinished import (journal: "
+                f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
+                "resumes it",
+            )
+        return Finding(
+            "error",
+            project.name,
+            f"{project.target_path} was already migrated by gitbit ({journal.updated_at}); "
+            "refusing to overwrite it",
+        )
+    return Finding(
+        "error",
+        project.name,
+        f"{project.target_path} already contains data; refusing to overwrite",
+    )
 
 
 def _project_checks(
@@ -176,6 +487,7 @@ def _project_checks(
 
     if plan.dest is None:
         out.append(Finding("info", project.name, f"will create {project.target_path}"))
+        out.extend(_name_clash(ctx, project, plan))
     elif plan.dest_is_empty:
         out.append(
             Finding("info", project.name, f"will overwrite empty project {project.target_path}")
@@ -189,13 +501,7 @@ def _project_checks(
             )
         )
     else:
-        out.append(
-            Finding(
-                "error",
-                project.name,
-                f"{project.target_path} already contains data; refusing to overwrite",
-            )
-        )
+        out.append(_existing_data_finding(ctx, project, plan))
 
     if max_import_bytes and size > max_import_bytes:
         out.append(
@@ -228,6 +534,16 @@ def _project_checks(
                 project.name,
                 "NOT included in GitLab exports — recreate manually on the destination: "
                 + ", ".join(not_exported),
+            )
+        )
+    lost = [f"{attr} {value!r}" for attr, value, _ in not_exported_attributes(plan.source) if value]
+    if lost:
+        out.append(
+            Finding(
+                "warning",
+                project.name,
+                "NOT carried by GitLab's export and not migrated (set them on the destination "
+                "by hand if needed): " + ", ".join(lost),
             )
         )
     out.extend(_members_findings(ctx, project, plan.source, src_users, dst_emails))

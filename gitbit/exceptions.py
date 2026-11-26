@@ -15,6 +15,7 @@ Each subclass represents a distinct failure category with different handling:
   GitOperationError — Transient git failure. Retried automatically (up to 5x).
   AuthError         — Credential failure. NOT retried; bad creds always fail.
   DiskSpaceError    — Pre-flight guard triggered. Free up disk before retrying.
+  RemoteNotFoundError — git says the remote repository does not exist. NOT retried.
   PrerequisiteError — A required tool or capability is missing (git too old,
                       git-lfs not installed). NOT retried.
   UnsafeLfsConfigError — A repository's committed .lfsconfig sets a key
@@ -23,6 +24,7 @@ Each subclass represents a distinct failure category with different handling:
   UnsafePathError   — A path gitbit writes to is a symlink, not owned by the
                       user, or of the wrong type. NOT retried.
   GitLabAPIError    — A GitLab REST API call failed or returned bad data.
+  OperationCancelled — The run was interrupted (SIGINT / SIGTERM). NOT retried.
   MigrationError    — A GitLab project migration step failed a safety check.
 
 Exception hierarchy:
@@ -37,10 +39,12 @@ Exception hierarchy:
     │       ├── TLSTrustOverrideError
     │       └── GitUrlRewriteError
     ├── RemoteRejectedError
+    ├── RemoteNotFoundError
     ├── UnsafeLfsConfigError
     ├── LockError
     ├── UnsafePathError
     ├── GitLabAPIError
+    ├── OperationCancelled
     └── MigrationError
 """
 
@@ -178,6 +182,20 @@ class RemoteRejectedError(GitMirrorError):
     """
 
 
+class RemoteNotFoundError(GitMirrorError):
+    """Raised when git reports that the remote repository does not exist.
+
+    Examples: GitLab's "A repository for this project does not exist yet"
+    (a project with no commits), "fatal: repository '<url>' not found" (an
+    HTTP 404, e.g. a wiki without pages) or "Repository not found".
+
+    Never retried: the answer is deterministic, so retrying only adds the
+    backoff (about 40 s per missing wiki). Not a GitOperationError, so a
+    caller that treats a missing repository as empty must catch it
+    explicitly.
+    """
+
+
 class UnsafeLfsConfigError(GitMirrorError):
     """Raised when a repository's .lfsconfig sets a key gitbit does not allow.
 
@@ -226,6 +244,15 @@ class GitLabAPIError(GitMirrorError):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+class OperationCancelled(GitMirrorError):
+    """Raised when the run was interrupted (SIGINT / SIGTERM) and work must stop.
+
+    Raised between stages, while waiting, and by a git command that was
+    stopped or never started because of the interruption (see cancel.py).
+    Never retried; the project is recorded as interrupted.
+    """
 
 
 class MigrationError(GitMirrorError):

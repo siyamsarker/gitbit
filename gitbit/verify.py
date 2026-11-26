@@ -11,11 +11,16 @@ every check with severity 'error' passes. Checks performed:
     mirror fsck — `git fsck --full` on the local mirror, when present.
 
   GitLab data (via the REST API):
-    default branch, name, description          (error on mismatch)
+    default branch, name, description          (error on mismatch; name is a
+                                                warning for a pre-created
+                                                destination project)
     visibility, archived                       (warning: GitLab may cap them)
+    topics, ci_config_path                     (warning: not in GitLab's export,
+                                                not migrated)
     issues, merge requests, releases, snippets,
     wiki pages                                 (counts must be equal)
-    labels, milestones                         (every source title must exist)
+    labels, milestones                         (every source title must exist;
+                                                source labels: project labels only)
     LFS storage                                (warning: statistics are async)
 
 Reports are written with fsutil.atomic_write() (mode 0600, never through a
@@ -120,6 +125,32 @@ def compare_refs(
     return Check(name, False, "; ".join(parts))
 
 
+def project_topics(project: dict[str, Any]) -> list[str]:
+    """A project's topics, sorted ('tag_list' on GitLab < 14.0)."""
+    return sorted(str(t) for t in (project.get("topics") or project.get("tag_list") or []))
+
+
+def not_exported_attributes(
+    src_project: dict[str, Any], dst_project: Optional[dict[str, Any]] = None
+) -> list[tuple[str, Any, Any]]:
+    """(attribute, source value, destination value) for each project attribute that
+    GitLab's export leaves out and gitbit does not migrate.
+
+    Verified in a real export archive (GitLab 18.11 and 19.4): the project's
+    topics and its CI/CD configuration file path (ci_config_path) are not in
+    it. Unset values are normalised ([] and ''), so 'unset' equals 'empty'.
+    """
+    dst_project = dst_project or {}
+    return [
+        ("topics", project_topics(src_project), project_topics(dst_project)),
+        (
+            "ci_config_path",
+            src_project.get("ci_config_path") or "",
+            dst_project.get("ci_config_path") or "",
+        ),
+    ]
+
+
 def _count_check(name: str, src: Optional[int], dst: Optional[int]) -> Check:
     if src is None and dst is None:
         return Check(name, True, "not available on either server")
@@ -155,12 +186,19 @@ def api_checks(
     dst: GitLabClient,
     src_project: dict[str, Any],
     dst_project: dict[str, Any],
+    *,
+    dest_precreated: bool = False,
 ) -> list[Check]:
-    """Compare GitLab-level data of two projects through the REST API."""
+    """Compare GitLab-level data of two projects through the REST API.
+
+    dest_precreated: the destination project existed before the import
+    (created by the user, then overwritten). GitLab keeps that project's
+    name, so a different name is the user's choice: a warning, not an error.
+    """
     checks: list[Check] = []
     for attr, severity in (
         ("default_branch", "error"),
-        ("name", "error"),
+        ("name", "warning" if dest_precreated else "error"),
         ("description", "error"),
         # GitLab may cap visibility to the target group's, and archiving is a
         # separate flag; report differences without failing the project.
@@ -176,7 +214,25 @@ def api_checks(
             if same
             else (f"source {src_project.get(attr)!r}, destination {dst_project.get(attr)!r}")
         )
+        if not same and attr == "name" and dest_precreated:
+            detail += " (the destination project existed before the import; GitLab kept its name)"
         checks.append(Check(attr, same, detail, severity=severity))
+
+    for attr, src_value, dst_value in not_exported_attributes(src_project, dst_project):
+        same = src_value == dst_value
+        checks.append(
+            Check(
+                attr,
+                same,
+                (
+                    ""
+                    if same
+                    else f"source {src_value!r}, destination {dst_value!r} (not in GitLab's "
+                    "export: set it on the destination by hand if it is needed)"
+                ),
+                severity="warning",
+            )
+        )
 
     sid, did = src_project["id"], dst_project["id"]
     counted = (
@@ -205,14 +261,19 @@ def api_checks(
     )
 
     # Source: project-level labels only (group labels are group data and are not
-    # part of a project export). Destination: include ancestor groups, because
-    # GitLab may attach imported labels to an existing group label.
+    # part of a project export). GitLab 18.11 and 19.4 still list the parent
+    # group's labels with include_ancestor_groups=false, marked
+    # is_project_label=false, so they are filtered out here too (a label
+    # without the field, from an older server, counts as a project label).
+    # Destination: include ancestor groups, because GitLab may attach
+    # imported labels to an existing group label.
+    src_labels = _list_or_empty(
+        src, f"/projects/{sid}/labels", {"include_ancestor_groups": "false"}
+    )
     checks.append(
         _subset_check(
             "labels",
-            _titles(
-                _list_or_empty(src, f"/projects/{sid}/labels", {"include_ancestor_groups": "false"})
-            ),
+            _titles(label for label in src_labels if label.get("is_project_label", True)),
             _titles(
                 _list_or_empty(dst, f"/projects/{did}/labels", {"include_ancestor_groups": "true"})
             ),
@@ -260,8 +321,18 @@ def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) ->
         return Check(name, False, str(e).splitlines()[0])
 
 
-def write_report(reports: list[VerifyReport], path: str) -> None:
+def write_report(
+    reports: list[VerifyReport],
+    path: str,
+    *,
+    interrupted: bool = False,
+    unverified: Sequence[str] = (),
+) -> None:
     """Write verification reports as JSON, atomically and owner-only (0600).
+
+    An interrupted run (Ctrl-C, SIGTERM, ...) is never reported as ok: the
+    payload then has "ok": false, "interrupted": true and the source paths of
+    the projects not verified in "unverified".
 
     The parent directory is resolved with resolve_trusted() (e.g. a --report
     path below a linked $HOME), created with secure_mkdir() (0700) if missing,
@@ -278,7 +349,9 @@ def write_report(reports: list[VerifyReport], path: str) -> None:
     path = os.path.join(parent, os.path.basename(path))
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "ok": all(r.ok for r in reports),
+        "ok": all(r.ok for r in reports) and not interrupted,
+        "interrupted": interrupted,
+        "unverified": list(unverified),
         "projects": [dict(asdict(r), ok=r.ok) for r in reports],
     }
     atomic_write(path, json.dumps(payload, indent=2))

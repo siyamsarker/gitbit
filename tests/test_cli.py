@@ -2063,3 +2063,53 @@ class TestPrivateFilesystem:
         assert result.exception is None or isinstance(result.exception, SystemExit)
         errors = [line for line in result.output.splitlines() if line.startswith("Error:")]
         assert len(errors) == 1 and "Cannot use" in errors[0] and str(anc) in errors[0]
+
+
+class TestInterruptedBatch:
+    """Ctrl-C / SIGTERM during sync-all: state saved, exit 128 + signal."""
+
+    @pytest.mark.parametrize("signum, code", [(2, 130), (15, 143)])
+    def test_interrupted_sync_all_saves_state_and_exits_with_the_signal_code(
+        self, tmp_path, signum: int, code: int
+    ) -> None:
+        import json
+        import signal as _signal
+
+        from gitbit import cancel, cli
+
+        config = _make_config_file(tmp_path)
+
+        def interrupted_batch(*args, **kwargs):
+            cancel.request(_signal.Signals(signum))
+            return [
+                RepoResult("RepoA", True, "ok"),
+                RepoResult("RepoB", False, "interrupted before it started", interrupted=True),
+            ]
+
+        with patch("gitbit.cli.run_parallel", side_effect=interrupted_batch):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == code
+        name = _signal.Signals(signum).name
+        assert f"Interrupted ({name})" in result.output
+        assert f"gitbit sync-all -c {config} --retry-failed" in result.output
+        state = json.loads(cli.STATE_FILE.read_text())
+        assert state["repos"]["RepoA"]["last_sync_status"] == "success"
+        assert state["repos"]["RepoB"]["last_sync_status"] == "interrupted"
+
+    def test_handlers_are_installed_only_around_the_batch(self, tmp_path) -> None:
+        import signal as _signal
+
+        config = _make_config_file(tmp_path)
+        seen = {}
+
+        def batch(*args, **kwargs):
+            seen["handler"] = _signal.getsignal(_signal.SIGINT)
+            return [_ok()]
+
+        before = _signal.getsignal(_signal.SIGINT)
+        with patch("gitbit.cli.run_parallel", side_effect=batch):
+            assert CliRunner().invoke(main, ["sync-all", "-c", config]).exit_code == 0
+        from gitbit import cancel
+
+        assert seen["handler"] is cancel._handler
+        assert _signal.getsignal(_signal.SIGINT) is before
