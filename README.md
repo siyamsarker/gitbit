@@ -8,7 +8,7 @@ Branches, tags, notes, and LFS objects — all of it, exactly as-is, verified SH
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square)](https://www.python.org/downloads/)
 [![MIT License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000?style=flat-square)](https://github.com/psf/black)
-[![Version](https://img.shields.io/badge/version-0.4.0-informational?style=flat-square)](https://github.com/siyamsarker/gitbit)
+[![Version](https://img.shields.io/badge/version-0.5.0-informational?style=flat-square)](https://github.com/siyamsarker/gitbit)
 
 </div>
 
@@ -477,6 +477,7 @@ A source project **without commits** is migrated too: GitLab creates no reposito
 - **TLS:** a server whose certificate is issued by a private CA needs `ca_bundle` for that server; an untrusted certificate fails at once (it is not retried) with a message naming the server and `ca_bundle` — or, when `ca_bundle` is set, saying that the configured bundle (its path) does not verify this server.
 - **Settings:** project export enabled on the source; **GitLab export** enabled as an import source on the destination (*Admin > Settings > General > Import and export settings*). Check the destination's *Maximum import size*.
 - **Groups:** the destination group(s) must already exist.
+- **Tested end to end** against real GitLab CE servers in Docker, with the usual flow (an empty, same-named project pre-created on the new server): 18.11.14 → 19.1.10 and 19.4.10 → 19.6.1, each with six projects (LFS, wiki, uploads, merged and closed merge requests with review comments, signed tags, git notes, releases, snippets, an empty project, Unicode paths), followed by `verify` and an independent field-by-field comparison of both servers. Not covered by that lab: export downloads redirected to object storage, the destination's *Maximum import size*, and multi-gigabyte archives — run the pilot step of the [runbook](#runbook) on your own servers first.
 
 ### User mapping
 
@@ -828,10 +829,10 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 
 ## Upgrading from 0.3.x
 
-- **Rotate HTTPS tokens used with 0.3.x.** Older versions embedded the token in the clone URL. It was saved in each mirror's `.git/config`, and a failed push printed it into `~/.gitbit/logs/gitbit.log` and `~/.gitbit/state.json`. 0.4.0 replaces the stored URL with the clean URL on the next fetch, but you should rotate those tokens and delete old log files.
-- **Pushes are now forced.** 0.3.x pushed without `+`, so a branch rewritten on the source was rejected and the destination silently kept the old history. 0.4.0 makes the destination identical to the source.
+- **Rotate HTTPS tokens used with 0.3.x.** Older versions embedded the token in the clone URL. It was saved in each mirror's `.git/config`, and a failed push printed it into `~/.gitbit/logs/gitbit.log` and `~/.gitbit/state.json`. 0.5.0 replaces the stored URL with the clean URL on the next fetch, but you should rotate those tokens and delete old log files.
+- **Pushes are now forced.** 0.3.x pushed without `+`, so a branch rewritten on the source was rejected and the destination silently kept the old history. 0.5.0 makes the destination identical to the source.
 - **LFS problems are now errors.** `"lfs": true` without git-lfs installed, or a repository that tracks LFS files with `"lfs": false`, now fails the repository instead of reporting success with missing files.
-- **Default `mirrors_dir` fixed.** When `mirrors_dir` was omitted, 0.3.x created mirrors in a literal `./~/.gitbit/mirrors` folder under the current directory. 0.4.0 uses your real home directory; existing repositories are cloned again there on the next run (no data is lost, the old folder can be deleted).
+- **Default `mirrors_dir` fixed.** When `mirrors_dir` was omitted, 0.3.x created mirrors in a literal `./~/.gitbit/mirrors` folder under the current directory. 0.5.0 uses your real home directory; existing repositories are cloned again there on the next run (no data is lost, the old folder can be deleted).
 - **Git 2.31+ is required** (was 2.29).
 - **Separate credentials:** `source_auth` / `dest_auth` are new; `auth` still works and applies to both.
 
