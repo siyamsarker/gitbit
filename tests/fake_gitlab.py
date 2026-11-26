@@ -43,6 +43,8 @@ class FakeGitLab:
         self.keep_temporary_name = False
         # True: DELETE /projects/:id only marks the project for deletion (GitLab 18.0+).
         self.delayed_deletion = False
+        # True: DELETE /projects/:id is done by a background job, after the answer (CE < 18.0).
+        self.async_deletion = False
         self.deleted: list[int] = []
         self.updates: list[tuple[int, dict[str, Any]]] = []
         self._next_id = 100
@@ -269,8 +271,10 @@ class FakeGitLab:
         if self.delayed_deletion:
             project["marked_for_deletion_on"] = "2026-12-03"
             project["path_with_namespace"] += f"-deletion_scheduled-{project_id}"
-        else:
+        elif not self.async_deletion:
             del self.projects[project_id]
+        # async_deletion (CE < 18.0): a background job deletes it later; until
+        # then it looks unchanged.
 
     def update_project(self, project_id: int, **attrs: Any) -> dict[str, Any]:
         """PUT /projects/:id."""

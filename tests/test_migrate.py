@@ -441,13 +441,32 @@ class TestFailedUploadCleanup:
         data = self._journal(world)
         assert data["uploads"] == [] and str(upload[0]) not in data["imported"]
 
-    def test_marked_for_deletion_is_reported_as_such(self, world: World) -> None:
+    @pytest.mark.parametrize("field", ["marked_for_deletion_on", "marked_for_deletion_at"])
+    def test_marked_for_deletion_is_reported_as_such(self, world: World, field: str) -> None:
         world.dst.add_project("g/app", name="App", empty_repo=True)
         world.dst.delayed_deletion = True
+        original = world.dst.delete_project
+
+        def delete(pid: int) -> None:
+            original(pid)
+            marked = world.dst.projects[pid]
+            marked[field] = marked.pop("marked_for_deletion_on")  # either field (versions)
+
+        world.dst.delete_project = delete  # type: ignore[method-assign]
         self._fail_import(world)
         result = world.run()
         assert "is marked for deletion" in result.message
         assert "retention period" in result.message
+
+    def test_deletion_still_in_progress_is_not_called_marked(self, world: World) -> None:
+        """Review L3: CE < 18.0 deletes in a background job, without marking."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.async_deletion = True
+        self._fail_import(world)
+        result = world.run()
+        assert "deletion of gitbit's failed upload" in result.message
+        assert "was requested and is in progress" in result.message
+        assert "marked for deletion" not in result.message
 
     def test_failed_delete_is_reported(self, world: World) -> None:
         world.dst.add_project("g/app", name="App", empty_repo=True)

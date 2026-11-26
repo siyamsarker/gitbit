@@ -614,8 +614,10 @@ def _discard_failed_upload(
         'failed' guards still apply).
 
     Otherwise it is only reported. DELETE marks a project for deletion: since
-    GitLab 18.0 it stays (marked_for_deletion_on) until the instance's
-    retention period ends; the project is looked up again to report which.
+    GitLab 18.0 it stays (marked_for_deletion_on / _at) until the instance's
+    retention period ends; before, a background job deletes it shortly after
+    the answer. The project is looked up again to report which: gone,
+    marked for deletion, or (found, not marked) deletion in progress.
     The upload leaves the journal's uploads (its import ended) and, once
     deleted, its imported entry. Every outcome is logged and added to
     `notes`. A missing project is simply forgotten.
@@ -674,13 +676,21 @@ def _discard_failed_upload(
         return
     if after is None:
         _note(notes, project, f"deleted gitbit's failed upload {where}")
-    else:
+    elif after.get("marked_for_deletion_on") or after.get("marked_for_deletion_at"):
         _note(
             notes,
             project,
             f"gitbit's failed upload {where} is marked for deletion; GitLab removes it at the "
             "end of the instance's deletion retention period (an administrator can delete it "
             "permanently earlier)",
+        )
+    else:
+        # GitLab < 18.0 (CE): DELETE removes the project in a background job.
+        _note(
+            notes,
+            project,
+            f"deletion of gitbit's failed upload {where} was requested and is in progress "
+            "(GitLab deletes it in a background job)",
         )
 
 
