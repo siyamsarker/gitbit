@@ -15,7 +15,10 @@ failure (the failure is recorded; nothing is assumed to have worked):
                  import, or with --force-overwrite.
   4. Export    — schedule, wait, stream the archive to disk (kept as a
                  backup), check its integrity, and check its git bundle has
-                 exactly the source branches and tags from the snapshot.
+                 exactly the source branches and tags from the snapshot. An
+                 export still running on the source (e.g. from an
+                 interrupted run) is waited for and never used; this run's
+                 own export is scheduled after it ends (_schedule_export).
   5. Import    — upload with overwrite=true (with a unique temporary name
                  when overwriting, see temporary_name(): the finished project
                  takes the existing project's name), wait, and fail on any
@@ -111,7 +114,18 @@ _EXPORT_START_TIMEOUT = 600.0
 # writes export files when judging whether an archive is fresh.
 _CLOCK_SKEW = 120.0
 
+# export_status values (GET /projects/:id/export; docs.gitlab.com/api/
+# project_import_export, and app/models/project.rb export_status, which also
+# returns 'failed'): none, queued, started, finished, failed,
+# regeneration_in_progress. These mean an export job is queued or running.
 _EXPORT_RUNNING = ("queued", "started", "regeneration_in_progress")
+
+# GitLab refuses POST /projects/:id/export while an export of the project by
+# the same user is queued or started: HTTP 400 "An export is already running
+# or queued for this project. Please try again once it's done."
+# (lib/api/project_export.rb rescues Project::ExportAlreadyInProgress, raised
+# by app/models/project.rb check_duplicate_export!; lab: 18.11 -> 19.1).
+_EXPORT_ALREADY_RUNNING = "an export is already running or queued"
 
 # Download attempts for a finished export archive.
 _DOWNLOAD_ATTEMPTS = 3
@@ -391,6 +405,74 @@ def _wait(
         ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else interval)
 
 
+def _export_already_running(error: GitLabAPIError) -> bool:
+    """True for GitLab's refusal to schedule an export while one is queued or
+    running (HTTP 400, _EXPORT_ALREADY_RUNNING); any other error is not."""
+    return error.status == 400 and _EXPORT_ALREADY_RUNNING in str(error).lower()
+
+
+def _schedule_export(
+    ctx: MigrationContext, project: MigrationProject, source_id: int
+) -> tuple[str, Optional[float]]:
+    """Schedule this run's own export; return (export_status read just before
+    scheduling it, server time of the scheduling or None).
+
+    An export still queued or running on the source - e.g. one an
+    interrupted run scheduled - makes GitLab refuse the request (HTTP 400,
+    _export_already_running). gitbit then polls GET /projects/:id/export
+    until that export ends (status finished, failed or none), and schedules
+    its own export again (repeated if yet another export started meanwhile).
+    It never downloads that earlier export: it may have started before this
+    run's source snapshot, and a change between its start and the snapshot
+    (an issue or comment, which the archive's bundle check cannot see) would
+    be missing from the destination although the freeze check passes.
+    POST /projects/:id/export first removes the user's previous export file
+    (lib/api/project_export.rb remove_export_for_user), so the earlier
+    export's archive is gone once this run's is scheduled; check_export()
+    still rejects an archive older than the scheduling.
+
+    The wait is bounded by stage_timeout from the first refusal and stops at
+    Ctrl-C / SIGTERM (OperationCancelled). Any other API error is raised.
+
+    Raises:
+        MigrationError:     The earlier export did not end within stage_timeout.
+        OperationCancelled: Interrupted while waiting.
+        GitLabAPIError:     Any other failure to read the status or schedule.
+    """
+    g = ctx.cfg.global_config
+    start: Optional[float] = None
+    while True:
+        before = ctx.src.export_status(source_id)
+        if start is None or before not in _EXPORT_RUNNING:
+            try:
+                return before, ctx.src.schedule_export(source_id)
+            except GitLabAPIError as e:
+                if not _export_already_running(e):
+                    raise
+            if start is None:
+                start = ctx.clock()
+                logger.warning(
+                    "[%s] GitLab is still running an earlier export of %s (%s); waiting for it "
+                    "to end before exporting (an export that may have started before this "
+                    "run's source snapshot is never used)",
+                    project.name,
+                    project.source_path,
+                    _server_text(before),
+                )
+        elapsed = ctx.clock() - start
+        if elapsed > g.stage_timeout:
+            raise MigrationError(
+                f"an export of {project.source_path} that was already queued or running on the "
+                "source (e.g. started by an interrupted run) did not end within "
+                f"{g.stage_timeout}s (last status: {_server_text(before)}); gitbit schedules "
+                "its own export only after it ends and never uses that one (it may predate "
+                "this run's source snapshot) - if it is stuck, check the source server's "
+                "Sidekiq logs"
+            )
+        cancel.check(f"while waiting for an earlier export of {project.source_path} to end")
+        ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else g.poll_interval)
+
+
 def export_project(
     ctx: MigrationContext, project: MigrationProject, source_id: int
 ) -> tuple[str, Optional[float]]:
@@ -399,8 +481,7 @@ def export_project(
     Returns:
         (archive path, server time when the export was scheduled or None).
     """
-    before = ctx.src.export_status(source_id)
-    scheduled_at = ctx.src.schedule_export(source_id)
+    before, scheduled_at = _schedule_export(ctx, project, source_id)
     saw_running = False
 
     def done(status: str, elapsed: float) -> bool:

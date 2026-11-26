@@ -242,6 +242,30 @@ class TestInterruptedMigration:
         assert state["repos"]["g__app"]["last_sync_status"] == "interrupted"
         assert world.dst.calls == []
 
+    def test_sigint_while_waiting_for_an_earlier_export_exits_130(
+        self, world: World, config: str
+    ) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        world.src.earlier_export = ["started"]
+        original = world.src.export_status
+
+        def export_status(project_id: int) -> str:
+            if "schedule-refused" in world.src.calls:
+                cancel.request(signal.SIGINT)
+            return original(project_id)
+
+        world.src.export_status = export_status  # type: ignore[method-assign]
+        result = invoke("migrate", "-c", config, "--yes")
+        assert result.exit_code == 130, result.output
+        assert "while waiting for an earlier export of g/app to end" in result.output
+        assert f"gitbit migrate -c {config} --retry-failed" in result.output
+        state = json.loads(cli.STATE_FILE.read_text())
+        assert state["repos"]["g__app"]["last_sync_status"] == "interrupted"
+        assert world.src.calls == ["schedule-refused"] and world.dst.calls == []
+
 
 class TestEveryGitCommandIsInterruptible:
     """Review: preflight and verify run git too; a hangup must not leave it running."""
