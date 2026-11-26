@@ -211,6 +211,60 @@ class TestNeverExportedWording:
         assert "links between issues and merge requests" not in info
 
 
+class TestIssueLinks:
+    """GitLab's export leaves out links between issues: preflight counts them per
+    project (one GET .../issues/:iid/links per issue the contributor scan reads)."""
+
+    def _issues(self, world: World, links: dict[int, list]) -> None:
+        world.src.set(world.sp, "issues", [{"iid": iid} for iid in links])
+        for iid, items in links.items():
+            world.src.set(world.sp, f"issues/{iid}/links", items)
+
+    def test_links_are_counted_and_reported(self, world: World) -> None:
+        self._issues(
+            world,
+            {1: [{"issue_link_id": 7}], 2: [{"issue_link_id": 7}], 3: [{"issue_link_id": 8}]},
+        )
+        warning = next(m for m in messages(run(world), "warning") if "issue link" in m)
+        assert warning.startswith("2 issue link(s) will NOT be migrated:")
+        assert "not in GitLab's export" in warning
+
+    def test_no_links_no_warning(self, world: World) -> None:
+        self._issues(world, {1: [], 2: []})
+        assert not any("issue link" in m for m in messages(run(world), "warning"))
+
+    def test_a_capped_scan_gives_a_lower_bound(self, world: World) -> None:
+        world.cfg.global_config.preflight_author_scan_limit = 2
+        world.src.set(world.sp, "merge_requests", [])
+        self._issues(world, {i: [{"issue_link_id": i}] for i in range(1, 6)})
+        warning = next(m for m in messages(run(world), "warning") if "issue link" in m)
+        assert warning.startswith("at least 2 issue link(s) will NOT be migrated")
+        assert "counted on the first 2 issue(s)" in warning
+        assert "preflight_author_scan_limit = 2" in warning
+
+    def test_a_capped_scan_without_links_says_so(self, world: World) -> None:
+        world.cfg.global_config.preflight_author_scan_limit = 2
+        world.src.set(world.sp, "merge_requests", [])
+        self._issues(world, {i: [] for i in range(1, 6)})
+        warning = next(m for m in messages(run(world), "warning") if "issue link" in m)
+        assert warning.startswith("issue links: none found (counted on the first 2 issue(s)")
+
+    def test_links_of_merge_requests_are_not_requested(self, world: World) -> None:
+        paths: list[str] = []
+        original = world.src.get_or_none
+
+        def get_or_none(path: str, params: Any = None) -> Any:
+            paths.append(path)
+            return original(path, params)
+
+        world.src.get_or_none = get_or_none  # type: ignore[method-assign]
+        world.src.set(world.sp, "merge_requests", [{"iid": 4}])
+        self._issues(world, {1: []})
+        run(world)
+        links = [p for p in paths if p.endswith("/links")]
+        assert links == [f"/projects/{world.sp['id']}/issues/1/links"]
+
+
 class TestContributorMapping:
     """Lab: bob authored an issue and a comment but was not a project member; the
     import attributed both to root and preflight said nothing. GitLab maps

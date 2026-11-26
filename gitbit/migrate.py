@@ -896,6 +896,7 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
             dry_run=False,
             exclude_refs=g.exclude_refs,
             git_follow_redirects=g.git_follow_redirects,
+            stage_names=("Git parity fetch", "Git parity push"),
         )
         if not result.success:
             if result.interrupted:
@@ -935,7 +936,14 @@ def verify_project(
         report.checks.append(_refs_check(ctx, project, "wiki_refs", True, source))
 
     report.checks.extend(
-        api_checks(ctx.src, ctx.dst, source, dest, dest_precreated=dest_precreated)
+        api_checks(
+            ctx.src,
+            ctx.dst,
+            source,
+            dest,
+            dest_precreated=dest_precreated,
+            issue_link_limit=g.preflight_author_scan_limit,
+        )
     )
     wiki_mirror, wiki_label = os.path.join(g.mirrors_dir, WIKI_DIR, project.name), "wiki"
     if not os.path.lexists(wiki_mirror):

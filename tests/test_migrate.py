@@ -197,6 +197,11 @@ class TestHappyPath:
         assert (
             world.sync.call_args_list[0][1]["exclude_refs"] == world.cfg.global_config.exclude_refs
         )
+        # Lab: a parity push failure was logged as "Export failed:".
+        assert world.sync.call_args_list[0][1]["stage_names"] == (
+            "Git parity fetch",
+            "Git parity push",
+        )
 
     def test_wiki_is_synced_when_it_has_content(self, world: World) -> None:
         world.src_wiki = {"refs/heads/main": "d" * 40}

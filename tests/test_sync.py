@@ -326,6 +326,30 @@ class TestExportRepo:
         assert "push failed" in result.message
 
 
+class TestStageNamesInTheLog:
+    """Lab: a migration's parity push failure was logged as 'Export failed:'."""
+
+    def test_default_names(self, mocker, tmp_path: Path, caplog) -> None:
+        (tmp_path / "TestRepo").mkdir()
+        mocker.patch("gitbit.sync.git_ops.push_mirror", side_effect=GitOperationError("x"))
+        export_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False)
+        assert "[TestRepo] Export failed: x" in caplog.text
+
+    def test_given_names_for_fetch_and_push(self, mocker, tmp_path: Path, caplog) -> None:
+        stages = ("Git parity fetch", "Git parity push")
+        mocker.patch("gitbit.sync.git_ops.clone_mirror", side_effect=GitOperationError("f"))
+        sync_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False, stage_names=stages)
+        assert "[TestRepo] Git parity fetch failed: f" in caplog.text
+        (tmp_path / "TestRepo").mkdir()
+        mocker.patch("gitbit.sync.git_ops.fetch_mirror")
+        mocker.patch("gitbit.sync.git_ops.uses_lfs", return_value=False)
+        mocker.patch("gitbit.sync.git_ops.check_lfsconfig")
+        mocker.patch("gitbit.sync.git_ops.push_mirror", side_effect=GitOperationError("p"))
+        sync_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False, stage_names=stages)
+        assert "[TestRepo] Git parity push failed: p" in caplog.text
+        assert "Export failed" not in caplog.text and "Import failed" not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # sync_repo
 # ---------------------------------------------------------------------------

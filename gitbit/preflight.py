@@ -11,8 +11,9 @@ EE → CE data loss warning; local git and git-lfs; free disk space.
 
 Project checks: source project exists; destination group exists; destination
 project absent / empty / non-empty; LFS usage versus the 'lfs' setting;
-import size limit; data GitLab does not export (counted where the API allows)
-and project attributes it leaves out (topics, ci_config_path); project
+import size limit; data GitLab does not export (counted where the API allows,
+issue links per issue within the contributor scan's budget) and project
+attributes it leaves out (topics, ci_config_path); project
 members, and authors / assignees / commenters of issues and merge requests,
 who will not be mapped to the same user on the destination (see
 _contributor_findings for GitLab's rule; preflight_author_scan_limit caps
@@ -34,7 +35,7 @@ from .exceptions import GitMirrorError
 from .journal import load_journal
 from .migrate import MigrationContext, ProjectPlan, resolve
 from .redact import clean
-from .verify import not_exported_attributes
+from .verify import LinkTally, not_exported_attributes, positive_iid
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,8 @@ logger = logging.getLogger(__name__)
 # one exists. The docs list "Links between issues and linked items" and
 # "Links to related merge requests"; GitLab has no project-wide endpoint for
 # issue links (only GET /projects/:id/issues/:iid/links, one request per
-# issue), so they are named without a count.
+# issue), so they are named here without a count and counted per project by
+# the contributor scan, within its budget (_issue_link_findings).
 NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
     ("CI/CD variables", "/variables"),
     ("webhooks", "/hooks"),
@@ -214,21 +216,6 @@ def _mapping_problem(
     return None
 
 
-def _iid(value: Any) -> Optional[int]:
-    """A server-sent iid as a positive int, or None if it is not one.
-
-    It goes into an API path, so only an int or a string of ASCII digits is
-    accepted (never '../x', a negative number, a bool or a fullwidth digit).
-    """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value > 0 else None
-    if isinstance(value, str) and value.isascii() and value.isdigit() and int(value) > 0:
-        return int(value)
-    return None
-
-
 _END = object()
 
 
@@ -243,6 +230,7 @@ class _Scan:
     notes_cut: int = 0  # items whose comments stopped at the per-item limit
     notes_budget_hit: int = 0  # items whose comments were (partly) left: budget used up
     unverifiable: int = 0  # issues / merge requests without a usable iid
+    links: LinkTally = field(default_factory=LinkTally)  # links of the issues read
 
 
 class _Lister:
@@ -271,7 +259,7 @@ class _Lister:
 
 def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
     """Users who authored or are assigned to issues and merge requests, or wrote
-    their comments.
+    their comments; and the links of the issues read (scan.links).
 
     Three budgets (MigrationGlobal) keep preflight bounded and fair:
       - preflight_author_scan_limit issues plus merge requests: issues are
@@ -324,11 +312,13 @@ def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
             add(item.get("assignee"))
             for person in item.get("assignees") or []:
                 add(person)
-            iid = _iid(item.get("iid"))
+            iid = positive_iid(item.get("iid"))
             if iid is None:
                 scan.unverifiable += 1
             else:
                 item_notes(kind, iid)
+                if kind == "issues":
+                    scan.links.read(ctx.src, source_id, iid)
         scan.read[kind] = scan.read.get(kind, 0) + count
         return count
 
@@ -368,6 +358,7 @@ def _contributor_findings(
     """
     g = ctx.cfg.global_config
     scan = _contributors(ctx, source["id"])
+    out: list[Finding] = _issue_link_findings(ctx, project, scan)
     unmapped: list[str] = []
     for user_id, username in scan.users.items():
         if user_id in member_ids:
@@ -377,7 +368,6 @@ def _contributor_findings(
         if problem:
             reasons.append(problem)
         unmapped.append(f"{username} ({'; '.join(reasons)})")
-    out: list[Finding] = []
     if unmapped:
         out.append(
             Finding(
@@ -429,6 +419,39 @@ def _contributor_findings(
             )
         )
     return out
+
+
+def _issue_link_findings(
+    ctx: MigrationContext, project: MigrationProject, scan: _Scan
+) -> list[Finding]:
+    """A warning with the project's issue links, which GitLab does not export.
+
+    Counted on the issues the contributor scan read (one GET
+    /projects/:id/issues/:iid/links per issue, within its budget); when
+    issues were left unread the count is a lower bound and says so.
+    """
+    count, capped = scan.links.count, scan.more.get("issues", False)
+    if not count and not capped:
+        return []
+    limit = ctx.cfg.global_config.preflight_author_scan_limit
+    where = (
+        f" (counted on the first {scan.read.get('issues', 0)} issue(s); more were not read: "
+        f"preflight_author_scan_limit = {limit})"
+        if capped
+        else ""
+    )
+    if count:
+        what = f"{'at least ' if capped else ''}{count} issue link(s) will NOT be migrated"
+    else:
+        what = "issue links: none found"
+    return [
+        Finding(
+            "warning",
+            project.name,
+            f"{what}{where}: links between issues are not in GitLab's export; recreate them "
+            "on the destination by hand",
+        )
+    ]
 
 
 def _existing_data_finding(
