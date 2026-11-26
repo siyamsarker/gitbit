@@ -614,7 +614,7 @@ Read-only. For each project it checks:
 | Local mirrors | `git fsck --full` finds corruption |
 | Visibility, archived flag, LFS storage size, topics, CI/CD configuration path, issue links | Reported as **warnings** (GitLab may cap visibility; statistics update asynchronously; topics, `ci_config_path` and links between issues are not in the export — `issue_links` is the source's count, one request per issue for up to `preflight_author_scan_limit` issues — the same limit as `preflight`, so both report the same number; `Ctrl-C` stops it at the next issue) |
 
-It prints one line per project, writes a JSON report (`--report FILE`, default `work_dir/reports/verify-<time>.json`) and exits `1` if anything failed. An interrupted `verify` still writes the report for the projects verified so far, with `"ok": false`, `"interrupted": true` and the projects not verified in `"unverified"`, and exits with the signal's code.
+It prints one line per project, writes a JSON report (`--report FILE`, default `work_dir/reports/verify-<time>.json`) and exits `1` if anything failed. An interrupted `verify` still writes the report for the projects verified so far, with `"ok": false`, `"interrupted": true` and the projects not verified — including the one it stopped in — in `"unverified"`, and exits with the signal's code.
 
 ---
 

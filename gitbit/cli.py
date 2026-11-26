@@ -99,7 +99,7 @@ from .config import (
     load_migration_config,
     validate_config,
 )
-from .exceptions import GitMirrorError
+from .exceptions import GitMirrorError, OperationCancelled
 from .fsutil import resolve_trusted, restrict_file, secure_mkdir
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
@@ -1254,9 +1254,15 @@ def verify_cmd(
                 break
             try:
                 report = verify_project(ctx, project)
+            except OperationCancelled:
+                break  # this project and the rest stay "unverified"
             except GitMirrorError as e:
                 report = VerifyReport(project.name, project.source_path, project.target_path)
                 report.checks.append(Check("verify", False, str(e)))
+            if cancel.requested():
+                # Interrupted while verifying it: a check may have recorded the
+                # interruption as a failure; the project counts as unverified.
+                break
             reports.append(report)
             tag = "OK  " if report.ok else "FAIL"
             _echo(f"  [{tag}] {project.source_path} -> {project.target_path}: {report.summary()}")

@@ -442,6 +442,8 @@ def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) ->
     try:
         git_ops.fsck_mirror(mirror_dir, timeout=timeout)
         return Check(name, True, "no corruption")
+    except OperationCancelled:
+        raise  # interrupted: the project is unverified, not failed
     except GitMirrorError as e:
         return Check(name, False, str(e).splitlines()[0])
 

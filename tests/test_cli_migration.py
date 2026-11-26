@@ -372,6 +372,38 @@ class TestInterruptedVerifyReport:
         data = json.loads(report.read_text())
         assert data["ok"] is False and data["interrupted"] is True
 
+    @pytest.mark.parametrize("where", ["raised", "swallowed"])
+    def test_the_project_verify_stopped_in_is_unverified(
+        self, world: World, config: str, tmp_path: Path, mocker: Any, where: str
+    ) -> None:
+        """Review L-a: the project an interruption stopped was listed as checked
+        and FAILED (check "verify: interrupted") instead of unverified."""
+        import signal
+
+        from gitbit import cancel
+
+        assert world.run().success
+
+        def interrupted(ctx: Any, project: Any) -> Any:
+            cancel.request(signal.SIGINT)
+            if where == "raised":
+                raise OperationCancelled("interrupted (SIGINT): git ls-remote")
+            # A check that turned the interruption into a failure must not count either.
+            from gitbit.verify import Check, VerifyReport
+
+            report = VerifyReport(project.name, project.source_path, project.target_path)
+            report.checks.append(Check("fsck g__app", False, "interrupted (SIGINT)"))
+            return report
+
+        mocker.patch("gitbit.cli.verify_project", side_effect=interrupted)
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 130, result.output
+        assert "[FAIL]" not in result.output
+        data = json.loads(report.read_text())
+        assert data["ok"] is False and data["interrupted"] is True
+        assert data["projects"] == [] and data["unverified"] == ["g/app"]
+
     def test_complete_report_says_not_interrupted(
         self, world: World, config: str, tmp_path: Path
     ) -> None:

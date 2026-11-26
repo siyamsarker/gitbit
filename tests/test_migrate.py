@@ -1340,6 +1340,24 @@ class TestLsAndVerifyBranches:
         wiki = next(c for c in report.checks if c.name == "wiki_refs")
         assert wiki.ok and wiki.detail == "0 refs identical"
 
+    @pytest.mark.parametrize("side", ["source", "destination"])
+    def test_an_interrupted_ls_remote_is_not_a_failed_check(
+        self, world: World, mocker: Any, side: str
+    ) -> None:
+        """Review L-a: Ctrl-C during git ls-remote propagates (never a FAIL check)."""
+        from gitbit.exceptions import OperationCancelled
+
+        assert world.run().success
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url.startswith(SRC_URL if side == "source" else DST_URL):
+                raise OperationCancelled("interrupted (SIGINT): git ls-remote")
+            return dict(REFS)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with pytest.raises(OperationCancelled):
+            migrate.verify_project(world.ctx, world.project)
+
     def test_verify_includes_fsck_of_local_mirrors(self, world: World, mocker: Any) -> None:
         assert world.run().success
         mirrors = Path(world.cfg.global_config.mirrors_dir)

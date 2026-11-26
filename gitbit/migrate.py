@@ -1095,6 +1095,8 @@ def _refs_check(
             exclude=secrets,
             follow_redirects=g.git_follow_redirects,
         )
+    except OperationCancelled:
+        raise  # interrupted: the project is unverified, not failed
     except RemoteNotFoundError as e:
         if not (wiki and confirmed_empty()):
             return Check(label, False, f"cannot list the source refs: {e}")
@@ -1124,6 +1126,8 @@ def _refs_check(
                 f"empty by the API: {e}",
             )
         dst_refs = {}
+    except OperationCancelled:
+        raise
     except GitMirrorError as e:
         return Check(label, False, f"cannot list the destination refs: {e}")
     return compare_refs(label, src_refs, dst_refs, g.exclude_refs)

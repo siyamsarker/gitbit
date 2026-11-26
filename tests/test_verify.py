@@ -277,6 +277,17 @@ class TestFsckCheck:
         check = fsck_check(str(tmp_path), timeout=10)
         assert not check.ok and check.detail == "error: object corrupt"
 
+    def test_an_interrupted_fsck_is_not_a_failed_check(self, tmp_path: Path, mocker) -> None:
+        """Review L-a: Ctrl-C during git fsck propagates (the project is unverified)."""
+        from gitbit.exceptions import OperationCancelled
+
+        mocker.patch(
+            "gitbit.verify.git_ops.fsck_mirror",
+            side_effect=OperationCancelled("interrupted (SIGINT): git fsck"),
+        )
+        with pytest.raises(OperationCancelled):
+            fsck_check(str(tmp_path), timeout=10)
+
 
 class TestPrecreatedName:
     def test_name_mismatch_is_a_warning_only_for_a_precreated_destination(self) -> None:
