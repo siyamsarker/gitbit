@@ -316,3 +316,40 @@ class TestEveryGitCommandIsInterruptible:
         run = mocker.patch("gitbit.cli.run_parallel")
         result = invoke("migrate", "-c", config)
         assert result.exit_code == 129 and not run.called
+
+
+class TestInterruptedVerifyReport:
+    @pytest.mark.parametrize("signum, code", [(15, 143), (1, 129)])
+    def test_interrupt_before_any_project_writes_a_failed_report(
+        self, world: World, config: str, mocker: Any, tmp_path: Path, signum: int, code: int
+    ) -> None:
+        """Confirmation review: an interrupted verify wrote "ok": true."""
+        import signal
+
+        from gitbit import cancel
+
+        real_install = cancel.install_handlers
+
+        def install_then_interrupt() -> Any:
+            restore = real_install()
+            cancel.request(signal.Signals(signum))
+            return restore
+
+        mocker.patch("gitbit.cli.cancel.install_handlers", side_effect=install_then_interrupt)
+        verify = mocker.patch("gitbit.cli.verify_project")
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == code, result.output
+        assert not verify.called
+        data = json.loads(report.read_text())
+        assert data["ok"] is False and data["interrupted"] is True
+        assert data["unverified"] == ["g/app"] and data["projects"] == []
+
+    def test_complete_report_says_not_interrupted(
+        self, world: World, config: str, tmp_path: Path
+    ) -> None:
+        assert world.run().success
+        report = tmp_path / "v.json"
+        assert invoke("verify", "-c", config, "--report", str(report)).exit_code == 0
+        data = json.loads(report.read_text())
+        assert data["ok"] is True and data["interrupted"] is False and data["unverified"] == []

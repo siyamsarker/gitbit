@@ -321,8 +321,18 @@ def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) ->
         return Check(name, False, str(e).splitlines()[0])
 
 
-def write_report(reports: list[VerifyReport], path: str) -> None:
+def write_report(
+    reports: list[VerifyReport],
+    path: str,
+    *,
+    interrupted: bool = False,
+    unverified: Sequence[str] = (),
+) -> None:
     """Write verification reports as JSON, atomically and owner-only (0600).
+
+    An interrupted run (Ctrl-C, SIGTERM, ...) is never reported as ok: the
+    payload then has "ok": false, "interrupted": true and the source paths of
+    the projects not verified in "unverified".
 
     The parent directory is resolved with resolve_trusted() (e.g. a --report
     path below a linked $HOME), created with secure_mkdir() (0700) if missing,
@@ -339,7 +349,9 @@ def write_report(reports: list[VerifyReport], path: str) -> None:
     path = os.path.join(parent, os.path.basename(path))
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "ok": all(r.ok for r in reports),
+        "ok": all(r.ok for r in reports) and not interrupted,
+        "interrupted": interrupted,
+        "unverified": list(unverified),
         "projects": [dict(asdict(r), ok=r.ok) for r in reports],
     }
     atomic_write(path, json.dumps(payload, indent=2))

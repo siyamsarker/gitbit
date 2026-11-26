@@ -291,6 +291,10 @@ def snapshot(ctx: MigrationContext, project: MigrationProject) -> Snapshot:
     return Snapshot(repo_refs, wiki_refs, int(events[0]["id"]) if events else None)
 
 
+class _StillRunning(MigrationError):
+    """A GitLab export or import did not finish within stage_timeout (it may still run)."""
+
+
 def _wait(
     ctx: MigrationContext,
     label: str,
@@ -311,7 +315,7 @@ def _wait(
         if done(status, elapsed):
             return
         if elapsed > ctx.cfg.global_config.stage_timeout:
-            raise MigrationError(
+            raise _StillRunning(
                 f"{label} did not finish within {ctx.cfg.global_config.stage_timeout}s "
                 f"(last status: {_server_text(status)})"
             )
@@ -508,18 +512,40 @@ def await_import(ctx: MigrationContext, project: MigrationProject, pid: int) -> 
 def _settle_uploads(ctx: MigrationContext, project: MigrationProject, journal: Journal) -> None:
     """Resolve every upload of an earlier run whose import was not seen to end.
 
-    Each recorded upload is looked up by its project ID: gone, or its import
-    failed -> dropped; still running (or finished) -> waited for, so a second
-    import is never started while one may be running. A finished import
-    becomes the journal's completed import.
+    Each recorded upload is looked up by its project ID, and adopted only if
+    that project's created_at is the one recorded at upload time (an ID that
+    now names another project is dropped; the destination is then not
+    gitbit's). Gone, or its import failed or finished but was rejected ->
+    dropped. Still running -> waited for; if it is still running after
+    stage_timeout, it stays in the journal and the project fails ("retry
+    later"), so a second import is never started while one may run. A
+    finished import becomes the journal's completed import.
+
+    Raises:
+        MigrationError:     GitLab is still importing an earlier upload.
+        OperationCancelled: Interrupted while waiting (the upload stays recorded).
     """
     name = project.name
     for pid in list(journal.uploads):
-        if ctx.dst.project(pid) is None:
+        upload = ctx.dst.project(pid)
+        if upload is None:
             logger.warning(
                 "[%s] gitbit's earlier upload (project ID %s) no longer exists", name, pid
             )
             journal.uploads.remove(pid)
+            continue
+        recorded = journal.imported.get(str(pid))
+        if recorded is None or upload.get("created_at") != recorded:
+            logger.warning(
+                "[%s] project ID %s is not gitbit's earlier upload any more (created %s, "
+                "recorded %s); not adopting it",
+                name,
+                pid,
+                upload.get("created_at"),
+                recorded,
+            )
+            journal.uploads.remove(pid)
+            journal.imported.pop(str(pid), None)
             continue
         status = str(ctx.dst.import_status(pid).get("import_status"))
         if status in ("failed", "none"):
@@ -531,6 +557,13 @@ def _settle_uploads(ctx: MigrationContext, project: MigrationProject, journal: J
         )
         try:
             dest = await_import(ctx, project, pid)
+        except _StillRunning as e:
+            _save(ctx, journal)
+            raise MigrationError(
+                f"GitLab is still importing {project.target_path} (upload project ID {pid}); "
+                f"gitbit will not start a second import. Retry later: "
+                f"{_command(ctx, '--retry-failed')}"
+            ) from e
         except MigrationError as e:
             logger.warning("[%s] gitbit's earlier import did not succeed: %s", name, e)
             journal.uploads.remove(pid)
@@ -953,7 +986,9 @@ def migrate_project(
                 )
             if previous.uploads and not dry_run:
                 # Never start an import while an earlier one may still run.
+                journal, stage = previous, "import"  # a failure here is recorded
                 _settle_uploads(ctx, project, previous)
+                journal, stage = None, "resolve"
                 plan = resolve(ctx, project)
         owned = previous is not None and previous.owns(plan.dest)
         if plan.dest is not None and not plan.dest_is_empty and not ctx.force_overwrite:

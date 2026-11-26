@@ -1617,3 +1617,78 @@ class TestJournalScope:
         ]
         assert world.run().success
         assert world.src.calls.count("download") == 2
+
+
+class TestSettleFollowUps:
+    """Confirmation review: a still-running upload must never be dropped, and an
+    upload is adopted only if its project's created_at is the recorded one."""
+
+    def _interrupt_during_import(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+
+        original = world.dst.import_status
+
+        def interrupted(pid: int) -> dict:
+            cancel.request(signal.SIGINT)
+            return {"import_status": "started"}
+
+        world.dst.import_status = interrupted  # type: ignore[method-assign]
+        result = world.run()
+        assert result.interrupted
+        assert "to resume: gitbit migrate -c migrate.json --retry-failed" in result.message
+        cancel.reset()
+        world.dst.import_status = original  # type: ignore[method-assign]
+
+    def _journal(self, world: World) -> dict:
+        path = Path(world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+        return json.loads(path.read_text())
+
+    def test_upload_still_running_after_the_timeout_is_kept(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.import_statuses = [{"import_status": "started"}]
+        world.cfg.global_config.stage_timeout = 60
+        first = world.run()
+        assert not first.success and "did not finish" in first.message
+        upload = self._journal(world)["uploads"]
+        assert len(upload) == 1
+        second = world.run()  # GitLab is still importing
+        assert not second.success
+        assert f"GitLab is still importing g/app (upload project ID {upload[0]})" in (
+            second.message
+        )
+        assert "gitbit migrate -c migrate.json --retry-failed" in second.message
+        assert world.dst.calls == ["import"]  # exactly one upload
+        assert self._journal(world)["uploads"] == upload
+        world.dst.import_statuses = [{"import_status": "finished"}]
+        assert world.run().success
+        assert world.dst.calls == ["import"]
+
+    def test_interrupted_while_waiting_for_an_earlier_upload_names_the_command(
+        self, world: World
+    ) -> None:
+        self._interrupt_during_import(world)
+        upload = self._journal(world)["uploads"]
+        import signal
+
+        from gitbit import cancel
+
+        world.dst.import_status = lambda pid: (  # type: ignore[method-assign]
+            cancel.request(signal.SIGTERM) or {"import_status": "started"}
+        )
+        result = world.run()
+        assert result.interrupted
+        assert "to resume: gitbit migrate -c migrate.json --retry-failed" in result.message
+        assert self._journal(world)["uploads"] == upload
+
+    def test_reused_id_with_another_created_at_is_not_adopted(self, world: World) -> None:
+        self._interrupt_during_import(world)  # create path: the upload is at the target path
+        upload = self._journal(world)["uploads"][0]
+        world.dst.projects[upload]["created_at"] = "2031-01-01T00:00:00Z"  # not our project
+        world.dst.import_statuses = [{"import_status": "finished"}]
+        result = world.run()
+        assert not result.success
+        assert "gitbit did not import (no matching journal)" in result.message
+        assert world.dst.calls == ["import"] and world.sync.call_count == 0
+        assert self._journal(world)["uploads"] == []

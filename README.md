@@ -572,7 +572,7 @@ Each project has a journal, `work_dir/journal/<project>.json` (mode `0600`), wri
 
 | What happened | What the rerun does |
 | :--- | :--- |
-| An upload whose import was not seen to end (interrupted, timed out) | **First** looks the upload up by its project ID and waits for GitLab's import if it is still running; it never uploads again while that import may run. With `overwrite`, GitLab imports into a new project at a temporary path and moves it to the target path when it finishes, so until then the target path still shows the old (e.g. pre-created) project. A finished import is continued; a failed or vanished one is dropped |
+| An upload whose import was not seen to end (interrupted, timed out) | **First** looks the upload up by its project ID and waits for GitLab's import if it is still running; it never uploads again while that import may run. With `overwrite`, GitLab imports into a new project at a temporary path and moves it to the target path when it finishes, so until then the target path still shows the old (e.g. pre-created) project. A finished import is continued; a failed or vanished one is dropped, and so is a project ID whose creation time is not the recorded one (it is not Gitbit's upload any more). If the import is still running after `stage_timeout`, the upload stays recorded and the project fails with "GitLab is still importing …; retry later" |
 | Failure before the import (resolve, export, download, upload) | Starts again; an export archive is re-used only if its SHA-256 still matches, the source is unchanged and it is younger than `max_archive_age` |
 | Import failed (or finished with failed relations) | Imports again — **without** `--force-overwrite`, because the destination is Gitbit's own import |
 | Failure after the import (parity, verify, freeze) | Resumes at the Git parity step if the source is unchanged; exports and imports again if it changed (always after a failed freeze check). A `verify` failure caused by the import itself (data GitLab did not import) is **not** fixed by this: use `--force-overwrite` (below) |
@@ -602,7 +602,7 @@ Read-only. For each project it checks:
 | Local mirrors | `git fsck --full` finds corruption |
 | Visibility, archived flag, LFS storage size, topics, CI/CD configuration path | Reported as **warnings** (GitLab may cap visibility; statistics update asynchronously; topics and `ci_config_path` are not in the export) |
 
-It prints one line per project, writes a JSON report (`--report FILE`, default `work_dir/reports/verify-<time>.json`) and exits `1` if anything failed.
+It prints one line per project, writes a JSON report (`--report FILE`, default `work_dir/reports/verify-<time>.json`) and exits `1` if anything failed. An interrupted `verify` still writes the report for the projects verified so far, with `"ok": false`, `"interrupted": true` and the projects not verified in `"unverified"`, and exits with the signal's code.
 
 ---
 

@@ -1260,7 +1260,13 @@ def verify_cmd(
             path = report_path or os.path.join(
                 ctx.subdir("reports"), f"verify-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
             )
-            write_report(reports, path)
+            done = {r.project for r in reports}
+            write_report(
+                reports,
+                path,
+                interrupted=cancel.requested(),
+                unverified=[p.source_path for p in selected if p.name not in done],
+            )
         except GitMirrorError as e:
             _echo(f"Error: cannot write the report: {e}", err=True)
             sys.exit(1)
