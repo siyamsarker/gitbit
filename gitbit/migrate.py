@@ -31,8 +31,12 @@ Every completed step is recorded in the project's journal (journal.py). A
 rerun of a failed or interrupted project resumes where it is safe: at the
 parity step when gitbit's import finished and the source is unchanged, by
 waiting for an import GitLab is still running, by re-using the export
-archive when its SHA-256 matches, or by exporting again when the source
-changed. Every failure message names the exact command to run.
+archive when its SHA-256 matches (and it is younger than max_archive_age),
+or by exporting again when the source changed. An upload whose import was
+not seen to end is always waited for first (_settle_uploads): a second
+import never starts while one may run. --force-overwrite restarts the
+project from the export. Every failure message names the exact command to
+run.
 
 Ctrl-C / SIGTERM (cancel.py) stops a project at the next stage or status
 poll; it is recorded as interrupted.

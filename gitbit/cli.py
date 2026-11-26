@@ -1033,8 +1033,9 @@ _force_overwrite_option = click.option(
     is_flag=True,
     default=False,
     help=(
-        "Allow overwriting destination projects that already contain data. "
-        "Their existing data is DESTROYED."
+        "Allow overwriting destination projects that already contain data, and "
+        "export and import each selected project again from scratch (also after a "
+        "completed import). Their existing data is DESTROYED."
     ),
 )
 

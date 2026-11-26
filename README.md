@@ -512,6 +512,8 @@ Also per GitLab's documentation: members with the Owner role are imported as Mai
 | `global.preflight_author_scan_limit` | `20000` | Issues plus merge requests per project whose authors and assignees `preflight` checks for user mapping |
 | `global.preflight_notes_per_item_limit` | `1000` | Comments per issue / merge request whose authors `preflight` checks |
 | `global.preflight_notes_limit` | `100000` | Comments per project whose authors `preflight` checks |
+| `global.api_max_pages` | `10000` | Most pages (100 items each) one GitLab API list may have. A list that is longer, an empty page that announces more, a page number that does not move forward or a count that disagrees with `X-Total` is an **error** (never a silently shorter list that could let `verify` pass) |
+| `global.max_archive_age` | `3600` | Seconds an export archive from an earlier run may be re-used by a retry (same source snapshot and SHA-256); older archives are exported again |
 | `gitlab.*.url` | — | Server base URL (no `/api/v4`) |
 | `gitlab.*.token_env` | — | Environment variable holding the admin token |
 | `gitlab.*.username` / `ca_bundle` | `oauth2` / — | As in [HTTPS authentication](#https-token-based) |
@@ -555,7 +557,7 @@ gitbit migrate -c migrate.json --retry-failed
 
 1. **Resolve** — the source project exists, the destination group exists, and LFS usage matches the `lfs` setting.
 2. **Snapshot** — records every source ref (repository and wiki) and the newest project event.
-3. **Overwrite guard** — a destination project at the same path is only replaced if it is **empty** (no commits, issues or merge requests — e.g. the project you created first), or if the project's journal shows it is Gitbit's own **unfinished** import (see [Retrying](#retrying-a-failed-or-interrupted-project)). Any other project with data stops the project unless you pass `--force-overwrite`, which **destroys** its data.
+3. **Overwrite guard** — a destination project at the same path is only replaced if it is **empty** (no commits, issues or merge requests — e.g. the project you created first), or if the project's journal shows it is Gitbit's own **unfinished** import (see [Retrying](#retrying-a-failed-or-interrupted-project)). Any other project with data stops the project unless you pass `--force-overwrite`, which **destroys** its data and always exports and imports the project again.
 4. **Export** — schedules a fresh export, waits, downloads the archive into `work_dir/exports/` (kept as a backup), checks gzip integrity, rejects an archive older than the export request, and checks the archive's git bundle contains exactly the source's branches and tags.
 5. **Import** — uploads with `overwrite=true` (without a name when the destination project exists) and waits. Any `failed_relations` reported by GitLab (data GitLab could not import) **fails the project**.
 6. **Git parity sync** — mirrors the repository and wiki from source to destination with the Git engine (LFS first, forced refs, prune). After a frozen export this changes nothing. A repository or wiki without refs on the source is skipped.
@@ -566,21 +568,26 @@ gitbit migrate -c migrate.json --retry-failed
 
 ### Retrying a failed or interrupted project
 
-Each project has a journal, `work_dir/journal/<project>.json` (mode `0600`), written at every step: the completed steps, the source snapshot, the export archive and its SHA-256, whether the destination project existed before, and the ID and creation time of every destination project Gitbit's import created. A rerun (`gitbit migrate -c migrate.json --retry-failed`, or `--only group/app`) uses it:
+Each project has a journal, `work_dir/journal/<project>.json` (mode `0600`), written at every step: the completed steps, the source snapshot, the export archive with its SHA-256 and download time, whether the destination project existed before, the ID and creation time of every destination project Gitbit's import created, the uploads whose import was not seen to end, and the source and destination paths and server URLs. A journal is only used for the migration it was written for: if a path or server URL in it differs from the config, the project fails with what differs (move the file away to start that project from scratch). A rerun (`gitbit migrate -c migrate.json --retry-failed`, or `--only group/app`) uses it:
 
 | What happened | What the rerun does |
 | :--- | :--- |
-| Failure before the import (resolve, export, download) | Starts again; an export archive whose SHA-256 still matches is re-used if the source is unchanged |
-| Import uploaded, but failed / timed out / interrupted while GitLab ran it | Waits for GitLab's import if it is still running (and continues if it succeeded); otherwise imports again — **without** `--force-overwrite`, because the destination is Gitbit's own import |
-| Failure after the import (parity, verify, freeze) | Resumes at the Git parity step if the source is unchanged; exports and imports again if it changed (always after a failed freeze check) |
-| The migration succeeded | Refused (the project may be in use); `--force-overwrite` migrates it again and destroys the destination's data |
-| The destination project is not Gitbit's import (another ID or creation time) | Refused unless `--force-overwrite` |
+| An upload whose import was not seen to end (interrupted, timed out) | **First** looks the upload up by its project ID and waits for GitLab's import if it is still running; it never uploads again while that import may run. With `overwrite`, GitLab imports into a new project at a temporary path and moves it to the target path when it finishes, so until then the target path still shows the old (e.g. pre-created) project. A finished import is continued; a failed or vanished one is dropped |
+| Failure before the import (resolve, export, download, upload) | Starts again; an export archive is re-used only if its SHA-256 still matches, the source is unchanged and it is younger than `max_archive_age` |
+| Import failed (or finished with failed relations) | Imports again — **without** `--force-overwrite`, because the destination is Gitbit's own import |
+| Failure after the import (parity, verify, freeze) | Resumes at the Git parity step if the source is unchanged; exports and imports again if it changed (always after a failed freeze check). A `verify` failure caused by the import itself (data GitLab did not import) is **not** fixed by this: use `--force-overwrite` (below) |
+| The migration succeeded | Refused (the project may be in use) |
+| The destination project is not Gitbit's import (another ID, or another creation time) | Refused |
 
-Every failure message ends with the exact command to run (with your config path), e.g. `to retry: gitbit migrate -c migrate.json --retry-failed - it resumes at the git parity step if the source is unchanged…`, or `--only group/app --force-overwrite` where that is the only way.
+`--force-overwrite` always **restarts** the project: it exports and imports again (overwriting the destination and destroying its data), whatever the journal says was done — also after a completed import or a successful migration, and for a destination Gitbit did not import. It still waits for an import of Gitbit's that may be running first. An import that finishes while the target path holds a different project than the upload fails the project.
+
+Every failure message ends with the exact command to run (with your config path), e.g. `to retry: gitbit migrate -c migrate.json --retry-failed - it resumes at the git parity step if the source is unchanged…`; a `verify` failure also names `gitbit migrate -c migrate.json --only group/app --force-overwrite` for the case where the import lost data, and a refusal names it where it is the only way.
 
 ### Interrupting a migration
 
-`Ctrl-C` (SIGINT) or SIGTERM stops `migrate` cleanly: no new project starts, a running project stops at its next step or status poll (an export download or archive upload at its next chunk), and running `git` / `git-lfs` processes — each runs in its own process group — get SIGTERM, then SIGKILL after 5 seconds, so nothing is left running. The summary is printed, finished projects are recorded as usual and the others as `interrupted` (in the state file and the journal), and Gitbit exits with **130** (SIGINT) or **143** (SIGTERM). A second `Ctrl-C` kills the `git` processes at once. An import GitLab already started keeps running on the server; `gitbit migrate -c migrate.json --retry-failed` waits for it. `sync-all`, `import-all` and `export-all` behave the same way.
+`Ctrl-C` (SIGINT), SIGTERM, a closed terminal or ssh session (SIGHUP) and SIGQUIT stop `migrate` cleanly: no new project starts, a running project stops at its next step or status poll (an export download or archive upload at its next chunk), and running `git` / `git-lfs` processes get SIGTERM to their whole process group, then SIGKILL after 5 seconds — including a helper process that ignores SIGTERM after `git` itself has exited — so nothing is left running. (Each `git` runs in its own process group, so the terminal's signals never reach it directly; Gitbit stops it. A group is only signalled while Gitbit has not yet reaped its `git`, so an unrelated process can never be hit.) The summary is printed, finished projects are recorded as usual and the others as `interrupted` (in the state file and the journal), and Gitbit exits with **130** (SIGINT), **143** (SIGTERM), **129** (SIGHUP) or **131** (SIGQUIT). A second signal kills the `git` processes at once but cannot interrupt the saving of the state. An import GitLab already started keeps running on the server; `gitbit migrate -c migrate.json --retry-failed` waits for it.
+
+Every command that runs `git` — `sync`, `sync-all`, `import-all`, `export-all`, `preflight`, `migrate`, `verify` — handles these signals the same way (`verify` writes its report for the projects verified so far). `Ctrl-C` at `migrate`'s confirmation prompt simply aborts. SIGKILL (`kill -9`) to Gitbit itself cannot be handled: its running `git` processes then continue until they finish or reach their own timeout.
 
 ### `verify`
 
@@ -850,8 +857,10 @@ Credential safety and subprocess hygiene are first-class concerns in Gitbit.
 | :--- | :--- |
 | `0` | All repositories processed successfully |
 | `1` | One or more repositories failed, invalid input was provided, pre-flight found a blocking error, or verification found a mismatch |
-| `130` | `sync-all`, `import-all`, `export-all` or `migrate` was interrupted with `Ctrl-C` (SIGINT); results so far are saved, the rest recorded as `interrupted` |
+| `130` | A command that runs `git` (`sync`, `sync-all`, `import-all`, `export-all`, `preflight`, `migrate`, `verify`) was interrupted with `Ctrl-C` (SIGINT); results so far are saved, batch commands record the rest as `interrupted` |
 | `143` | The same, interrupted with SIGTERM |
+| `129` | The same, interrupted by a hangup (SIGHUP: the terminal or ssh session closed) |
+| `131` | The same, interrupted with SIGQUIT |
 
 Failed repositories are reported in the summary and do not interrupt processing of the rest of the batch.
 
