@@ -155,6 +155,13 @@ def is_temporary_name(name: str) -> bool:
     return bool(_TEMPORARY_NAME_RE.match(name))
 
 
+def is_upload_path(target_path: str, path: str) -> bool:
+    """True if `path` is where GitLab puts an overwrite import of `target_path`
+    until it finishes: '<target path>-<32 lowercase hex digits>' (lab, 19.1 and
+    19.6), in the same namespace."""
+    return re.fullmatch(re.escape(target_path) + _UPLOAD_SUFFIX_RE, path) is not None
+
+
 @dataclass
 class MigrationContext:
     """Everything a migration step needs, shared by all worker threads."""
@@ -614,7 +621,7 @@ def _discard_failed_upload(
     recorded = journal.imported.get(str(pid))
     if recorded is None or upload.get("created_at") != recorded:
         problems.append(f"its created_at {upload.get('created_at')} is not the recorded {recorded}")
-    if not re.fullmatch(re.escape(project.target_path) + _UPLOAD_SUFFIX_RE, path):
+    if not is_upload_path(project.target_path, path):
         problems.append(f"its path is not {project.target_path}-<32 hex digits>")
     where = f"{_server_text(path)} (project ID {pid})"
     if problems:

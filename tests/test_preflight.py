@@ -172,12 +172,39 @@ class TestDestinationName:
         assert messages(run(world), "error") == []
 
     def test_precreated_destination_is_not_checked(self, world: World) -> None:
-        # Overwrite sends no name; GitLab keeps the pre-created project's own.
+        # Overwrite sends a temporary name; the project keeps the pre-created one.
         world.dst.add_project("g/app", name="App", empty_repo=True)
         findings = run(world)
         assert messages(findings, "error") == []
         assert any("will overwrite empty project g/app" in m for m in messages(findings, "info"))
-        assert world.dst.searches == []
+        assert "App" not in world.dst.searches  # no name clash check
+
+
+class TestLeftoverUploads:
+    """Lab (19.1): a failed overwrite import leaves '<target path>-<32 hex>' with a
+    full repository copy. preflight reports such projects; only migrate deletes,
+    and only gitbit's own (journal) failed uploads."""
+
+    def test_unrecorded_leftover_is_a_warning(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        left = world.dst.add_project("g/app-" + "0123456789abcdef" * 2)
+        warning = next(m for m in messages(run(world), "warning") if "failed GitLab import" in m)
+        assert f"g/app-{'0123456789abcdef' * 2} (project ID {left['id']})" in warning
+        assert "not recorded as gitbit's upload" in warning and "by hand" in warning
+
+    def test_gitbits_own_upload_is_info(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        world.dst.import_statuses = [{"import_status": "started"}]
+        world.cfg.global_config.stage_timeout = 60
+        assert not world.run().success  # the upload stays recorded, still importing
+        info = [m for m in messages(run(world), "info") if "gitbit's upload" in m]
+        assert len(info) == 1 and "migrate waits for it" in info[0]
+        assert not any("failed GitLab import" in m for m in messages(run(world), "warning"))
+
+    @pytest.mark.parametrize("path", ["g/app-tools", "g/app-" + "0" * 31, "g/apps-" + "0" * 32])
+    def test_other_projects_are_not_leftovers(self, world: World, path: str) -> None:
+        world.dst.add_project(path, name="x app")
+        assert not any("failed GitLab import" in m for m in messages(run(world), "warning"))
 
 
 class TestAttributesNotExported:

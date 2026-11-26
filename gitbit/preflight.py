@@ -33,7 +33,7 @@ from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError
 from .journal import load_journal
-from .migrate import MigrationContext, ProjectPlan, resolve
+from .migrate import MigrationContext, ProjectPlan, is_upload_path, resolve
 from .redact import clean
 from .verify import LinkTally, not_exported_attributes, positive_iid
 
@@ -454,6 +454,46 @@ def _issue_link_findings(
     ]
 
 
+def _leftover_findings(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+) -> list[Finding]:
+    """Projects at '<target path>-<32 hex>' in the target namespace.
+
+    That is where GitLab runs an overwrite import; a failed one stays there
+    with a full repository copy (lab, 19.1). One recorded in the project's
+    journal as gitbit's upload is waited for (or, failed, deleted) by
+    migrate: info. Any other is only reported: migrate never deletes it.
+    """
+    journal = load_journal(ctx.work_dir, project.name)
+    uploads = set(journal.uploads) if journal is not None else set()
+    out: list[Finding] = []
+    for found in ctx.dst.namespace_projects(plan.dest_namespace, plan.path):
+        path = str(found.get("path_with_namespace") or "")
+        if not is_upload_path(project.target_path, path):
+            continue
+        where = f"{path} (project ID {found.get('id')})"
+        if found.get("id") in uploads:
+            out.append(
+                Finding(
+                    "info",
+                    project.name,
+                    f"{where} is gitbit's upload whose import was not seen to end; migrate "
+                    "waits for it (and deletes it if GitLab's import failed)",
+                )
+            )
+        else:
+            out.append(
+                Finding(
+                    "warning",
+                    project.name,
+                    f"{where} looks like what a failed GitLab import leaves (a full copy of "
+                    "the repository) and is not recorded as gitbit's upload, so gitbit will "
+                    "not delete it: check it and delete it by hand if it is not needed",
+                )
+            )
+    return out
+
+
 def _existing_data_finding(
     ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
 ) -> Finding:
@@ -525,6 +565,7 @@ def _project_checks(
         )
     else:
         out.append(_existing_data_finding(ctx, project, plan))
+    out.extend(_leftover_findings(ctx, project, plan))
 
     if max_import_bytes and size > max_import_bytes:
         out.append(
