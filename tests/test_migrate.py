@@ -775,6 +775,20 @@ class TestExportFailures:
         result = world.run()
         assert not result.success and "export job failed" in result.message
 
+    def test_export_status_failed_fails_at_once(self, world: World) -> None:
+        """GitLab's export_status is 'failed' when the export job failed
+        (app/models/project.rb export_status); it is not waited out."""
+        world.src.export_statuses = ["started", "failed"]
+        result = world.run()
+        assert not result.success
+        assert "export of g/app failed: GitLab reports the export failed" in result.message
+        assert world.now < 100 and "download" not in world.src.calls
+
+    def test_an_earlier_failed_export_is_not_this_runs_failure(self, world: World) -> None:
+        world.src.export_before = "failed"
+        world.src.export_statuses = ["failed", "failed", "started", "finished"]
+        assert world.run().success
+
     def test_export_never_starts(self, world: World) -> None:
         world.src.export_statuses = ["none"]
         world.cfg.global_config.stage_timeout = 100000

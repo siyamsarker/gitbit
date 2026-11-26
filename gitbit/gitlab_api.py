@@ -834,6 +834,11 @@ class GitLabClient:
             The server's clock at scheduling time (from the HTTP Date header) as
             a Unix timestamp, or None if the server sent no usable Date header.
             Used to reject a stale archive left over from an earlier export.
+
+        Raises:
+            GitLabAPIError: e.g. HTTP 400 "An export is already running or queued
+                            for this project..." while an export is queued or
+                            running (migrate._schedule_export waits for it).
         """
         resp = self._request("POST", f"/projects/{project_id}/export", ok=(200, 201, 202))
         resp = _required(resp, f"POST /projects/{project_id}/export")
@@ -843,7 +848,12 @@ class GitLabClient:
             return None
 
     def export_status(self, project_id: int) -> str:
-        """Return export_status: none, queued, started, finished, regeneration_in_progress."""
+        """Return export_status (GET /projects/:id/export) for the token's user.
+
+        none, queued, started, finished or regeneration_in_progress
+        (docs.gitlab.com/api/project_import_export), or failed (GitLab's
+        app/models/project.rb export_status: the export job failed).
+        """
         return str(self.get(f"/projects/{project_id}/export")["export_status"])
 
     def download_export(self, project_id: int, dest: str) -> int:

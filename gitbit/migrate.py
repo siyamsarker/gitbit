@@ -498,6 +498,13 @@ def export_project(
         return saw_running or before != "finished" or elapsed >= _EXPORT_SWITCH_WINDOW
 
     def failed(status: str, elapsed: float) -> Optional[str]:
+        # Like 'none', 'failed' may still describe an earlier export until this
+        # run's job is seen queued or running (or the start timeout passed).
+        if status == "failed" and (saw_running or elapsed > _EXPORT_START_TIMEOUT):
+            return (
+                "GitLab reports the export failed (check the source server's Sidekiq logs "
+                "and the project's export errors)"
+            )
         if status == "none" and (saw_running or elapsed > _EXPORT_START_TIMEOUT):
             return (
                 "GitLab reports no export (the export job failed or never started; "
