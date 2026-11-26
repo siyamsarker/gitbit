@@ -1356,6 +1356,93 @@ class TestRemoteNotFound:
         assert mock_run.call_count == 5
 
 
+class TestRetryLimits:
+    """Audit M4: every GitOperationError was retried 5 times, a timeout too, so one git
+    step could take 5 x timeout plus backoff (~26 min with sync's 300 s, ~5 h with
+    migrate's 3600 s), and a full disk was retried as well."""
+
+    def test_a_timeout_is_retried_once_only(self, mocker) -> None:
+        from gitbit.git_ops import _retryable_run
+
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=subprocess.TimeoutExpired(["git"], 30)
+        )
+        with pytest.raises(GitOperationError, match="timed out after 30s"):
+            _retryable_run(["git", "fetch", "origin"], timeout=30)
+        assert mock_run.call_count == 2
+
+    def test_a_timeout_then_success(self, mocker) -> None:
+        from gitbit.git_ops import _retryable_run
+
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            side_effect=[subprocess.TimeoutExpired(["git"], 30), _ok()],
+        )
+        assert _retryable_run(["git", "fetch", "origin"], timeout=30).returncode == 0
+        assert mock_run.call_count == 2
+
+    def test_a_timeout_after_other_failures_ends_the_retries(self, mocker) -> None:
+        from gitbit.git_ops import _retryable_run
+
+        eof = subprocess.CompletedProcess(["git"], 128, "", "fatal: early EOF")
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            side_effect=[eof, eof, subprocess.TimeoutExpired(["git"], 30), eof, eof],
+        )
+        with pytest.raises(GitOperationError, match="timed out"):
+            _retryable_run(["git", "fetch", "origin"], timeout=30)
+        assert mock_run.call_count == 3  # a timeout is not retried after a retry
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "error: unable to write file objects/pack/tmp_pack_x: No space left on device\n"
+            "fatal: index-pack failed",
+            "fatal: sha1 file '<stdout>' write error: No space left on device",
+            "remote: fatal: write error: No space left on device",
+        ],
+    )
+    def test_no_space_left_is_permanent(self, mocker, stderr: str) -> None:
+        from gitbit.git_ops import _retryable_run
+
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        with pytest.raises(DiskSpaceError, match="No space left on device") as e:
+            _retryable_run(["git", "fetch", "origin"])
+        assert mock_run.call_count == 1
+        assert "free disk space" in str(e.value)
+        assert not isinstance(e.value, GitOperationError)
+
+    def test_no_space_left_during_a_clone_is_not_retried(self, mocker, tmp_path: Path) -> None:
+        def fake(cmd, **kwargs):
+            if cmd[1] == "fetch":
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal: No space left on device")
+            return _ok()
+
+        mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=fake)
+        with pytest.raises(DiskSpaceError):
+            clone_mirror("git@h:o/r.git", str(tmp_path / "r"), env={}, timeout=60, dry_run=False)
+        assert [c[0][0][1] for c in mock_run.call_args_list].count("fetch") == 1
+        assert not (tmp_path / PARTIAL_DIR / "r").exists()
+
+    def test_other_classifications_keep_their_priority(self, mocker) -> None:
+        # A refused push whose server also ran out of space stays a rejection.
+        mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(
+                ["git"],
+                1,
+                "",
+                "remote: error: No space left on device\n"
+                " ! [remote rejected] main -> main (unpacker error)",
+            ),
+        )
+        with pytest.raises(RemoteRejectedError):
+            _run_command(["git", "push"])
+
+
 class TestRemoteNotFoundRealGit:
     """The not-found texts above, produced by real git."""
 

@@ -57,14 +57,19 @@ Reliability guarantees
       Network operations (clone, fetch, push, LFS) retry GitOperationError up
       to 5 times. Wait time starts at 4s, doubles each attempt up to 60s, with
       0-3s random jitter to prevent thundering-herd when many repos fail.
+      A timeout is retried once only, and only as the first retry (_should_retry):
+      one stalled connection does not fail a run, but a step that simply takes
+      longer than `timeout` costs at most 2 x timeout instead of 5 x timeout
+      plus backoff (~26 min with sync's 300 s, ~5 h with migrate's 3600 s).
 
   Fast-fail for errors that never succeed on retry
       AuthError (bad credentials), RemoteForbiddenError (the server refuses
       the operation with HTTP 403, e.g. a push to an archived GitLab
       project), RemoteRejectedError (protected branch,
       declined hook, hidden ref), RemoteNotFoundError (git or GitLab
-      confirms the repository does not exist: see _NOT_FOUND_RE) and
-      PrerequisiteError (git/git-lfs missing) are siblings of
+      confirms the repository does not exist: see _NOT_FOUND_RE),
+      PrerequisiteError (git/git-lfs missing) and DiskSpaceError ("No space
+      left on device", here or relayed from the server) are siblings of
       GitOperationError, so the retry decorator ignores them.
 
   Atomic clones
@@ -158,9 +163,9 @@ from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
 
 from tenacity import (
+    RetryCallState,
     Retrying,
     before_sleep_log,
-    retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
     wait_random,
@@ -315,10 +320,31 @@ _SCP_LIKE_RE = re.compile(r"^(?:[^@/]+@)?([^/:]+):")
 
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
 
+# strerror(ENOSPC), the same on Linux and macOS, lowercased. git prints it for a
+# write that failed on this machine ("unable to write file ...", "write error")
+# and relays it from the server ("remote: ..."). Retrying cannot free space.
+_NO_SPACE_PATTERN = "no space left on device"
+
+
+def _timed_out(error: BaseException | None) -> bool:
+    """True for the GitOperationError _run_command raises when git timed out."""
+    return isinstance(error, GitOperationError) and isinstance(
+        error.__cause__, subprocess.TimeoutExpired
+    )
+
+
+def _should_retry(state: RetryCallState) -> bool:
+    """Retry a GitOperationError; a timeout only when it ended the first attempt."""
+    error = state.outcome.exception() if state.outcome is not None else None
+    if _timed_out(error):
+        return state.attempt_number == 1
+    return isinstance(error, GitOperationError)
+
+
 _RETRY_POLICY: dict[str, Any] = dict(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=2, min=4, max=60) + wait_random(0, 3),
-    retry=retry_if_exception_type(GitOperationError),
+    retry=_should_retry,
     before_sleep=before_sleep_log(logger, logging.WARNING),
     reraise=True,
 )
@@ -327,7 +353,7 @@ _T = TypeVar("_T")
 
 
 def _with_retry(fn: Callable[[], _T]) -> _T:
-    """Call fn under _RETRY_POLICY (retries GitOperationError only)."""
+    """Call fn under _RETRY_POLICY (retries GitOperationError only; a timeout once)."""
     return Retrying(**_RETRY_POLICY)(fn)
 
 
@@ -458,7 +484,8 @@ def _run_command(
       - In dry-run mode the command is logged but never executed.
       - Non-zero exit codes raise AuthError (auth failures), RemoteForbiddenError
         (HTTP 403: the server refuses the operation), RemoteRejectedError
-        (refused pushes) or GitOperationError (everything else).
+        (refused pushes), DiskSpaceError (no space left on device) or
+        GitOperationError (everything else).
       - Timeouts and missing executables are wrapped into GitOperationError.
 
     Args:
@@ -483,6 +510,7 @@ def _run_command(
         RemoteForbiddenError: Non-zero exit and git reports HTTP 403 (no auth pattern).
         RemoteNotFoundError: Non-zero exit and the remote repository does not exist.
         RemoteRejectedError: Non-zero exit and the remote refused the push.
+        DiskSpaceError:      Non-zero exit and git reports no space left on device.
         PrerequisiteError:   git refused the transport (protocol allowlist).
         GitOperationError:   Any other non-zero exit, a timeout, or a missing
                              executable.
@@ -546,6 +574,11 @@ def _run_command(
             raise RemoteRejectedError(f"Remote rejected the push {detail}")
         if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
             raise RemoteNotFoundError(f"Remote repository not found {detail}")
+        if _NO_SPACE_PATTERN in stderr_lower:
+            raise DiskSpaceError(
+                "No space left on device (on this machine, or on the server if git relays "
+                f"it as 'remote:'); free disk space and re-run {detail}"
+            )
         raise GitOperationError(f"Command failed {detail}")
 
     return result
@@ -653,14 +686,16 @@ def _retryable_run(
       Attempt 4: ~16s wait
       Attempt 5: ~32s wait (capped at 60s)
 
-    Only GitOperationError is retried. AuthError, RemoteForbiddenError,
-    RemoteRejectedError and PrerequisiteError propagate immediately after the
-    first attempt.
+    Only GitOperationError is retried, and a timeout only once (when the
+    first attempt timed out). AuthError, RemoteForbiddenError,
+    RemoteRejectedError, DiskSpaceError and PrerequisiteError propagate
+    immediately after the first attempt.
 
     Raises:
-        AuthError / RemoteForbiddenError / RemoteRejectedError: Immediately on
-                           the first occurrence.
-        GitOperationError: After all 5 retry attempts have been exhausted.
+        AuthError / RemoteForbiddenError / RemoteRejectedError / DiskSpaceError:
+                           Immediately on the first occurrence.
+        GitOperationError: After all 5 retry attempts have been exhausted, or a
+                           timeout of a retry.
     """
     return _with_retry(
         lambda: _run_command(

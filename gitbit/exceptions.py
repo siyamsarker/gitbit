@@ -86,7 +86,8 @@ class GitOperationError(GitMirrorError):
 
     This exception is retryable. The tenacity decorator in _retryable_run()
     (git_ops.py) will attempt the same command up to 5 times with exponential
-    backoff before re-raising.
+    backoff before re-raising; a timeout (the error's __cause__ is
+    subprocess.TimeoutExpired) is retried once only.
 
     Note: Authentication failures raise AuthError (a sibling class, NOT a
     subclass) so the retry decorator can distinguish them and skip retrying.
@@ -110,13 +111,16 @@ class AuthError(GitMirrorError):
 
 
 class DiskSpaceError(GitMirrorError):
-    """Raised when there is insufficient free disk space to begin a clone.
+    """Raised when there is not enough free disk space.
 
     gitbit checks that at least MIN_FREE_GB (default 1 GB) is available on
     the filesystem that will hold the mirror before running git clone --mirror.
     This prevents partial clones that consume space but leave an unusable,
-    corrupted mirror directory behind.
+    corrupted mirror directory behind. It is also raised when git reports
+    "No space left on device" (here, or relayed from the server) and when the
+    disk fills up during a migrate export download.
 
+    Not a GitOperationError, so it is never retried: retrying cannot free space.
     Free up disk space and re-run; the clone will restart from scratch.
     """
 

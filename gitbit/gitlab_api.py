@@ -77,6 +77,7 @@ the hostname allowlist is the primary control.
 from __future__ import annotations
 
 import contextlib
+import errno
 import ipaddress
 import json
 import logging
@@ -96,7 +97,7 @@ from requests_toolbelt.multipart.encoder import MultipartEncoder
 from urllib3.util import parse_url
 
 from . import cancel
-from .exceptions import GitLabAPIError, UnsafePathError
+from .exceptions import DiskSpaceError, GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file
 from .redact import clean, register_secret, truncate
 
@@ -898,6 +899,7 @@ class GitLabClient:
 
         Raises:
             GitLabAPIError:  On HTTP errors or a truncated download.
+            DiskSpaceError:  If the disk is full (not retried by migrate).
             UnsafePathError: If `dest` or '<dest>.part' is not safe to write.
         """
         part = dest + ".part"
@@ -926,6 +928,12 @@ class GitLabClient:
                         fh.write(chunk)
                         written += len(chunk)
             except (OSError, requests.RequestException) as e:
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    # Not a download failure: downloading again cannot help.
+                    raise DiskSpaceError(
+                        f"No space left on device writing the export archive {dest}; "
+                        "free disk space and re-run"
+                    ) from e
                 where = _origin_str(_origin(resp.url or self.api))
                 raise GitLabAPIError(
                     f"Export download failed ({where}): {_network_reason(e)}"

@@ -1448,6 +1448,21 @@ class TestDownloadRetry:
         result = world.run()
         assert not result.success and "connection reset" in result.message
 
+    def test_full_disk_is_not_retried(self, world: World) -> None:
+        """Audit M4: downloading again cannot help when the disk is full."""
+        from gitbit.exceptions import DiskSpaceError
+
+        attempts = {"n": 0}
+
+        def full(project_id: int, dest: str) -> int:
+            attempts["n"] += 1
+            raise DiskSpaceError("No space left on device writing the export archive")
+
+        world.src.download_export = full  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "No space left on device" in result.message
+        assert attempts["n"] == 1
+
 
 class TestWikiSnapshot:
     def test_missing_wiki_repo_without_pages_is_empty(self, world: World) -> None:
