@@ -476,6 +476,28 @@ class TestFailedUploadCleanup:
         assert "deletion of gitbit's failed upload" in result.message
         assert "requested" in result.message
 
+    def test_failed_lookup_keeps_the_upload_recorded_for_the_next_run(self, world: World) -> None:
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        original = self._fail_import(world)
+        lookup = world.dst.project
+
+        def flaky(path_or_id: Any, **kw: Any) -> Any:
+            if isinstance(path_or_id, int):
+                raise GitLabAPIError("GET /projects/x returned HTTP 502", status=502)
+            return lookup(path_or_id, **kw)
+
+        world.dst.project = flaky  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "import of g/app failed: boom" in result.message
+        assert "cannot look up gitbit's failed upload" in result.message
+        upload = self._journal(world)["uploads"]
+        assert len(upload) == 1 and world.dst.deleted == []
+        world.dst.project = lookup  # type: ignore[method-assign]
+        world.dst.import_project = original  # type: ignore[method-assign]
+        result = world.run()  # the next run deletes it, then imports
+        assert result.success, result.message
+        assert world.dst.deleted == upload
+
     def test_upload_with_another_created_at_is_not_deleted(self, world: World) -> None:
         world.dst.add_project("g/app", name="App", empty_repo=True)
         original = world.dst.import_project

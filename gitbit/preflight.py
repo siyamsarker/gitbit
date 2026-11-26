@@ -179,7 +179,8 @@ def _name_clash(
     A new project gets the source project's name, and GitLab refuses a name
     another project in the namespace already has (HTTP 400 "Project namespace
     name has already been taken"). An existing destination project is
-    overwritten without a name, so this is checked only when creating.
+    overwritten under a unique temporary name (migrate.temporary_name) and
+    keeps its own, so this is checked only when creating.
     """
     name = str(plan.source.get("name") or plan.path)
     clashes = sorted(

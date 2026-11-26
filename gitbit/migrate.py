@@ -607,7 +607,16 @@ def _discard_failed_upload(
     if pid not in journal.uploads:
         return
     if upload is None:
-        upload = ctx.dst.project(pid)
+        try:
+            upload = ctx.dst.project(pid)
+        except GitLabAPIError as e:
+            _note(
+                notes,
+                project,
+                f"cannot look up gitbit's failed upload (project ID {pid}): {e}; it stays "
+                "recorded and is checked again by the next run",
+            )
+            return
     journal.uploads.remove(pid)
     if upload is None:
         return
