@@ -247,6 +247,32 @@ class TestTransport:
         assert exc.value.server_message is None
         assert exc.value.request == "POST /projects/6/export"
 
+    MIB = 1024 * 1024
+
+    @pytest.mark.parametrize(
+        "body, expected",
+        [
+            ("[" * MIB, None),  # nesting: RecursionError
+            ('{"message":' + "1" * MIB + "}", None),  # int digit limit: ValueError
+            ('{"message":"' + "\\u0041" * (MIB // 6) + '"}', "A" * 250),  # escapes
+            ('{"message":"a' + " " * MIB + 'b"}', "a" + " " * 249),  # blank run
+            (" " * MIB + '{"message":"ok"}', "ok"),
+        ],
+    )
+    def test_json_message_is_fast_on_a_huge_body(self, body: str, expected: Any) -> None:
+        """The error body is read up to 1 MiB of server text: parsing it stays fast."""
+        import time
+
+        from gitbit.gitlab_api import _json_message
+
+        start = time.monotonic()
+        message = _json_message(body)
+        assert time.monotonic() - start < 1.0
+        if expected is None:
+            assert message is None
+        else:
+            assert message is not None and message.startswith(expected)
+
     @responses.activate
     def test_server_message_is_cleaned(self, client: GitLabClient) -> None:
         from gitbit.redact import register_secret
