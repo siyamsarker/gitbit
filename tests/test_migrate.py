@@ -1857,6 +1857,89 @@ class TestInterruption:
         assert result.interrupted and world.src.calls == []
         assert self._journal(world)["failed_stage"] == "snapshot"
 
+    @pytest.mark.parametrize("where", ["ls-remote", "fsck", "issue links"])
+    def test_interrupted_verify_stage_is_resumed_by_retry_failed(
+        self, world: World, mocker: Any, where: str
+    ) -> None:
+        """Review: Ctrl-C inside the verify stage (git ls-remote of the refs check,
+        git fsck of a mirror, the per-issue link count) is an interruption, not a
+        failed verification; --retry-failed resumes at the parity step."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        armed = {"on": False}  # set once the parity step ran: the verify stage is next
+
+        def parity(repo: Any, *a: Any, **k: Any) -> RepoResult:
+            armed["on"] = True
+            return RepoResult(repo.name, True, "ok")
+
+        world.sync.side_effect = parity
+
+        def interrupt_git(*a: Any, **k: Any) -> Any:
+            cancel.request(signal.SIGINT)  # what git_ops raises for a stopped git
+            raise OperationCancelled(f"interrupted (SIGINT): git {where}")
+
+        if where == "ls-remote":
+            fake_ls = migrate._ls.side_effect  # type: ignore[attr-defined]
+            mocker.patch(
+                "gitbit.migrate._ls",
+                side_effect=lambda *a, **k: interrupt_git() if armed["on"] else fake_ls(*a, **k),
+            )
+        elif where == "fsck":
+            Path(world.cfg.global_config.mirrors_dir, "g__app").mkdir(parents=True)
+            mocker.patch(
+                "gitbit.verify.git_ops.fsck_mirror",
+                side_effect=lambda *a, **k: interrupt_git() if armed["on"] else None,
+            )
+        else:
+            world.src.set(world.sp, "issues", [{"iid": i} for i in (1, 2, 3)])
+            original = world.src.get_or_none
+
+            def get_or_none(path: str, params: Any = None) -> Any:
+                if armed["on"] and path.endswith("/links"):
+                    cancel.request(signal.SIGINT)  # the count stops at the next issue
+                return original(path, params)
+
+            world.src.get_or_none = get_or_none  # type: ignore[method-assign]
+
+        result = world.run()
+        assert result.interrupted and not result.success
+        assert "verification failed" not in result.message
+        assert "to resume: gitbit migrate -c migrate.json --retry-failed" in result.message
+        # No destructive advice: an interruption is no sign of lost data.
+        assert "If the import itself lost data" not in result.message
+        assert "--only g/app --force-overwrite" not in result.message
+        data = self._journal(world)
+        assert data["status"] == "interrupted" and data["failed_stage"] == "verify"
+        assert "import" in data["stages"] and "verify" not in data["stages"]
+        report = Path(world.cfg.global_config.work_dir) / "reports" / "g__app.json"
+        assert not report.exists()
+
+        cancel.reset()  # --retry-failed
+        armed["on"] = False
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, True, "ok")
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls.count("import") == 1  # resumed at the parity step
+        assert world.sync.call_count == 2  # the parity step ran again
+        assert self._journal(world)["status"] == "succeeded"
+        assert json.loads(report.read_text())["ok"] is True
+
+    @pytest.mark.parametrize("status, advised", [("failed", True), ("interrupted", False)])
+    def test_force_overwrite_advice_at_verify_only_for_a_real_failure(
+        self, world: World, status: str, advised: bool
+    ) -> None:
+        """Review: an interrupted verify must not point at the destructive option."""
+        jr = journal.Journal("g__app", "g/app", "g/app", status=status, stages=["import"])
+        jr.imported["5"] = "t"
+        hint = migrate._retry_hint(world.ctx, jr, "verify", needs_force=False)
+        verb = "resume" if status == "interrupted" else "retry"
+        assert f"; to {verb}: gitbit migrate -c migrate.json --retry-failed" in hint
+        assert ("If the import itself lost data" in hint) is advised
+        assert ("--only g/app --force-overwrite" in hint) is advised
+
     def test_default_sleep_stops_at_an_interruption(self) -> None:
         import signal
 

@@ -1261,7 +1261,9 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
             ". The destination is gitbit's own import (journal), so --force-overwrite is not "
             "needed"
         )
-    if stage == "verify":
+    if stage == "verify" and journal.status != "interrupted":
+        # A failed verification may mean the import lost data; an interruption
+        # says nothing about the data, so it never points at the destructive option.
         hint += (
             ". If the import itself lost data, export and import again instead (this "
             f"replaces the destination's data): {force}"
