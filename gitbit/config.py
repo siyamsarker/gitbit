@@ -29,7 +29,8 @@ Loading vs. validation
 -----------------------
 load_config()     — Parses JSON and validates schema structure. Fast, offline.
                     Raises ConfigError on any structural problem, including
-                    a source/dest URL with embedded credentials. Messages
+                    an unknown (e.g. misspelt) key and a source/dest URL
+                    with embedded credentials. Messages
                     are built by format_validation_error(): field location
                     and reason only, never the offending value (pydantic's
                     own text would echo it, and with it a token).
@@ -65,6 +66,7 @@ from urllib.parse import urlparse
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     ValidationError,
     ValidationInfo,
@@ -204,8 +206,17 @@ def format_validation_error(error: ValidationError) -> str:
     lines = [f"{error.error_count()} validation error(s) for {error.title}"]
     for item in error.errors():
         location = ".".join(str(part) for part in item["loc"]) or "(root)"
-        lines.append(f"{location}\n  {item['msg']}")
+        message = _UNKNOWN_KEY if item["type"] == "extra_forbidden" else item["msg"]
+        lines.append(f"{location}\n  {message}")
     return clean("\n".join(lines))
+
+
+# Every config model refuses keys it does not define (pydantic's extra="forbid"):
+# a misspelt key such as 'dest_auht' would otherwise be ignored silently and the
+# repository would fall back to other credentials or defaults. The error names the
+# key's path only (format_validation_error), never its value.
+_STRICT_KEYS = ConfigDict(extra="forbid")
+_UNKNOWN_KEY = "unknown setting (check its spelling against the documented keys)"
 
 
 # Repo names become directory names under mirrors_dir. Disallowing path
@@ -258,6 +269,8 @@ class AuthConfig(BaseModel):
                      validate_config() reports violations as errors and
                      auth.build_auth_env() refuses to run with them.
     """
+
+    model_config = _STRICT_KEYS
 
     type: Literal["ssh", "https"]
     username: str = "oauth2"  # HTTPS username sent with the token
@@ -328,6 +341,8 @@ class RepoConfig(BaseModel):
                 access. Defaults to False.
     """
 
+    model_config = _STRICT_KEYS
+
     name: str
     source: str
     dest: str
@@ -397,9 +412,9 @@ class GlobalConfig(BaseModel):
         timeout:     Maximum seconds allowed for any single git operation
                      (clone, fetch, or push). Operations that exceed this are
                      killed and retried. Constrained to >= 10. Default: 300.
-        verbose:     When True, enables DEBUG-level logging, which includes
-                     every git command, every retry attempt, and timing info.
-                     Default: False.
+        verbose:     Has no effect (use the --verbose flag). Still accepted
+                     because older documentation listed it, so existing
+                     configs keep loading now that unknown keys are refused.
         mirrors_dir: Root directory where all bare mirror clones are stored.
                      Each repo creates a subdirectory: <mirrors_dir>/<name>
                      ~ and $ENVVAR are expanded at parse time. Default:
@@ -413,6 +428,8 @@ class GlobalConfig(BaseModel):
                      content; set True for legitimate http->https or proxy
                      redirects. Does not affect git-lfs (own HTTP client).
     """
+
+    model_config = _STRICT_KEYS
 
     parallel: int = Field(default=4, ge=1, le=32)
     timeout: int = Field(default=300, ge=10)
@@ -463,7 +480,7 @@ class Config(BaseModel):
 
     # populate_by_name=True allows constructing Config(..., global_config=...) in
     # Python code while still accepting the 'global' alias from JSON input.
-    model_config = {"populate_by_name": True}
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
 
 def gitbit_home() -> str:
@@ -875,6 +892,8 @@ class GitLabServerConfig(BaseModel):
                    work only for projects readable anonymously.
     """
 
+    model_config = _STRICT_KEYS
+
     url: str
     token_env: str
     username: str = "oauth2"
@@ -960,6 +979,8 @@ class GitLabServerConfig(BaseModel):
 class GitLabPair(BaseModel):
     """The two servers of a migration."""
 
+    model_config = _STRICT_KEYS
+
     source: GitLabServerConfig
     dest: GitLabServerConfig
 
@@ -981,6 +1002,8 @@ class MigrationProject(BaseModel):
                      project fails (nothing is skipped silently).
         wiki:        Also mirror and verify the project wiki repository.
     """
+
+    model_config = _STRICT_KEYS
 
     source_path: str
     dest_path: Optional[str] = None
@@ -1036,6 +1059,8 @@ class MigrationGlobal(BaseModel):
                        preflight says which of these limits a project hit.
     """
 
+    model_config = _STRICT_KEYS
+
     parallel: int = Field(default=2, ge=1, le=8)
     timeout: int = Field(default=3600, ge=10)
     stage_timeout: int = Field(default=6 * 3600, ge=60)
@@ -1079,7 +1104,7 @@ class MigrationConfig(BaseModel):
     gitlab: GitLabPair
     projects: list[MigrationProject] = []
 
-    model_config = {"populate_by_name": True}
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
 
 def load_migration_config(path: str) -> MigrationConfig:
