@@ -12,7 +12,7 @@ This page lists every option in Gitbit's two config files: `repos.json` for mirr
 - Paths may start with `~` and may contain environment variables such as `$HOME`.
 - Tokens never go in these files. You put a token in an environment variable and write the variable's name in the file (`token_env`).
 - Keep both files out of version control. A clone of the Gitbit repository already ignores `repos.json` and `migrate.json`.
-- **Check your spelling.** Gitbit ignores keys it does not know, so a misspelled option is silently skipped and its default is used. Run `gitbit validate -c repos.json` (or `gitbit preflight -c migrate.json`) after every change, and compare key names with this page.
+- **Spelling matters.** A key Gitbit does not know stops the command with `unknown setting` and the key's place in the file (for example `repos.0.dest_auht`), never its value. Run `gitbit validate -c repos.json` (or `gitbit preflight -c migrate.json`) after every change.
 
 Ready-to-edit examples are in the repository: [`repos.example.json`](../repos.example.json) and [`migrate.example.json`](../migrate.example.json).
 
@@ -54,9 +54,9 @@ Ready-to-edit examples are in the repository: [`repos.example.json`](../repos.ex
 | Option | Default | What it does |
 | :--- | :--- | :--- |
 | `parallel` | `4` | How many repositories are processed at once. 1 to 32. |
-| `timeout` | `300` | Time limit in seconds for each git command (clone, fetch, push, LFS transfer). A command that runs longer is stopped. Clone, fetch, push and LFS commands that fail for a temporary reason, a timeout included, are tried up to 5 times in all. At least 10. |
+| `timeout` | `300` | Time limit in seconds for each git command (clone, fetch, push, LFS transfer). A command that runs longer is stopped. Clone, fetch, push and LFS commands that fail for a temporary reason are tried up to 5 times in all. A timeout is tried again only if it happened on the first try. At least 10. |
 | `mirrors_dir` | `~/.gitbit/mirrors` | Where the local mirrors live, one folder per repository. Created owner-only if missing. Outside `~/.gitbit` it must belong to you and must not be writable by others (see [Security](security.md#private-files-and-folders)). |
-| `exclude_refs` | GitLab's internal refs | Refs that are never pushed and never deleted on the destination. The default is `refs/merge-requests/*`, `refs/pipelines/*`, `refs/environments/*`, `refs/keep-around/*` and `refs/tmp/*`, which GitLab manages itself and refuses on push. Each entry must start with `refs/`. Your list replaces the default, so copy the default entries if you still need them. |
+| `exclude_refs` | GitLab's internal refs | Refs that are never pushed and never deleted on the destination. The default is `refs/merge-requests/*`, `refs/pipelines/*`, `refs/environments/*`, `refs/keep-around/*` and `refs/tmp/*`, which GitLab manages itself and refuses on push. Each entry must start with `refs/`. Your list replaces the default, so copy the default entries if you still need them. These refs are also left out when Gitbit counts deletions for its [safety net](security.md#protection-against-mass-deletion). |
 | `git_follow_redirects` | `false` | Let git follow HTTP redirects. Off, so a server or proxy cannot quietly send a mirror somewhere else. Turn it on only if your server redirects on purpose (for example `http` to `https`). It does not affect git-lfs. |
 
 Older config files may contain `"verbose"`. Gitbit accepts it but does nothing with it. Use the `--verbose` command-line option instead.

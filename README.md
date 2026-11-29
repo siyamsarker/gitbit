@@ -79,6 +79,8 @@ Installed this way, you run Gitbit as `python -m gitbit` from inside the clone, 
 
 > **The destination becomes an exact copy of the source.** Branches and tags that exist only on the destination are deleted, and rewritten branches are force-updated. Point `dest` at a repository that is meant to be a mirror. If the destination protects a branch against force pushes, a rewritten branch fails that repository. Gitbit never changes branch protection.
 
+> **A safety net for accidents.** If a fetch or push would delete more than half of a repository's branches, tags and other refs (at least 10 of them, or all of them), Gitbit stops that repository before anything is deleted. This catches a source that was emptied, recreated or mixed up in the config. If the deletions are what you want, run the command again with `--allow-deletions`. See [Protection against mass deletion](docs/security.md#protection-against-mass-deletion).
+
 The first run clones the source into a local mirror (by default in `~/.gitbit/mirrors`). Later runs only fetch what changed, then push.
 
 ## Quick start: migrate GitLab projects
@@ -121,7 +123,8 @@ Every command has `-h` / `--help`.
 | `--fail-fast` | Start no new repository after the first failure. |
 | `--parallel N` | How many repositories run at once. Overrides the config. |
 | `--timeout SECONDS` | Time limit for each git command. Overrides the config. |
-| `--dry-run` | Print each git command instead of running it. |
+| `--dry-run` | Print each git command instead of running it. Nothing is saved to `state.json`. |
+| `--allow-deletions` | Let this run delete branches and tags even when the safety net would stop it. |
 | `--verbose` | Log more detail, including every git command and retry. |
 
 `--only`, `--exclude` and `--retry-failed` cannot be combined.
@@ -136,7 +139,7 @@ Every command has `-h` / `--help`.
 | `--mirrors-dir PATH` | Where the local mirror lives. Default `~/.gitbit/mirrors`. |
 | `--git-follow-redirects` | Let git follow HTTP redirects. |
 | `--timeout SECONDS` | Time limit for each git command. Default 300. |
-| `--dry-run`, `--verbose` | As above. |
+| `--dry-run`, `--allow-deletions`, `--verbose` | As above. |
 
 **Options for `logs`:**
 
@@ -235,7 +238,8 @@ By default everything lives in `~/.gitbit` of the user running Gitbit. Everythin
 
 | Path | What it is |
 | :--- | :--- |
-| `~/.gitbit/state.json` | The last result for each repository and project, written by `sync-all`, `import-all`, `export-all` and `migrate`. `status` and `--retry-failed` read it. Each entry's status is `success`, `failed` or `interrupted`. |
+| `~/.gitbit/state.json` | The last result for each repository and project, written by `sync-all`, `import-all`, `export-all` and `migrate`. Each result is saved as soon as that repository or project finishes, so a crash keeps the finished ones. `status` and `--retry-failed` read it. Each entry's status is `success`, `failed` or `interrupted`. |
+| `~/.gitbit/state.lock` | Lets several runs save to `state.json` at the same time without losing each other's results. |
 | `~/.gitbit/logs/gitbit.log` | The log. It rotates at 5 MB and keeps 5 older files. |
 | `~/.gitbit/mirrors/` | The default `mirrors_dir`: one bare mirror per repository, named after it. A bare mirror is a copy of the full history, without checked-out files. |
 | `~/.gitbit/migration/` | The default `work_dir` for migrations: export archives, reports, journals and mirrors. |
@@ -265,6 +269,7 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 - **Delete the stray mirrors folder.** If you left out `mirrors_dir`, 0.3.x created a folder literally named `~` in the current directory (`./~/.gitbit/mirrors`). Gitbit now uses your real home and clones again there.
 - **Tighten old files once:** `chmod -R go-rwx ~/.gitbit` (and your own `mirrors_dir` or `work_dir`, if you set one). A `mirrors_dir` or `work_dir` outside `~/.gitbit` that others can write to is now refused; fix it with `chmod go-w <dir>`. Other local accounts can no longer read the mirrors directly.
 - **Internal CA or redirects:** set `ca_bundle` (Gitbit no longer passes `SSL_CERT_FILE` or `GIT_SSL_CAINFO` from your shell to git), and set `"git_follow_redirects": true` if your server redirects on purpose. Git settings that weaken TLS or rewrite URLs (`http.sslCAInfo`, `url.<base>.insteadOf`, ...) now stop an HTTPS repository. See [Security](docs/security.md).
+- **Remove unknown keys from your config.** A key Gitbit does not know is now an error (`unknown setting`), for example a misspelled `dest_auth` or the old `submodules`. The old `verbose` key is still accepted.
 - **A few checks are stricter:** names that differ only in case, `known_hosts_file` path characters, a committed `.lfsconfig`, and `GIT_SSH_COMMAND`. Run `gitbit validate` after upgrading; it catches the first two.
 
 ## Documentation

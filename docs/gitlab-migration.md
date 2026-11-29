@@ -195,6 +195,7 @@ It prints one line per project and writes a JSON report, by default `<work_dir>/
 | `GitLab is still importing ...` | Wait, then run `--retry-failed`. |
 | `import finished with N failed relation(s)` | GitLab could not import part of the data. Check the destination server's logs, then run `--retry-failed`. |
 | `Another gitbit run is using ...` | Another `migrate` is running with the same `work_dir`. Wait for it to finish. |
+| `No space left on device ...` | The disk holding `work_dir` is full. Free some space, then run `--retry-failed`. |
 
 ## Tested with
 

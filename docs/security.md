@@ -50,9 +50,21 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 Text that comes from GitLab or from git (error messages, `remote:` lines, issue titles in reports) is cleaned before it reaches your terminal, the log, `state.json` or a report. Terminal control sequences, which could recolour or rewrite your screen, and invisible characters, which could disguise text, are removed. Very long server messages are shortened.
 
+## Protection against mass deletion
+
+Mirroring makes the destination match the source, deletions included. That is what you want, until a source is emptied by mistake, recreated, or the config points at the wrong repository. Then one run could delete every branch and tag on the destination, and in your local mirror too. Gitbit has a safety net for that:
+
+- Before each fetch, Gitbit lists the source's refs and compares them with the local mirror. Before each push, it does a trial run of the push and counts what it would delete on the destination.
+- The repository is stopped when a step would delete more than half of the refs, and that is at least 10 of them or all of them. Ordinary clean-ups, such as deleting a few merged branches, go through.
+- Refs in `exclude_refs` are not counted, and neither are refs the destination hides from pushes (such as pull request refs on GitHub, Gitea or Bitbucket).
+- When it stops a repository, the step that would delete does not run. A stopped fetch leaves the mirror as it was, and a stopped push leaves the destination's refs as they were. With `lfs` on, LFS files may already have been uploaded before the push check; that only adds files. The message names the URL, the counts and a few example refs. The repository is marked `failed`, and Gitbit does not try it again in that run.
+- If the deletions are what you want, run the same command again with `--allow-deletions`. It counts for that run only, so after `import-all --allow-deletions` the next `export-all` needs it too. In a repository with a single branch and no tags, renaming that branch also needs it.
+- If the destination answers that the repository does not exist (for example a GitLab project that the first push will create), Gitbit pushes without deleting anything and logs a warning. The next run is checked as usual.
+- A first clone and `--dry-run` are not checked. `migrate` does not use this check; it has its own.
+
 ## Retries and timeouts
 
-Temporary network failures are retried, up to 5 attempts per git command. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch) and a missing prerequisite. An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. If GitLab asks for a longer wait, that request fails instead of stalling the run.
+Temporary network failures are retried, up to 5 attempts per git command. A timeout is retried only if it happened on the first attempt. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch), a missing prerequisite and a full disk on your machine (`No space left on device`). An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. If GitLab asks for a longer wait, that request fails instead of stalling the run.
 
 ## What a migration leaves behind on purpose
 
