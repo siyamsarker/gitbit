@@ -810,7 +810,11 @@ class TestDeletionGuardRule:
         assert _ref_matches(name, patterns) is matched
 
     @staticmethod
-    def _git(mirror: str, remote: str) -> Callable[..., subprocess.CompletedProcess]:
+    def _git(
+        mirror: str, remote: str, preview: str = "", preview_error: str = ""
+    ) -> Callable[..., subprocess.CompletedProcess]:
+        """git for the guard: for-each-ref -> `mirror`, ls-remote -> `remote`, the
+        dry-run push -> `preview` (porcelain) or a failure with `preview_error`."""
         guard = fake_git()
 
         def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
@@ -818,6 +822,10 @@ class TestDeletionGuardRule:
                 return _ok(mirror)
             if cmd[1] == "ls-remote" and cmd[2] == "--":
                 return _ok(remote)
+            if cmd[1] == "push" and "--dry-run" in cmd:
+                if preview_error:
+                    return subprocess.CompletedProcess(cmd, 128, "", preview_error)
+                return _ok(f"To {SRC}\n{preview}Done\n")
             return guard(cmd, **kwargs)
 
         return run
@@ -850,44 +858,88 @@ class TestDeletionGuardRule:
         mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=self._git(self.MIRROR, ""))
         fetch_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False, allow_deletions=True)
         push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False, allow_deletions=True)
-        ran = [c[0][0][1:3] for c in mock_run.call_args_list]
-        assert ["ls-remote", "--"] not in ran
-        assert not any(r[0] == "for-each-ref" for r in ran)
+        ran = [c[0][0] for c in mock_run.call_args_list]
+        assert ["ls-remote", "--"] not in [r[1:3] for r in ran]
+        assert not any(r[1] == "for-each-ref" or "--dry-run" in r for r in ran)
+
+    @staticmethod
+    def _deleted(names: list[str]) -> str:
+        return "".join(f"-\t:{name}\t[deleted]\n" for name in names)
 
     def test_push_refused_before_it_runs(self, mocker, tmp_path: Path) -> None:
         from gitbit.exceptions import DeletionGuardError
 
-        many = "".join(f"{i:040x}\trefs/tags/t{i}\n" for i in range(12))
-        mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=self._git("", many))
+        preview = self._deleted([f"refs/tags/t{i}" for i in range(12)])
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._git("", "", preview=preview)
+        )
         with pytest.raises(DeletionGuardError, match="local mirror has no refs") as e:
             push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
-        assert not any(c[0][0][1] == "push" for c in mock_run.call_args_list)
+        pushes = [c[0][0] for c in mock_run.call_args_list if c[0][0][1] == "push"]
+        # Only the preview ran: the push itself with --dry-run --porcelain, options
+        # before '--', the URL after it, the same refspecs.
+        assert pushes == [
+            ["git", "push", "--dry-run", "--porcelain", "--prune", "--", SRC, "+refs/*:refs/*"]
+            + [f"^{p}" for p in DEFAULT_EXCLUDED_REFS]
+        ]
+        assert "all 12 of the destination's 12 refs" in str(e.value)
         assert "refs/tags/t0, refs/tags/t1, refs/tags/t10, refs/tags/t11, refs/tags/t2, ..." in (
             str(e.value)
+        )
+
+    @pytest.mark.parametrize(
+        "kept, refused",
+        [
+            # '=' up to date, '+' forced, ' ' fast-forward: destination refs that stay.
+            ("=\trefs/heads/a:refs/heads/a\t[up to date]\n" * 9, True),  # 10 of 19
+            ("=\trefs/heads/a:refs/heads/a\t[up to date]\n" * 10, False),  # 10 of 20
+            ("+\trefs/heads/a:refs/heads/a\tx...y (forced update)\n" * 10, False),
+            (" \trefs/heads/a:refs/heads/a\tx..y\n" * 10, False),
+            # New refs ('*') and rejected ones ('!') are not destination refs.
+            ("*\trefs/heads/n:refs/heads/n\t[new branch]\n" * 10, True),
+            ("!\trefs/heads/n:refs/heads/n\t[rejected] (x)\n" * 10, True),
+        ],
+    )
+    def test_porcelain_counts(self, mocker, tmp_path: Path, kept: str, refused: bool) -> None:
+        from gitbit.exceptions import DeletionGuardError
+
+        preview = self._deleted([f"refs/heads/d{i}" for i in range(10)]) + kept
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._git("", "", preview=preview)
+        )
+        if refused:
+            with pytest.raises(DeletionGuardError, match="it would delete (all )?10 of"):
+                push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        else:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+            assert "--dry-run" not in mock_run.call_args_list[-1][0][0]
+
+    def test_a_failed_preview_fails_closed(self, mocker, tmp_path: Path) -> None:
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            side_effect=self._git("", "", preview_error="fatal: Authentication failed for x"),
+        )
+        with pytest.raises(AuthError):
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert not any(
+            c[0][0][1] == "push" and "--dry-run" not in c[0][0] for c in mock_run.call_args_list
         )
 
     def test_push_to_a_destination_without_repository_yet_runs(
         self, mocker, tmp_path: Path
     ) -> None:
-        # GitLab: an empty project has no repository until the first push creates it.
-        guard = self._git(self.MIRROR, "")
-
-        def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
-            if cmd[1:3] == ["ls-remote", "--"]:
-                return subprocess.CompletedProcess(
-                    cmd, 128, "", "remote: A repository for this project does not exist yet."
-                )
-            return guard(cmd, **kwargs)
-
-        mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=run)
+        missing = "fatal: '/srv/x.git' does not appear to be a git repository"
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._git("", "", preview_error=missing)
+        )
         push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
-        assert mock_run.call_args_list[-1][0][0][1] == "push"
+        assert mock_run.call_args_list[-1][0][0][:3] == ["git", "push", "--prune"]
 
     def test_ref_names_in_the_message_are_cleaned(self, mocker, tmp_path: Path) -> None:
         from gitbit.exceptions import DeletionGuardError
 
-        evil = f"{0:040x}\trefs/heads/\x1b]8;;x\x07evil\n"
-        mocker.patch("gitbit.git_ops._execute", side_effect=self._git("", evil))
+        preview = self._deleted(["refs/heads/\x1b]8;;x\x07evil"])
+        mocker.patch("gitbit.git_ops._execute", side_effect=self._git("", "", preview=preview))
         with pytest.raises(DeletionGuardError) as e:
             push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
         assert "\x1b" not in str(e.value) and "\x07" not in str(e.value)

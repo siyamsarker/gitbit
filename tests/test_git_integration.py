@@ -337,6 +337,41 @@ class TestDeletionGuard:
         assert result.success, result.message
         assert refs(other) == _source_refs(work)
 
+    @staticmethod
+    def _hidden_pull_refs(work: Path, dest: Path, count: int) -> None:
+        """GitHub/Gitea style: refs/pull/* exist on the destination but are hidden from
+        pushes (receive.hideRefs), so `git push --prune` neither sees nor deletes them."""
+        sha = git(work, "rev-parse", "HEAD")
+        for i in range(count):
+            git(dest, "update-ref", f"refs/pull/{i}/head", sha)
+        git(dest, "config", "receive.hideRefs", "refs/pull")
+
+    def test_push_guard_counts_only_refs_the_push_can_see(self, world) -> None:
+        """Review of c778ed3: ls-remote listed 12 hidden refs/pull/* refs the push would
+        never delete, and the guard refused an ordinary sync (12 of 17)."""
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        self._hidden_pull_refs(work, dest, 12)
+        git(work, "branch", "new-one")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert len([r for r in refs(dest) if r.startswith("refs/pull/")]) == 12
+        assert "refs/heads/new-one" in refs(dest)
+
+    def test_hidden_refs_do_not_dilute_the_count(self, world) -> None:
+        # 5 push-visible refs, all of them doomed; 12 hidden ones must not make that
+        # "5 of 17" (less than half) and let a damaged mirror through.
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        self._hidden_pull_refs(work, dest, 12)
+        before = refs(dest)
+        _delete_all_refs(Path(mirrors) / "proj")
+        result = export_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "local mirror has no refs" in result.message
+        assert "all 5 of the destination's 5 refs" in result.message
+        assert refs(dest) == before
+
     def test_push_guard_ignores_excluded_destination_refs(self, world) -> None:
         # GitLab's own refs on the destination are never pruned, so never counted.
         work, dest, mirrors, repo = world
