@@ -1696,6 +1696,9 @@ class TestRetryLimits:
         [
             "remote: fatal: write error: No space left on device",
             "remote:    error: No space left on device\nfatal: the remote end hung up",
+            # A protocol ERR packet: the server's own text after git's prefix.
+            "fatal: remote error: write error: No space left on device",
+            "Fatal: Remote Error:   No space left on device",  # matched case-insensitively
         ],
     )
     def test_server_text_cannot_make_a_failure_permanent(self, mocker, stderr: str) -> None:

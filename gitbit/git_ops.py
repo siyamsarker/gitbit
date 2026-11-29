@@ -360,22 +360,30 @@ _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
 # strerror(ENOSPC), the same on Linux and macOS, lowercased. git prints it for a
 # write that failed on this machine ("unable to write file ...", "write error"):
 # retrying cannot free space, so that is a DiskSpaceError (_local_no_space). On a
-# 'remote:' line it is text the server sent, which must not decide that a failure
-# is permanent (a server could send it at will); that stays an ordinary, retried
-# GitOperationError - a full server disk fails fast, so retrying costs only the
-# backoff.
+# line of server text it must not decide that a failure is permanent (a server
+# could send it at will); that stays an ordinary, retried GitOperationError - a
+# full server disk fails fast, so retrying costs only the backoff. Known limit:
+# over ssh the server's own stderr reaches git's stderr without a prefix, so an
+# ssh server can still make its own repository's failure permanent (one
+# repository fails without retries; nothing is deleted or changed). Matching
+# git's local wording instead would not close that: a server can send the same
+# words.
 _NO_SPACE_PATTERN = "no space left on device"
+
+# Lowercased line prefixes of server text in git's stderr: sideband and HTTP
+# error bodies ('remote: ...') and a protocol ERR packet ('fatal: remote error: ...').
+_SERVER_TEXT_PREFIXES = (_REMOTE_PREFIX, "fatal: remote error:")
 
 
 def _local_no_space(stderr_lower: str) -> bool:
-    """True if a line of git's own (not a 'remote:' line) reports ENOSPC.
+    """True if a line of git's own (not server text) reports ENOSPC.
 
     A linear scan; git starts every line it relays from the server with
     'remote:' (also after a carriage return, which _decoded turns into a
-    line break).
+    line break) and an ERR packet with 'fatal: remote error:'.
     """
     return any(
-        _NO_SPACE_PATTERN in line and not line.startswith(_REMOTE_PREFIX)
+        _NO_SPACE_PATTERN in line and not line.startswith(_SERVER_TEXT_PREFIXES)
         for line in stderr_lower.split("\n")
     )
 
