@@ -1,0 +1,81 @@
+# Security
+
+This page explains, in plain words, how Gitbit protects your tokens and your data, and where its protection stops.
+
+[README](../README.md) | [Migration](gitlab-migration.md) | [Configuration](configuration.md) | [Security](security.md) | [Contributing](../CONTRIBUTING.md)
+
+---
+
+Gitbit handles access tokens and complete copies of your repositories. It is built so that a mistake, a misbehaving server or another user on the same machine cannot easily leak either of them. You do not need to switch anything on: all of this is always active.
+
+## Your tokens
+
+**Tokens come only from environment variables.** The config file holds the variable's name (`token_env`), never the token itself. A token written into a `source` or `dest` URL (such as `https://TOKEN@host/...`) is a config error, so Gitbit stops before running anything, and the error message names the field without repeating its value.
+
+**Tokens stay out of URLs, files and logs.** Gitbit hands the token to git privately, for that one git process. It never appears in a URL, on a command line other users could see with `ps`, in a mirror's `.git/config`, in the log, in `state.json` or in a report. If git or a server echoes a token back anyway, Gitbit masks it as `***` before printing or saving anything.
+
+**Each token goes only to its own server.** git receives the token only for the exact `https://` host (and port) of that remote. A redirect, an LFS server on another host, another port or a plain `http://` address never gets it. The GitLab API token is sent only to the server it belongs to. When GitLab redirects a download to another host (for example object storage), Gitbit follows it only if that host is listed in `allowed_redirect_hosts`, only for downloads, and without the token. Redirects to the machine itself (loopback) or to link-local addresses such as `169.254.169.254` are always refused.
+
+**git gets as little as possible.** git and git-lfs receive only the environment variables they need: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, the proxy variables (`http_proxy`, `https_proxy`, `no_proxy`, `all_proxy`, in either case) and `GIT_SSH_COMMAND`, plus the one token for that remote. Other tokens and settings such as `GIT_SSL_NO_VERIFY` are never passed on. This also means `SSL_CERT_FILE` or `GIT_SSL_CAINFO` from your shell do not reach git: use `ca_bundle` instead.
+
+**Nothing waits for a password.** git and ssh never prompt. A wrong key or an expired token fails at once, without retries.
+
+## Connections
+
+**TLS certificates are always checked**, for git, git-lfs and the GitLab API. There is no option to turn this off. For a server with an internal or self-signed certificate, point `ca_bundle` at the PEM file of the CA that signed it.
+
+**Your git config cannot weaken this.** Before each network step to an `https://` or `http://` remote, Gitbit asks git which settings apply to that exact URL. It stops the repository if anything would turn certificate checks off, change TLS in another way (for example `http.sslCAInfo` or `http.sslCert`), add headers or cookies, or rewrite the URL (`url.<base>.insteadOf`). Proxy, timeout and similar settings are fine.
+
+**Plain `http://` is refused** on a side that uses a token, unless you set `allow_insecure_http`. Even then, git never sends the token over `http://`.
+
+**git does not follow HTTP redirects** unless you set `git_follow_redirects`, so a server or proxy cannot quietly send a mirror somewhere else.
+
+**Only safe ways to reach a repository are allowed:** `https`, `http` and `ssh`, plus local paths when the remote itself is local. `git://`, `ext::` (which runs a command) and other remote helpers are refused, as are URLs that git could mistake for an option.
+
+**SSH is strict by default.** Gitbit trusts a server's key the first time it sees it and refuses a changed key afterwards. To allow only keys you have checked, pin them with `known_hosts_file`. When you set `private_key`, ssh uses only that key, never another key from your agent. If you set `GIT_SSH_COMMAND` yourself, it must start with the ssh program.
+
+**A repository's `.lfsconfig` cannot redirect LFS.** Gitbit always sends LFS traffic to the remote's own LFS address, and fails a repository whose committed `.lfsconfig` sets anything beyond a short list of harmless keys.
+
+## Private files and folders
+
+**Everything Gitbit writes is readable by you only.** Gitbit sets its file creation mask (umask) to `077` when it starts. Every file it, git or git-lfs creates can be read only by you (mode `0600` or stricter), and every folder is `0700`: mirrors, export archives, reports, the state file, logs and the lock file. Your shell's own umask does not matter.
+
+**Shared folders are refused.** Other users who can write to a mirror folder could change what Gitbit later pushes. So Gitbit refuses a `mirrors_dir`, `work_dir` or report folder that belongs to someone else or that your group or everyone can write to. Fix it with `chmod go-w <folder>`, or use a private folder. Folders inside `~/.gitbit` belong to Gitbit, so it simply tightens them. A report path such as `--report /tmp/report.json` is refused, because `/tmp` is shared; use a folder of your own.
+
+**Debian and Ubuntu users:** these systems use umask `002` by default, so a folder you create yourself (`mkdir /srv/mirrors`) is group-writable, and Gitbit refuses it. Run `chmod g-w /srv/mirrors` once, or create the folder with umask `022`: `(umask 022 && mkdir -p /srv/mirrors)`, or set `umask 022` in your shell profile.
+
+**Symlinks must be trustworthy.** A configured folder may be reached through a symbolic link, such as a home directory linked to `/data/home`. Gitbit follows a link only if it belongs to you or root and sits in a folder others cannot write to (or a sticky folder such as `/tmp`). It resolves such paths once, when it loads them, and uses only the real path from then on. Below that, Gitbit never writes through a symlink: a link where it is about to write a file is refused.
+
+## Output from servers
+
+Text that comes from GitLab or from git (error messages, `remote:` lines, issue titles in reports) is cleaned before it reaches your terminal, the log, `state.json` or a report. Terminal control sequences, which could recolour or rewrite your screen, and invisible characters, which could disguise text, are removed. Very long server messages are shortened.
+
+## Retries and timeouts
+
+Temporary network failures are retried, up to 5 attempts per git command. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch) and a missing prerequisite. An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. If GitLab asks for a longer wait, that request fails instead of stalling the run.
+
+## What a migration leaves behind on purpose
+
+GitLab's export does not include secrets and server-specific settings, and Gitbit does not copy them separately: CI/CD variables, webhooks and integrations, deploy keys, project access tokens, pipeline triggers, secure files and pipeline schedule variables. `gitbit preflight` counts them for each project, so you know what to set up again by hand. See the [migration guide](gitlab-migration.md#what-is-migrated).
+
+## Dependencies
+
+The files in `requirements/` pin every dependency to an exact version with its SHA-256 hash. `pip install --require-hashes -r requirements/runtime.txt` refuses any download that does not match. The release checks (`make check`) include `bandit`, a security linter, and `pip-audit`, which looks up known vulnerabilities in the pinned versions. A `pipx` install picks the newest allowed versions instead and does not check hashes.
+
+## Known limitations
+
+- **Folder checks happen when Gitbit opens a folder.** Gitbit cannot stop the folder's owner (you, or root) from changing permissions later.
+- **LFS over SSH:** for an SSH remote, the LFS server's HTTPS address is only known at run time. Gitbit forces certificate checks in general, but a host-specific `http.<that host>.sslVerify=false` in your own git config would still apply to it.
+- **git-lfs has its own HTTP client.** `git_follow_redirects` controls git only.
+- **LFS storage hosts:** an LFS server may send uploads and downloads to other hosts, such as S3 or MinIO. Gitbit cannot check per-host git settings for those in advance. The general certificate check still applies, and the token is not sent to them.
+- **DNS rebinding:** Gitbit checks where a redirect host points before connecting, but a DNS answer that changes between the check and the connection is not detected. `allowed_redirect_hosts` is the main control.
+- **Passwords in URL text:** the masking hides everything between `scheme://` and the last `@` of a URL, but cannot recognise a password that contains a raw `/` or space. Tokens Gitbit reads itself are masked wherever they appear.
+- **macOS with Python 3.11:** a parent folder you may search but not read (such as a root-owned `0711` folder) cannot be checked, and Gitbit stops with a one-line error. Python 3.12 and newer handle it.
+
+## Reporting a security problem
+
+Please do not open a public issue. See [Contributing](../CONTRIBUTING.md#reporting-a-security-problem).
+
+---
+
+[Back to README](../README.md) | Gitbit is MIT licensed
