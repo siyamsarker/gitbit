@@ -197,6 +197,9 @@ class TestHappyPath:
         assert (
             world.sync.call_args_list[0][1]["exclude_refs"] == world.cfg.global_config.exclude_refs
         )
+        # Audit H1: no deletion guard on the parity sync - the destination was just
+        # overwritten by the import of this source's export (see parity_sync).
+        assert world.sync.call_args_list[0][1]["allow_deletions"] is True
         # Lab: a parity push failure was logged as "Export failed:".
         assert world.sync.call_args_list[0][1]["stage_names"] == (
             "Git parity fetch",
@@ -1447,6 +1450,21 @@ class TestDownloadRetry:
         world.src.download_export = broken  # type: ignore[method-assign]
         result = world.run()
         assert not result.success and "connection reset" in result.message
+
+    def test_full_disk_is_not_retried(self, world: World) -> None:
+        """Audit M4: downloading again cannot help when the disk is full."""
+        from gitbit.exceptions import DiskSpaceError
+
+        attempts = {"n": 0}
+
+        def full(project_id: int, dest: str) -> int:
+            attempts["n"] += 1
+            raise DiskSpaceError("No space left on device writing the export archive")
+
+        world.src.download_export = full  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "No space left on device" in result.message
+        assert attempts["n"] == 1
 
 
 class TestWikiSnapshot:

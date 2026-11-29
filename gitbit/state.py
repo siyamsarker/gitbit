@@ -7,8 +7,9 @@ sync/import/export operation. The state file is stored at:
     ~/.gitbit/state.json
 
 It is read before each batch command to support --retry-failed (which re-runs
-only repos that failed last time), and written after each batch command to
-capture the latest result for every processed repo.
+only repos that failed last time), and updated as each repository (or migrate
+project) finishes, so a crash (SIGKILL, OOM, reboot) loses only the results of
+the ones still running; the never-started ones are recorded at the end.
 
 State file format
 -----------------
@@ -41,6 +42,15 @@ crash mid-write never leaves a corrupt state file and a symlink at the state
 path is never written through. The directory is resolved once with
 fsutil.resolve_trusted() and created with fsutil.secure_mkdir() (0700).
 
+Concurrent runs
+---------------
+The run lock (lock.run_lock) is per mirrors_dir / work_dir, so two runs with
+different configs, or migrate next to sync-all, can save at the same time.
+save_state() therefore writes only the entries it is given: under an
+exclusive lock on the sibling 'state.lock' (lock.wait_lock: 0600, never
+through a symlink) it re-reads the file, merges those entries and writes the
+result. Neither run loses the other's results (before, the last writer won).
+
 Credentials in old entries
 --------------------------
 gitbit 0.3.x stored raw error output in last_error, which could include
@@ -62,6 +72,7 @@ from typing import TYPE_CHECKING, Any
 
 from .exceptions import GitMirrorError
 from .fsutil import atomic_write, resolve_trusted, secure_mkdir
+from .lock import wait_lock
 from .redact import clean
 
 if TYPE_CHECKING:
@@ -71,6 +82,10 @@ logger = logging.getLogger(__name__)
 
 # Default location for the persistent state file.
 STATE_FILE = Path.home() / ".gitbit" / "state.json"
+
+# Seconds save_state() waits for another gitbit process to finish its own save
+# (which takes milliseconds) before giving up and logging an error.
+_LOCK_TIMEOUT = 30.0
 
 
 def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
@@ -110,26 +125,35 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         return empty
 
 
-def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
-    """Atomically write the state dict to disk (mode 0600).
+def save_state(update: dict[str, Any], path: Path = STATE_FILE) -> None:
+    """Merge the repo entries of `update` into the state file (mode 0600).
 
-    Uses fsutil.atomic_write(), so a crash during the write can never leave
-    the state file partially written, and a symlink at `path` is refused.
+    `update` holds only the entries this run produced ({"repos": {name: entry}},
+    e.g. built with record_results() on an empty dict). Under an exclusive lock
+    on '<dir>/<stem>.lock' (state.lock; lock.wait_lock, at most _LOCK_TIMEOUT
+    seconds) the current file is read again (load_state), the entries are
+    merged in and the result is written with fsutil.atomic_write(), so a crash
+    during the write can never leave the file partially written, a symlink at
+    `path` is refused, and entries other runs saved in the meantime are kept.
     The parent directory is created (0700) if it does not yet exist.
 
     A failure is logged, not raised: the batch has already run, and its
     results are still shown in the summary.
 
     Args:
-        state: The state dict to serialise. Must be JSON-serialisable.
-        path:  Destination path. Defaults to STATE_FILE.
+        update: {"repos": {...}} with the entries to write. JSON-serialisable.
+        path:   Destination path. Defaults to STATE_FILE.
     """
     try:
         # The directory is resolved once ($HOME may be a trusted link); the
-        # file name itself is never followed.
+        # file names themselves are never followed.
         parent = secure_mkdir(resolve_trusted(path.parent))
-        # 0600: the state file holds repo names and error details.
-        atomic_write(os.path.join(parent, path.name), json.dumps(state, indent=2))
+        target = Path(parent) / path.name
+        with wait_lock(os.path.join(parent, f"{path.stem}.lock"), _LOCK_TIMEOUT):
+            state = load_state(target)
+            state["repos"].update(update.get("repos", {}))
+            # 0600: the state file holds repo names and error details.
+            atomic_write(target, json.dumps(state, indent=2))
     except (OSError, GitMirrorError) as exc:
         logger.error("Failed to save state file %s: %s", path, exc)
 

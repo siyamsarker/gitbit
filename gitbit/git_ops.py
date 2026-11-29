@@ -57,15 +57,21 @@ Reliability guarantees
       Network operations (clone, fetch, push, LFS) retry GitOperationError up
       to 5 times. Wait time starts at 4s, doubles each attempt up to 60s, with
       0-3s random jitter to prevent thundering-herd when many repos fail.
+      A timeout is retried once only, and only as the first retry (_should_retry):
+      one stalled connection does not fail a run, but a step that simply takes
+      longer than `timeout` costs at most 2 x timeout instead of 5 x timeout
+      plus backoff (~26 min with sync's 300 s, ~5 h with migrate's 3600 s).
 
   Fast-fail for errors that never succeed on retry
       AuthError (bad credentials), RemoteForbiddenError (the server refuses
       the operation with HTTP 403, e.g. a push to an archived GitLab
       project), RemoteRejectedError (protected branch,
       declined hook, hidden ref), RemoteNotFoundError (git or GitLab
-      confirms the repository does not exist: see _NOT_FOUND_RE) and
-      PrerequisiteError (git/git-lfs missing) are siblings of
-      GitOperationError, so the retry decorator ignores them.
+      confirms the repository does not exist: see _NOT_FOUND_RE),
+      PrerequisiteError (git/git-lfs missing) and DiskSpaceError (git reports
+      "No space left on device" on this machine; a server's 'remote:' line
+      saying so does not count) are siblings of GitOperationError, so the
+      retry decorator ignores them.
 
   Atomic clones
       clone_mirror() builds the mirror in '<mirrors>/.partial/<name>' and
@@ -79,6 +85,35 @@ Reliability guarantees
 
   Disk space pre-flight
       check_disk_space() is called before git clone --mirror.
+
+  Deletion guard (_check_fetch_deletions, _push_preview)
+      The pruning fetch and push make one side exactly like the other, so an
+      emptied, wrong or recreated source would delete every ref of the mirror
+      and, on the next push, of the destination. Before an existing mirror is
+      fetched, its refs (local_refs) are compared with the source's
+      (ls_remote); only refs outside exclude_refs count (those are never
+      pushed or pruned on the destination, and GitLab creates and removes
+      them on its own, e.g. refs/pipelines/<id> while a pipeline runs).
+      Before a push, the push itself is previewed (_push_preview: the same
+      command with --dry-run --porcelain): its '-' lines are the deletions and
+      every destination ref it lists is the total. That is exactly what the
+      push can see and delete - not refs a server hides from pushes
+      (receive.hideRefs: GitHub/Gitea refs/pull/*, Bitbucket
+      refs/pull-requests/*), which ls-remote would list. If the preview
+      itself (the write channel, as the push) answers that the repository does
+      not exist - also GitLab's "could not be found or you don't have
+      permission" (_gitlab_not_found), e.g. for a project push-to-create will
+      make - the push runs WITHOUT --prune: a repository that does not exist
+      has nothing to prune, and a false not-found (spoofed, transient) can
+      then delete nothing; the next run is guarded again. The step is refused
+      (DeletionGuardError, not retried) when it would delete more than half of
+      that side's refs AND at least _GUARD_MIN_DELETIONS (10) of them or all
+      of them - an emptied source (no refs at all) is the "all" case.
+      Ordinary clean-ups (some merged branches) stay below that; a different
+      repository behind the URL replaces the ref set wholesale. allow_deletions
+      (--allow-deletions) skips the guard for a run; a dry run and a first
+      clone never run it. It is best effort: refs that change between the
+      ls-remote and the fetch or push are not seen.
 
 Git LFS safety
 --------------
@@ -158,9 +193,9 @@ from typing import Any, Callable, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
 
 from tenacity import (
+    RetryCallState,
     Retrying,
     before_sleep_log,
-    retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
     wait_random,
@@ -171,7 +206,9 @@ from .auth import add_git_config, forced_git_config, redirect_policy
 from .config import DEFAULT_EXCLUDED_REFS
 from .exceptions import (
     AuthError,
+    DeletionGuardError,
     DiskSpaceError,
+    GitMirrorError,
     GitOperationError,
     GitUrlRewriteError,
     OperationCancelled,
@@ -203,6 +240,14 @@ MIRROR_REFSPEC = "+refs/*:refs/*"
 # Directory (inside the mirrors directory) where a clone is written before it
 # is renamed into place. Repository names cannot start with '.'.
 PARTIAL_DIR = ".partial"
+
+# Deletion guard (_refuse_deletions): a fetch or push that would delete more than
+# half of the refs of the side it changes, and at least this many of them (or all
+# of them), is refused unless allow_deletions is set.
+_GUARD_MIN_DELETIONS = 10
+
+# Ref names shown as examples in a DeletionGuardError message.
+_GUARD_EXAMPLES = 5
 
 # Suffix gitbit < 0.5 used for the staging directory ('<name>.partial').
 _LEGACY_PARTIAL_SUFFIX = ".partial"
@@ -315,10 +360,56 @@ _SCP_LIKE_RE = re.compile(r"^(?:[^@/]+@)?([^/:]+):")
 
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
 
+# strerror(ENOSPC), the same on Linux and macOS, lowercased. git prints it for a
+# write that failed on this machine ("unable to write file ...", "write error"):
+# retrying cannot free space, so that is a DiskSpaceError (_local_no_space). On a
+# line of server text it must not decide that a failure is permanent (a server
+# could send it at will); that stays an ordinary, retried GitOperationError - a
+# full server disk fails fast, so retrying costs only the backoff. Known limit:
+# over ssh the server's own stderr reaches git's stderr without a prefix, so an
+# ssh server can still make its own repository's failure permanent (one
+# repository fails without retries; nothing is deleted or changed). Matching
+# git's local wording instead would not close that: a server can send the same
+# words.
+_NO_SPACE_PATTERN = "no space left on device"
+
+# Lowercased line prefixes of server text in git's stderr: sideband and HTTP
+# error bodies ('remote: ...') and a protocol ERR packet ('fatal: remote error: ...').
+_SERVER_TEXT_PREFIXES = (_REMOTE_PREFIX, "fatal: remote error:")
+
+
+def _local_no_space(stderr_lower: str) -> bool:
+    """True if a line of git's own (not server text) reports ENOSPC.
+
+    A linear scan; git starts every line it relays from the server with
+    'remote:' (also after a carriage return, which _decoded turns into a
+    line break) and an ERR packet with 'fatal: remote error:'.
+    """
+    return any(
+        _NO_SPACE_PATTERN in line and not line.startswith(_SERVER_TEXT_PREFIXES)
+        for line in stderr_lower.split("\n")
+    )
+
+
+def _timed_out(error: BaseException | None) -> bool:
+    """True for the GitOperationError _run_command raises when git timed out."""
+    return isinstance(error, GitOperationError) and isinstance(
+        error.__cause__, subprocess.TimeoutExpired
+    )
+
+
+def _should_retry(state: RetryCallState) -> bool:
+    """Retry a GitOperationError; a timeout only when it ended the first attempt."""
+    error = state.outcome.exception() if state.outcome is not None else None
+    if _timed_out(error):
+        return state.attempt_number == 1
+    return isinstance(error, GitOperationError)
+
+
 _RETRY_POLICY: dict[str, Any] = dict(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=2, min=4, max=60) + wait_random(0, 3),
-    retry=retry_if_exception_type(GitOperationError),
+    retry=_should_retry,
     before_sleep=before_sleep_log(logger, logging.WARNING),
     reraise=True,
 )
@@ -327,7 +418,7 @@ _T = TypeVar("_T")
 
 
 def _with_retry(fn: Callable[[], _T]) -> _T:
-    """Call fn under _RETRY_POLICY (retries GitOperationError only)."""
+    """Call fn under _RETRY_POLICY (retries GitOperationError only; a timeout once)."""
     return Retrying(**_RETRY_POLICY)(fn)
 
 
@@ -458,7 +549,8 @@ def _run_command(
       - In dry-run mode the command is logged but never executed.
       - Non-zero exit codes raise AuthError (auth failures), RemoteForbiddenError
         (HTTP 403: the server refuses the operation), RemoteRejectedError
-        (refused pushes) or GitOperationError (everything else).
+        (refused pushes), DiskSpaceError (no space left on device) or
+        GitOperationError (everything else).
       - Timeouts and missing executables are wrapped into GitOperationError.
 
     Args:
@@ -483,6 +575,8 @@ def _run_command(
         RemoteForbiddenError: Non-zero exit and git reports HTTP 403 (no auth pattern).
         RemoteNotFoundError: Non-zero exit and the remote repository does not exist.
         RemoteRejectedError: Non-zero exit and the remote refused the push.
+        DiskSpaceError:      Non-zero exit and git reports no space left on device
+                             on this machine (not on a 'remote:' line).
         PrerequisiteError:   git refused the transport (protocol allowlist).
         GitOperationError:   Any other non-zero exit, a timeout, or a missing
                              executable.
@@ -522,33 +616,42 @@ def _run_command(
         raise OperationCancelled(f"interrupted ({cancel.signal_name()}): {display}")
 
     if result.returncode != 0 and check:
-        # Classify on all of stderr (a pattern may be in the part the message
-        # leaves out); only the message is capped.
-        stderr = clean(result.stderr.strip())
-        stderr_lower = stderr.lower()
-        detail = f"(exit {result.returncode}): {display}\nstderr: {truncate(stderr)}"
-        # AuthError and RemoteRejectedError are siblings of GitOperationError
-        # (not subclasses), so the retry policy does NOT catch them — they
-        # propagate immediately, skipping all retry attempts.
-        if _TRANSPORT_REFUSED_RE.search(stderr_lower):
-            # auth.build_auth_env()'s protocol allowlist: the same on every attempt.
-            raise PrerequisiteError(
-                "git refused the remote's transport (gitbit allows https, http and ssh, "
-                f"and file for a local remote) {detail}"
-            )
-        if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
-            raise AuthError(f"Authentication failed {detail}")
-        if _FORBIDDEN_PATTERN in stderr_lower:
-            raise RemoteForbiddenError(
-                f"Permission denied by the server (HTTP 403){_server_message(stderr)} {detail}"
-            )
-        if any(p in stderr_lower for p in _REJECTION_PATTERNS):
-            raise RemoteRejectedError(f"Remote rejected the push {detail}")
-        if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
-            raise RemoteNotFoundError(f"Remote repository not found {detail}")
-        raise GitOperationError(f"Command failed {detail}")
+        raise _command_error(result, display)
 
     return result
+
+
+def _command_error(result: subprocess.CompletedProcess[str], display: str) -> GitMirrorError:
+    """The exception for a failed git command, classified from its stderr."""
+    # Classify on all of stderr (a pattern may be in the part the message
+    # leaves out); only the message is capped.
+    stderr = clean(result.stderr.strip())
+    stderr_lower = stderr.lower()
+    detail = f"(exit {result.returncode}): {display}\nstderr: {truncate(stderr)}"
+    # AuthError and RemoteRejectedError are siblings of GitOperationError
+    # (not subclasses), so the retry policy does NOT catch them — they
+    # propagate immediately, skipping all retry attempts.
+    if _TRANSPORT_REFUSED_RE.search(stderr_lower):
+        # auth.build_auth_env()'s protocol allowlist: the same on every attempt.
+        return PrerequisiteError(
+            "git refused the remote's transport (gitbit allows https, http and ssh, "
+            f"and file for a local remote) {detail}"
+        )
+    if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
+        return AuthError(f"Authentication failed {detail}")
+    if _FORBIDDEN_PATTERN in stderr_lower:
+        return RemoteForbiddenError(
+            f"Permission denied by the server (HTTP 403){_server_message(stderr)} {detail}"
+        )
+    if any(p in stderr_lower for p in _REJECTION_PATTERNS):
+        return RemoteRejectedError(f"Remote rejected the push {detail}")
+    if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
+        return RemoteNotFoundError(f"Remote repository not found {detail}")
+    if _local_no_space(stderr_lower):
+        return DiskSpaceError(
+            f"No space left on device on this machine; free disk space and re-run {detail}"
+        )
+    return GitOperationError(f"Command failed {detail}")
 
 
 def git_version() -> tuple[int, int, int]:
@@ -653,14 +756,16 @@ def _retryable_run(
       Attempt 4: ~16s wait
       Attempt 5: ~32s wait (capped at 60s)
 
-    Only GitOperationError is retried. AuthError, RemoteForbiddenError,
-    RemoteRejectedError and PrerequisiteError propagate immediately after the
-    first attempt.
+    Only GitOperationError is retried, and a timeout only once (when the
+    first attempt timed out). AuthError, RemoteForbiddenError,
+    RemoteRejectedError, DiskSpaceError and PrerequisiteError propagate
+    immediately after the first attempt.
 
     Raises:
-        AuthError / RemoteForbiddenError / RemoteRejectedError: Immediately on
-                           the first occurrence.
-        GitOperationError: After all 5 retry attempts have been exhausted.
+        AuthError / RemoteForbiddenError / RemoteRejectedError / DiskSpaceError:
+                           Immediately on the first occurrence.
+        GitOperationError: After all 5 retry attempts have been exhausted, or a
+                           timeout of a retry.
     """
     return _with_retry(
         lambda: _run_command(
@@ -789,20 +894,26 @@ def fetch_mirror(
     env: dict[str, str],
     timeout: int,
     dry_run: bool,
+    exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    allow_deletions: bool = False,
 ) -> None:
     """Update an existing bare mirror with every ref from the source.
 
     Runs from within the mirror directory:
         git remote set-url -- origin <src_url>
+        git for-each-ref; git ls-remote -- <src_url>   (deletion guard)
         git fetch --prune origin '+refs/*:refs/*'
 
     set-url keeps the mirror pointed at the URL currently in the config (and
     replaces any credential-bearing URL written by older gitbit versions).
     The forced refspec plus --prune makes every local ref — including tags —
     exactly match the source: new refs are added, rewritten refs are updated,
-    deleted refs are removed.
+    deleted refs are removed. Unless allow_deletions is set, the fetch is
+    refused when it would delete too many of the mirror's refs outside
+    exclude_refs (see "Deletion guard" in the module docstring).
 
     Raises:
+        DeletionGuardError: If the fetch would delete too many refs.
         AuthError:         If git reports an authentication failure.
         RemoteForbiddenError: If the server refuses it (HTTP 403).
         GitOperationError: If the fetch fails after all retry attempts.
@@ -816,6 +927,11 @@ def fetch_mirror(
     )
     if not dry_run:
         ensure_tls_verification(src_url, env=env, cwd=local_dir)
+        if not allow_deletions:
+            mirror = local_refs(local_dir)
+            if mirror:  # an empty mirror has nothing to lose
+                source = ls_remote(src_url, env=env, timeout=timeout, cwd=local_dir)
+                _check_fetch_deletions(mirror, source, exclude_refs, src_url)
     _retryable_run(
         ["git", "fetch", "--prune", "origin", MIRROR_REFSPEC],
         cwd=local_dir,
@@ -833,6 +949,7 @@ def push_mirror(
     timeout: int,
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    allow_deletions: bool = False,
 ) -> None:
     """Push every ref from a local mirror to a destination, forcing updates.
 
@@ -846,23 +963,206 @@ def push_mirror(
 
     '+' forces non-fast-forward updates (history rewritten on the source) and
     --prune deletes destination refs that no longer exist in the mirror, so the
-    destination ends up identical to the source.
+    destination ends up identical to the source. Unless allow_deletions is
+    set, the push is first previewed (_push_preview) and refused when it
+    would delete too many of the destination's refs (see "Deletion guard" in
+    the module docstring): e.g. a mirror emptied by hand, or the wrong
+    destination URL.
 
     Raises:
+        DeletionGuardError:  If the push would delete too many refs.
         AuthError:           If git reports an authentication failure.
         RemoteForbiddenError: If the server refuses it (HTTP 403).
         RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
         GitOperationError:   If git push fails after all retry attempts.
     """
+    prune = True
     if not dry_run:
         ensure_tls_verification(dest_url, env=env, cwd=local_dir, push=True)
+        if not allow_deletions:
+            prune = _push_preview(
+                local_dir, dest_url, env=env, timeout=timeout, exclude_refs=exclude_refs
+            )
+    # Retried as every push (5 attempts), also the one without --prune (as in 0.5.0).
     _retryable_run(
-        ["git", "push", "--prune", "--", dest_url, MIRROR_REFSPEC]
-        + [f"^{pattern}" for pattern in exclude_refs],
+        _push_command(dest_url, exclude_refs, *(("--prune",) if prune else ())),
         cwd=local_dir,
         env=env,
         timeout=timeout,
         dry_run=dry_run,
+    )
+
+
+def _push_command(dest_url: str, exclude_refs: Sequence[str], *options: str) -> list[str]:
+    """The mirror push; `options` (--dry-run, --porcelain, --prune) go before '--'."""
+    return ["git", "push", *options, "--", dest_url, MIRROR_REFSPEC] + [
+        f"^{pattern}" for pattern in exclude_refs
+    ]
+
+
+def _push_preview(
+    local_dir: str,
+    dest_url: str,
+    *,
+    env: dict[str, str],
+    timeout: int,
+    exclude_refs: Sequence[str],
+) -> bool:
+    """Deletion guard of a push: preview it with --dry-run --porcelain and refuse
+    when it would delete too many of the destination's refs. Returns whether the
+    push may prune (False: the destination answered not-found, see below).
+
+    Porcelain lines are '<flag>\\t<from>:<to>\\t<summary>'. '-' is a deletion;
+    '=' (up to date), '+' (forced) and ' ' (fast-forward) are destination refs
+    that stay; '*' is a new ref. Up-to-date refs are always listed in porcelain
+    mode (git-push(1), OUTPUT). The total is every destination ref listed, so
+    refs hidden from pushes and exclude_refs are in neither number.
+
+    If the preview fails because the repository does not exist (RemoteNotFoundError,
+    or GitLab's ambiguous not-found answer: _gitlab_not_found), False is
+    returned at once (not retried) and the push runs without --prune: GitLab's
+    push-to-create makes the project with every ref (or the push fails exactly
+    as in 0.5.0). Such an answer cannot be fully trusted - a server can make
+    git print any line, a 404 can be transient - so it may never lead to a
+    deletion: without --prune the push only adds and updates refs. Should the
+    preview's own advertisement already create the project, the preview lists
+    no destination refs: nothing to delete. Any other failure is raised.
+
+    Raises:
+        DeletionGuardError: If the push would delete too many refs.
+        (and whatever else the dry-run push raises: auth, 403, TLS, network, ...)
+    """
+    cmd = _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain", "--prune")
+
+    def preview() -> Optional[str]:
+        result = _run_command(cmd, cwd=local_dir, env=env, timeout=timeout, check=False)
+        if result.returncode == 0:
+            return result.stdout
+        error = _command_error(result, clean(" ".join(cmd)))
+        if isinstance(error, RemoteNotFoundError) or (
+            isinstance(error, GitOperationError) and _gitlab_not_found(clean(result.stderr).lower())
+        ):
+            return None  # not retried: the answer would be the same
+        raise error
+
+    out = _with_retry(preview)
+    if out is None:
+        logger.warning(
+            "%s answered that the repository does not exist; pushing without --prune "
+            "(nothing can be deleted; a later run prunes, guarded)",
+            clean(dest_url),
+        )
+        return False
+    doomed: list[str] = []
+    total = 0
+    sends = False
+    for line in out.split("\n"):
+        if line[1:2] != "\t":
+            continue  # 'To <url>', 'Done', ...
+        flag, refs = line[0], line[2:].split("\t", 1)[0]
+        if flag == "-":
+            doomed.append(refs.partition(":")[2])
+            total += 1
+        elif flag in ("=", "+", " "):
+            total += 1
+            sends = True
+        elif flag == "*":
+            sends = True
+    _refuse_deletions(
+        sorted(doomed),
+        total,
+        action=f"push to {dest_url}",
+        side="the destination's",
+        why="" if sends else "the local mirror has no refs; ",
+    )
+    return True
+
+
+def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
+    """True if `name` matches a refspec pattern: the name itself, or one '*' that
+    matches any characters, '/' included (git's refspec globbing)."""
+    for pattern in patterns:
+        prefix, star, suffix = pattern.partition("*")
+        if not star:
+            if name == pattern:
+                return True
+        elif (
+            len(name) >= len(prefix) + len(suffix)
+            and name.startswith(prefix)
+            and name.endswith(suffix)
+        ):
+            return True
+    return False
+
+
+def _too_many_deletions(doomed: int, total: int) -> bool:
+    """The deletion guard's rule: more than half of `total`, and at least
+    _GUARD_MIN_DELETIONS or all of them."""
+    return doomed * 2 > total and (doomed >= _GUARD_MIN_DELETIONS or doomed == total)
+
+
+# GitLab's answer, lowercased, when a project does not exist or the user may not
+# see it (no trailing '.'): HTTP 404 with this text/plain body, and gitlab-shell's
+# 'ERROR: ...' over ssh. Push-to-create answers it for a project the first push
+# will create. See _gitlab_not_found.
+_GITLAB_NOT_FOUND = (
+    "the project you were looking for could not be found or you don't have permission " "to view it"
+)
+
+
+def _gitlab_not_found(stderr_lower: str) -> bool:
+    """True if a whole line of cleaned, lowercased git stderr is GitLab's
+    not-found text, after an optional 'remote:' and an optional 'error:' (http(s)
+    body: 'remote: <text>'; gitlab-shell over ssh: '[remote: ]ERROR: <text>').
+
+    It only decides between a guarded pruning push and a push without --prune
+    (_push_preview), so it needs no corroboration from git's own lines - which
+    a server can fake anyway (after a CR in an http body; over ssh "Could not
+    read from remote repository." follows any failure). A linear scan.
+    """
+    for line in stderr_lower.split("\n"):
+        text = line.strip()
+        if text.startswith(_REMOTE_PREFIX):
+            text = text[len(_REMOTE_PREFIX) :].strip()
+        if text.startswith("error:"):
+            text = text[len("error:") :].strip()
+        if text.rstrip(".") == _GITLAB_NOT_FOUND:
+            return True
+    return False
+
+
+def _check_fetch_deletions(
+    mirror: dict[str, str], source: dict[str, str], exclude_refs: Sequence[str], url: str
+) -> None:
+    """Deletion guard of a fetch: the mirror's refs outside exclude_refs that the
+    source no longer has are the ones the pruning fetch would delete."""
+    names = {name for name in mirror if not _ref_matches(name, exclude_refs)}
+    advertised = any(not _ref_matches(name, exclude_refs) for name in source)
+    _refuse_deletions(
+        sorted(names - set(source)),
+        len(names),
+        action=f"fetch from {url}",
+        side="the mirror's",
+        why="" if advertised else "the source advertises no refs; ",
+    )
+
+
+def _refuse_deletions(doomed: list[str], total: int, *, action: str, side: str, why: str) -> None:
+    """Raise DeletionGuardError if deleting `doomed` of `total` refs is too many
+    (_too_many_deletions), naming the counts, a few of the refs and the override."""
+    if not _too_many_deletions(len(doomed), total):
+        return
+    count = f"all {len(doomed)}" if len(doomed) == total else str(len(doomed))
+    examples = ", ".join(doomed[:_GUARD_EXAMPLES]) + (
+        ", ..." if len(doomed) > _GUARD_EXAMPLES else ""
+    )
+    raise DeletionGuardError(
+        clean(
+            f"refusing to {action}: {why}it would delete {count} of {side} {total} "
+            f"refs ({examples}). An emptied, wrong or recreated repository would wipe the "
+            "mirror and then the destination. Check the repository and its URL; if these "
+            "deletions are intended, re-run with --allow-deletions"
+        )
     )
 
 
@@ -1278,17 +1578,21 @@ def local_refs(local_dir: str) -> dict[str, str]:
     return refs
 
 
-def ls_remote(url: str, *, env: dict[str, str], timeout: int) -> dict[str, str]:
+def ls_remote(
+    url: str, *, env: dict[str, str], timeout: int, cwd: str | None = None
+) -> dict[str, str]:
     """Return {refname: object id} for every ref a remote advertises.
 
     Peeled tag entries ('refs/tags/x^{}') and the symbolic 'HEAD' entry are
-    left out, so the result is directly comparable with local_refs().
+    left out, so the result is directly comparable with local_refs(). `cwd`
+    (a mirror) makes the TLS guard and git read that repository's config too,
+    exactly as a fetch or push run there would.
 
     Raises:
         TLSVerificationDisabledError: If git config disables TLS for `url`.
     """
-    ensure_tls_verification(url, env=env)
-    out = _retryable_run(["git", "ls-remote", "--", url], env=env, timeout=timeout).stdout
+    ensure_tls_verification(url, env=env, cwd=cwd)
+    out = _retryable_run(["git", "ls-remote", "--", url], cwd=cwd, env=env, timeout=timeout).stdout
     refs: dict[str, str] = {}
     for line in out.splitlines():
         sha, _, name = line.partition("\t")

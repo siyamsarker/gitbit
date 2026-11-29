@@ -45,6 +45,10 @@ def _fail(name: str = "RepoA") -> RepoResult:
     return RepoResult(name=name, success=False, message="clone failed")
 
 
+class _Crash(BaseException):
+    """Stands for SIGKILL, an OOM kill or a power loss: no code runs after it."""
+
+
 # ---------------------------------------------------------------------------
 # Main group
 # ---------------------------------------------------------------------------
@@ -327,6 +331,71 @@ class TestSyncAll:
             runner.invoke(main, ["sync-all", "-c", config, "--dry-run"])
         _, kwargs = mock_rp.call_args
         assert kwargs["dry_run"] is True
+
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
+    def test_dry_run_leaves_the_state_file_alone(self, tmp_path, command):
+        """Audit M1: a dry run transferred nothing, so it must not record 'success'
+        (nor 'failed') over the last real result."""
+        from gitbit import cli
+
+        cli.STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        before = {"repos": {"RepoA": {"last_sync_status": "failed", "last_error": "real"}}}
+        cli.STATE_FILE.write_text(json.dumps(before))
+        config = _make_config_file(tmp_path)
+        with patch("gitbit.cli.run_parallel", return_value=[_ok()]):
+            result = CliRunner().invoke(main, [command, "-c", config, "--dry-run"])
+        assert result.exit_code == 0
+        assert json.loads(cli.STATE_FILE.read_text()) == before
+
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
+    def test_a_crash_keeps_the_results_of_the_repos_already_finished(self, tmp_path, command):
+        """Audit M3: results were saved only after the whole batch, so a SIGKILL, OOM
+        kill or reboot lost every finished repository's outcome. Each one is now saved
+        as soon as it finishes."""
+        from gitbit import cli
+
+        operation = {"sync-all": "sync_repo", "import-all": "import_repo"}.get(
+            command, "export_repo"
+        )
+        repos = [
+            {"name": f"R{i}", "source": f"git@h:o/r{i}.git", "dest": f"git@b:o/r{i}.git"}
+            for i in range(4)
+        ]
+        config = _make_config_file(tmp_path, repos)
+
+        def op(repo, mirrors_dir, **kwargs):
+            if repo.name == "R2":
+                raise _Crash()  # nothing after this point runs
+            return RepoResult(repo.name, repo.name == "R0", "done")
+
+        with patch(f"gitbit.cli.{operation}", side_effect=op), pytest.raises(_Crash):
+            CliRunner().invoke(main, [command, "-c", config, "--parallel", "1"])
+        repos_saved = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert {name: e["last_sync_status"] for name, e in repos_saved.items()} == {
+            "R0": "success",
+            "R1": "failed",
+        }
+        assert repos_saved["R1"]["last_command"] == command
+
+    def test_results_saved_by_a_concurrent_run_are_kept(self, tmp_path):
+        """Audit M2: another gitbit run (other config, or migrate) saving its results
+        while this one runs must not be overwritten by this run's save."""
+        from gitbit import cli
+        from gitbit.state import save_state
+
+        config = _make_config_file(tmp_path)
+        save_state({"repos": {"Other": {"last_sync_status": "success"}}}, cli.STATE_FILE)
+
+        def batch(*args, **kwargs):
+            save_state({"repos": {"Other": {"last_sync_status": "failed"}}}, cli.STATE_FILE)
+            return [_ok()]
+
+        with patch("gitbit.cli.run_parallel", side_effect=batch):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config])
+        assert result.exit_code == 0
+        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert repos["Other"] == {"last_sync_status": "failed"}
+        assert repos["RepoA"]["last_sync_status"] == "success"
 
     def test_parallel_override(self, tmp_path):
         config = _make_config_file(tmp_path)
@@ -1667,14 +1736,35 @@ class TestBatchGuards:
         assert "refs/merge-requests/*" in mock_rp.call_args[1]["extra_kwargs"]["exclude_refs"]
         assert mock_rp.call_args[1]["extra_kwargs"]["git_follow_redirects"] is False
 
-    def test_import_gets_no_exclude_refs(self, tmp_path):
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
+    @pytest.mark.parametrize("flag", [[], ["--allow-deletions"]])
+    def test_batch_passes_exclude_refs_and_allow_deletions(self, tmp_path, command, flag):
+        """Audit H1: import's fetch guard also skips exclude_refs; --allow-deletions
+        turns the deletion guard off for the run."""
+        from gitbit.config import DEFAULT_EXCLUDED_REFS
+
         config = _make_config_file(tmp_path)
         with (
             patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
             patch("gitbit.cli.print_summary"),
         ):
-            CliRunner().invoke(main, ["import-all", "-c", config])
-        assert mock_rp.call_args[1]["extra_kwargs"] == {"git_follow_redirects": False}
+            CliRunner().invoke(main, [command, "-c", config, *flag])
+        assert mock_rp.call_args[1]["extra_kwargs"] == {
+            "git_follow_redirects": False,
+            "exclude_refs": list(DEFAULT_EXCLUDED_REFS),
+            "allow_deletions": bool(flag),
+        }
+
+    @pytest.mark.parametrize("flag", [[], ["--allow-deletions"]])
+    def test_sync_passes_allow_deletions(self, tmp_path, flag):
+        with patch("gitbit.cli.sync_repo", return_value=_ok("adhoc")) as mock_sync:
+            result = CliRunner().invoke(
+                main,
+                ["sync", "--source", "git@h:o/r.git", "--dest", "git@b:o/r.git"]
+                + ["--mirrors-dir", str(tmp_path / "m"), *flag],
+            )
+        assert result.exit_code == 0, result.output
+        assert mock_sync.call_args[1]["allow_deletions"] is bool(flag)
 
     def test_sync_invalid_name_exits_one(self):
         result = CliRunner().invoke(
@@ -2095,6 +2185,27 @@ class TestInterruptedBatch:
         state = json.loads(cli.STATE_FILE.read_text())
         assert state["repos"]["RepoA"]["last_sync_status"] == "success"
         assert state["repos"]["RepoB"]["last_sync_status"] == "interrupted"
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_saved_note_only_when_something_was_saved(self, tmp_path, dry_run: bool) -> None:
+        """Review of c778ed3: an interrupted --dry-run saves nothing, so it must not
+        say that finished results were saved."""
+        import signal as _signal
+
+        from gitbit import cancel
+
+        config = _make_config_file(tmp_path)
+
+        def interrupted_batch(*args, **kwargs):
+            cancel.request(_signal.SIGINT)
+            return [RepoResult("RepoA", False, "interrupted", interrupted=True)]
+
+        flags = ["--dry-run"] if dry_run else []
+        with patch("gitbit.cli.run_parallel", side_effect=interrupted_batch):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config, *flags])
+        assert result.exit_code == 130
+        assert "Interrupted (SIGINT)." in result.output
+        assert ("Finished results were saved" in result.output) is not dry_run
 
     @pytest.mark.parametrize("second", [2, 15, 1, 3])
     def test_a_signal_after_the_state_is_saved_cannot_change_the_exit_code(

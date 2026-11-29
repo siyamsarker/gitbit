@@ -400,6 +400,40 @@ class TestRunParallel:
         assert len(results) == 3
         assert all(r.success for r in results)
 
+    def test_on_result_reports_each_finished_repo_from_the_calling_thread(
+        self, tmp_path: Path
+    ) -> None:
+        """Audit M3: the CLI saves each result as it arrives (a crash then loses at most
+        the running repos). The callback runs in the thread that called run_parallel,
+        never concurrently, and not for repos that never started."""
+        import threading
+
+        from gitbit import cancel
+
+        repos = [_make_repo(f"Repo{i}") for i in range(4)]
+        seen: list = []
+
+        def fake_op(repo, mirrors_dir, *, timeout, dry_run):
+            if repo.name == "Repo1":
+                cancel.request()  # Repo2 and Repo3 never start
+            return RepoResult(name=repo.name, success=True, message="ok")
+
+        def on_result(result: RepoResult) -> None:
+            seen.append((result.name, threading.current_thread() is threading.main_thread()))
+
+        results = run_parallel(
+            fake_op,
+            repos,
+            str(tmp_path),
+            workers=1,
+            timeout=60,
+            dry_run=False,
+            on_result=on_result,
+        )
+        assert seen == [("Repo0", True), ("Repo1", True)]
+        assert [r.name for r in results] == ["Repo0", "Repo1", "Repo2", "Repo3"]
+        assert results[2].interrupted and results[3].interrupted
+
     def test_extra_kwargs_forwarded(self, tmp_path: Path) -> None:
         seen: list = []
 

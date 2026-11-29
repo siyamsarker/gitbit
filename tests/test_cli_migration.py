@@ -73,6 +73,56 @@ class TestMigrateCommand:
         assert state["repos"]["g__app"]["last_sync_status"] == "success"
         assert state["repos"]["g__app"]["last_command"] == "migrate"
 
+    def test_results_saved_by_a_concurrent_sync_all_are_kept(
+        self, world: World, config: str, mocker: Any
+    ) -> None:
+        """Audit M2: migrate's run lock is on work_dir, a sync-all's on its mirrors_dir;
+        both save ~/.gitbit/state.json. Neither may overwrite the other's results."""
+        from gitbit.state import save_state
+
+        save_state({"repos": {"Mirror": {"last_sync_status": "success"}}}, cli.STATE_FILE)
+        real = cli.run_parallel
+
+        def batch(*args: Any, **kwargs: Any) -> Any:
+            save_state({"repos": {"Mirror": {"last_sync_status": "failed"}}}, cli.STATE_FILE)
+            return real(*args, **kwargs)
+
+        mocker.patch("gitbit.cli.run_parallel", side_effect=batch)
+        result = invoke("migrate", "-c", config, "--yes", "--only", "g/app")
+        assert result.exit_code == 0, result.output
+        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert repos["Mirror"] == {"last_sync_status": "failed"}
+        assert repos["g__app"]["last_sync_status"] == "success"
+
+    def test_a_crash_keeps_the_results_of_the_projects_already_finished(
+        self, world: World, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Audit M3: each project's result is saved as soon as it finishes."""
+        from gitbit.sync import RepoResult
+
+        class Crash(BaseException):
+            """SIGKILL / OOM / power loss: nothing after it runs."""
+
+        data = json.loads(world.cfg.model_dump_json(by_alias=True))
+        data["projects"] = [{"source_path": f"g/p{i}"} for i in range(4)]
+        path = tmp_path / "three.json"
+        path.write_text(json.dumps(data))
+
+        def migrate(project: Any, mirrors_dir: str, **kwargs: Any) -> RepoResult:
+            if project.name == "g__p2":
+                raise Crash()
+            return RepoResult(project.name, project.name == "g__p0", "done")
+
+        mocker.patch("gitbit.cli._preflight_or_exit")
+        mocker.patch("gitbit.cli.migrate_project", side_effect=migrate)
+        with pytest.raises(Crash):
+            invoke("migrate", "-c", str(path), "--yes", "--parallel", "1")
+        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        assert {n: e["last_sync_status"] for n, e in repos.items()} == {
+            "g__p0": "success",
+            "g__p1": "failed",
+        }
+
     def test_confirmation_required(self, world: World, config: str) -> None:
         result = invoke("migrate", "-c", config, input="n\n")
         assert result.exit_code == 1
@@ -86,6 +136,26 @@ class TestMigrateCommand:
         result = invoke("migrate", "-c", config, "--dry-run")
         assert result.exit_code == 0, result.output
         assert world.src.calls == [] and world.dst.calls == []
+        assert not cli.STATE_FILE.exists()
+
+    def test_interrupted_dry_run_does_not_claim_saved_results(
+        self, world: World, config: str, mocker: Any
+    ) -> None:
+        """Review of c778ed3: an interrupted --dry-run saves nothing."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.sync import RepoResult
+
+        def interrupted(*args: Any, **kwargs: Any) -> Any:
+            cancel.request(signal.SIGINT)
+            return [RepoResult("g__app", False, "interrupted", interrupted=True)]
+
+        mocker.patch("gitbit.cli.run_parallel", side_effect=interrupted)
+        result = invoke("migrate", "-c", config, "--dry-run")
+        assert result.exit_code == 130
+        assert "Interrupted (SIGINT)." in result.output
+        assert "Finished results were saved" not in result.output
         assert not cli.STATE_FILE.exists()
 
     def test_preflight_errors_block(self, world: World, config: str, mocker: Any) -> None:

@@ -1081,6 +1081,12 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
             timeout=g.timeout,
             dry_run=False,
             exclude_refs=g.exclude_refs,
+            # No deletion guard: the destination was just overwritten by the import
+            # of this source's export, and verify compares it with the source ref by
+            # ref. A guard could only refuse falsely here (e.g. a mirror left by a
+            # run long ago, before the project's branches were cleaned up). An
+            # empty source is never synced (see above).
+            allow_deletions=True,
             git_follow_redirects=g.git_follow_redirects,
             stage_names=("Git parity fetch", "Git parity push"),
         )

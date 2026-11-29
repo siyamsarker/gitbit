@@ -1046,3 +1046,83 @@ class TestExampleConfigs:
             "platform/new-name",
         ]
         assert cfg.projects[1].lfs is True and cfg.projects[2].wiki is False
+
+
+class TestUnknownKeys:
+    """Audit M5: a misspelt key (e.g. 'dest_auht') used to be ignored silently, so the
+    repository fell back to other credentials. Unknown keys are now an error that names
+    the key's path and never prints a value."""
+
+    SECRET = "glpat-UNKNOWN-KEY-SECRET"
+
+    def _repos(self, tmp_path: Path, data: dict) -> str:
+        path = tmp_path / "repos.json"
+        path.write_text(json.dumps(data))
+        return str(path)
+
+    @staticmethod
+    def _repo(**extra: object) -> dict:
+        return {"name": "R", "source": "git@h:o/r.git", "dest": "git@b:o/r.git", **extra}
+
+    @pytest.mark.parametrize(
+        "data, where",
+        [
+            ({"repos": [], "gloabl": {}}, "gloabl"),
+            ({"global": {"paralel": 2}, "repos": []}, "global.paralel"),
+            ({"repos": [_repo(dest_auht={"type": "ssh"})]}, "repos.0.dest_auht"),
+            (
+                {"repos": [_repo(auth={"type": "https", "token_evn": "X"})]},
+                "repos.0.auth.token_evn",
+            ),
+        ],
+    )
+    def test_repos_json_unknown_key_is_an_error(self, tmp_path: Path, data, where: str) -> None:
+        with pytest.raises(ConfigError) as e:
+            load_config(self._repos(tmp_path, data))
+        assert where in str(e.value)
+        assert "unknown setting" in str(e.value)
+
+    def test_value_of_an_unknown_key_is_never_printed(self, tmp_path: Path) -> None:
+        data = {"repos": [self._repo(dest_token=self.SECRET)]}
+        with pytest.raises(ConfigError) as e:
+            load_config(self._repos(tmp_path, data))
+        assert "repos.0.dest_token" in str(e.value)
+        assert self.SECRET not in str(e.value)
+
+    def test_global_verbose_is_still_accepted(self, tmp_path: Path) -> None:
+        # Documented by older versions (it has no effect); existing configs keep loading.
+        cfg = load_config(self._repos(tmp_path, {"global": {"verbose": True}, "repos": []}))
+        assert cfg.repos == []
+
+    @pytest.mark.parametrize(
+        "change, where",
+        [
+            ({"globl": {}}, "globl"),
+            ({"global": {"work_dri": "/x"}}, "global.work_dri"),
+            ({"gitlab": {"source": {"tokn_env": "A"}}}, "gitlab.source.tokn_env"),
+            ({"gitlab": {"extra": {}}}, "gitlab.extra"),
+            ({"projects": [{"source_path": "g/p", "dest_pth": "g/q"}]}, "projects.0.dest_pth"),
+        ],
+    )
+    def test_migrate_json_unknown_key_is_an_error(self, tmp_path: Path, change, where) -> None:
+        from gitbit.config import load_migration_config
+
+        data: dict = {
+            "gitlab": {
+                "source": {"url": "https://a.example", "token_env": "A"},
+                "dest": {"url": "https://b.example", "token_env": "B"},
+            },
+            "projects": [],
+        }
+        for key, value in change.items():
+            if key == "gitlab":
+                for side, fields in value.items():
+                    data["gitlab"].setdefault(side, {}).update(fields)
+            else:
+                data[key] = value
+        path = tmp_path / "migrate.json"
+        path.write_text(json.dumps(data))
+        with pytest.raises(ConfigError) as e:
+            load_migration_config(str(path))
+        assert where in str(e.value)
+        assert "unknown setting" in str(e.value)

@@ -975,6 +975,31 @@ class TestExport:
         assert not (tmp_path / "a.tar.gz.part").exists()
 
     @responses.activate
+    def test_full_disk_is_a_disk_space_error(
+        self, client: GitLabClient, tmp_path: Path, mocker
+    ) -> None:
+        """Audit M4: a full disk is not a download failure that a retry could fix."""
+        import errno
+
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(f"{API}/projects/7/export/download", body=b"x" * 10)
+        real_fdopen = os.fdopen
+
+        def fdopen(fd: int, mode: str) -> Any:
+            fh = mocker.MagicMock(wraps=real_fdopen(fd, mode))
+            fh.__enter__.return_value = fh
+            fh.__exit__.return_value = False  # never swallow the error
+            fh.write.side_effect = OSError(errno.ENOSPC, "No space left on device")
+            return fh
+
+        mocker.patch("gitbit.gitlab_api.os.fdopen", side_effect=fdopen)
+        with pytest.raises(DiskSpaceError, match="No space left on device") as e:
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert str(tmp_path) in str(e.value)
+        assert not (tmp_path / "a.tar.gz.part").exists()
+
+    @responses.activate
     def test_truncated_download_rejected(self, client: GitLabClient, tmp_path: Path) -> None:
         responses.get(
             f"{API}/projects/7/export/download",

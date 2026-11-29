@@ -524,6 +524,20 @@ _retry_failed_option = click.option(
 )
 
 
+_allow_deletions_option = click.option(
+    "--allow-deletions",
+    "allow_deletions",
+    is_flag=True,
+    default=False,
+    help=(
+        "Let this run delete refs even when a fetch or push would delete more than half "
+        "of a repository's refs (at least 10, or all of them). Without it such a step is "
+        "refused: an emptied, wrong or recreated repository would wipe the mirror and then "
+        "the destination."
+    ),
+)
+
+
 def _format_sync_age(iso_str: str | None) -> str:
     """Convert an ISO-8601 timestamp from the state file to a relative age string.
 
@@ -642,6 +656,7 @@ def _run_batch(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Shared body of sync-all, import-all and export-all.
 
@@ -658,7 +673,7 @@ def _run_batch(
         sys.exit(1)
 
     resume = f"gitbit {command} -c {shlex.quote(config_path)} --retry-failed"
-    with _interruptible(resume, _SAVED):
+    with _interruptible(resume, "" if dry_run else _SAVED):  # a dry run saves nothing
         try:
             git_ops.ensure_git_version()
             # Hold the lock for the whole run, including the state read/write, so
@@ -676,6 +691,7 @@ def _run_batch(
                     exclude,
                     fail_fast,
                     retry_failed,
+                    allow_deletions,
                 )
         except GitMirrorError as e:
             _echo(f"Error: {e}", err=True)
@@ -732,8 +748,9 @@ def _run_selected(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> list[RepoResult]:
-    """Select repos, run the batch and persist results. Exits on bad selection."""
+    """Select repos, run the batch, persist results (not for a dry run). Exits on bad selection."""
     state = load_state(STATE_FILE)
     selected = _select_repos(cfg.repos, only, exclude, retry_failed, state)
     if selected is None:
@@ -744,11 +761,13 @@ def _run_selected(
     # CLI flags override config values when provided; fall back to config defaults.
     workers = parallel or cfg.global_config.parallel
     secs = timeout or cfg.global_config.timeout
-    # import_repo never pushes, so it takes no exclude_refs.
-    extra: dict[str, Any] = {"git_follow_redirects": cfg.global_config.git_follow_redirects}
-    if operation is not import_repo:
-        extra["exclude_refs"] = cfg.global_config.exclude_refs
+    extra: dict[str, Any] = {
+        "git_follow_redirects": cfg.global_config.git_follow_redirects,
+        "exclude_refs": cfg.global_config.exclude_refs,  # not pushed, pruned or guarded
+        "allow_deletions": allow_deletions,
+    }
 
+    saved: list[RepoResult] = []
     results = run_parallel(
         operation,
         selected,
@@ -758,11 +777,33 @@ def _run_selected(
         dry_run=dry_run,
         fail_fast=fail_fast,
         extra_kwargs=extra,
+        # A dry run transferred nothing: the last real results stay.
+        on_result=None if dry_run else _saving_each(command, saved),
     )
     print_summary(results)
-    record_results(state, results, command)
-    save_state(state, STATE_FILE)
+    if not dry_run:
+        _save_results(results[len(saved) :], command)  # the never-started ones
     return results
+
+
+def _save_results(results: list[RepoResult], command: str) -> None:
+    """Merge these results (only) into the state file; see state.save_state."""
+    if results:
+        update: dict[str, Any] = {}
+        record_results(update, results, command)
+        save_state(update, STATE_FILE)
+
+
+def _saving_each(command: str, saved: list[RepoResult]) -> Callable[[RepoResult], None]:
+    """run_parallel's on_result: save each result as soon as it arrives and append
+    it to `saved` (run_parallel lists those first, then the never-started ones).
+    A crash (SIGKILL, OOM, reboot) then loses only the repos still running."""
+
+    def save(result: RepoResult) -> None:
+        saved.append(result)
+        _save_results([result], command)
+
+    return save
 
 
 # ---------------------------------------------------------------------------
@@ -780,6 +821,7 @@ def _run_selected(
 @_exclude_option
 @_fail_fast_option
 @_retry_failed_option
+@_allow_deletions_option
 def sync_all(
     config_path: str,
     dry_run: bool,
@@ -790,6 +832,7 @@ def sync_all(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Full sync: fetch all sources, then push to all destinations.
 
@@ -816,6 +859,7 @@ def sync_all(
         exclude,
         fail_fast,
         retry_failed,
+        allow_deletions,
     )
 
 
@@ -834,6 +878,7 @@ def sync_all(
 @_exclude_option
 @_fail_fast_option
 @_retry_failed_option
+@_allow_deletions_option
 def import_all(
     config_path: str,
     dry_run: bool,
@@ -844,6 +889,7 @@ def import_all(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Fetch all source repositories into local mirrors.
 
@@ -867,6 +913,7 @@ def import_all(
         exclude,
         fail_fast,
         retry_failed,
+        allow_deletions,
     )
 
 
@@ -885,6 +932,7 @@ def import_all(
 @_exclude_option
 @_fail_fast_option
 @_retry_failed_option
+@_allow_deletions_option
 def export_all(
     config_path: str,
     dry_run: bool,
@@ -895,6 +943,7 @@ def export_all(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Push all local mirrors to their configured destinations.
 
@@ -918,6 +967,7 @@ def export_all(
         exclude,
         fail_fast,
         retry_failed,
+        allow_deletions,
     )
 
 
@@ -968,6 +1018,7 @@ def export_all(
 @_dry_run_option
 @_timeout_option
 @_verbose_option
+@_allow_deletions_option
 def sync_single(
     source: str,
     dest: str,
@@ -978,6 +1029,7 @@ def sync_single(
     dry_run: bool,
     timeout: int | None,
     verbose: bool,
+    allow_deletions: bool,
 ) -> None:
     """Mirror a single repository from source to destination.
 
@@ -1015,6 +1067,7 @@ def sync_single(
                     mirrors_dir,
                     timeout=secs,
                     dry_run=dry_run,
+                    allow_deletions=allow_deletions,
                     git_follow_redirects=git_follow_redirects,
                 )
         except GitMirrorError as e:
@@ -1158,7 +1211,7 @@ def migrate_cmd(
     cfg, ctx = _load_migration(config_path, force_overwrite)
     work_dir = cfg.global_config.work_dir
     resume = f"gitbit migrate -c {shlex.quote(config_path)} --retry-failed"
-    with _interruptible(resume, _SAVED):
+    with _interruptible(resume, "" if dry_run else _SAVED):  # a dry run saves nothing
         try:
             _prepare_data_dir(work_dir)
             with run_lock(work_dir):
@@ -1185,6 +1238,7 @@ def migrate_cmd(
                             abort=True,
                         )
                 cancel.check()  # e.g. SIGTERM / SIGHUP while the prompt was shown
+                saved: list[RepoResult] = []
                 results = run_parallel(
                     migrate_project,
                     selected,
@@ -1194,11 +1248,11 @@ def migrate_cmd(
                     dry_run=dry_run,
                     fail_fast=fail_fast,
                     extra_kwargs={"ctx": ctx},
+                    on_result=None if dry_run else _saving_each("migrate", saved),
                 )
                 print_summary(results)
                 if not dry_run:
-                    record_results(state, results, "migrate")
-                    save_state(state, STATE_FILE)
+                    _save_results(results[len(saved) :], "migrate")  # never started
         except GitMirrorError as e:
             _echo(f"Error: {e}", err=True)
             sys.exit(1)

@@ -12,9 +12,13 @@ easy for callers to handle any internal error with a single except clause:
 Each subclass represents a distinct failure category with different handling:
 
   ConfigError       — Bad input before any git work starts. Fix the config file.
-  GitOperationError — Transient git failure. Retried automatically (up to 5x).
+  GitOperationError — Transient git failure. Retried automatically (up to 5x;
+                      a timeout once).
+  DeletionGuardError — A fetch or push would delete too many refs (an emptied,
+                      wrong or recreated repository). NOT retried.
   AuthError         — Credential failure. NOT retried; bad creds always fail.
-  DiskSpaceError    — Pre-flight guard triggered. Free up disk before retrying.
+  DiskSpaceError    — Not enough disk space (pre-flight guard, or "No space
+                      left on device"). NOT retried. Free up disk and re-run.
   RemoteForbiddenError — The server refused a git operation (HTTP 403). NOT retried.
   RemoteNotFoundError — git says the remote repository does not exist. NOT retried.
   PrerequisiteError — A required tool or capability is missing (git too old,
@@ -32,6 +36,7 @@ Exception hierarchy:
     GitMirrorError
     ├── ConfigError
     ├── GitOperationError
+    ├── DeletionGuardError
     ├── AuthError
     ├── DiskSpaceError
     ├── PrerequisiteError
@@ -86,10 +91,22 @@ class GitOperationError(GitMirrorError):
 
     This exception is retryable. The tenacity decorator in _retryable_run()
     (git_ops.py) will attempt the same command up to 5 times with exponential
-    backoff before re-raising.
+    backoff before re-raising; a timeout (the error's __cause__ is
+    subprocess.TimeoutExpired) is retried once only.
 
     Note: Authentication failures raise AuthError (a sibling class, NOT a
     subclass) so the retry decorator can distinguish them and skip retrying.
+    """
+
+
+class DeletionGuardError(GitMirrorError):
+    """Raised when a fetch or push would delete too many refs (git_ops deletion guard).
+
+    An emptied, wrong or recreated source repository makes the mirror's
+    pruning fetch delete its refs, and the next pruning push then deletes
+    them on the destination. Not retried: the same refs would be deleted on
+    every attempt. Check the repository; re-run with --allow-deletions if the
+    deletions are intended.
     """
 
 
@@ -110,13 +127,17 @@ class AuthError(GitMirrorError):
 
 
 class DiskSpaceError(GitMirrorError):
-    """Raised when there is insufficient free disk space to begin a clone.
+    """Raised when there is not enough free disk space.
 
     gitbit checks that at least MIN_FREE_GB (default 1 GB) is available on
     the filesystem that will hold the mirror before running git clone --mirror.
     This prevents partial clones that consume space but leave an unusable,
-    corrupted mirror directory behind.
+    corrupted mirror directory behind. It is also raised when git reports
+    "No space left on device" for this machine (a server's 'remote:' line
+    does not count) and when the disk fills up during a migrate export
+    download.
 
+    Not a GitOperationError, so it is never retried: retrying cannot free space.
     Free up disk space and re-run; the clone will restart from scratch.
     """
 
