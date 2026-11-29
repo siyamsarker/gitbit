@@ -138,6 +138,26 @@ class TestMigrateCommand:
         assert world.src.calls == [] and world.dst.calls == []
         assert not cli.STATE_FILE.exists()
 
+    def test_interrupted_dry_run_does_not_claim_saved_results(
+        self, world: World, config: str, mocker: Any
+    ) -> None:
+        """Review of c778ed3: an interrupted --dry-run saves nothing."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.sync import RepoResult
+
+        def interrupted(*args: Any, **kwargs: Any) -> Any:
+            cancel.request(signal.SIGINT)
+            return [RepoResult("g__app", False, "interrupted", interrupted=True)]
+
+        mocker.patch("gitbit.cli.run_parallel", side_effect=interrupted)
+        result = invoke("migrate", "-c", config, "--dry-run")
+        assert result.exit_code == 130
+        assert "Interrupted (SIGINT)." in result.output
+        assert "Finished results were saved" not in result.output
+        assert not cli.STATE_FILE.exists()
+
     def test_preflight_errors_block(self, world: World, config: str, mocker: Any) -> None:
         world.dst.settings["import_sources"] = []
         rp = mocker.patch("gitbit.cli.run_parallel")

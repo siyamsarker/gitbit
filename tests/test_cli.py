@@ -2186,6 +2186,27 @@ class TestInterruptedBatch:
         assert state["repos"]["RepoA"]["last_sync_status"] == "success"
         assert state["repos"]["RepoB"]["last_sync_status"] == "interrupted"
 
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_saved_note_only_when_something_was_saved(self, tmp_path, dry_run: bool) -> None:
+        """Review of c778ed3: an interrupted --dry-run saves nothing, so it must not
+        say that finished results were saved."""
+        import signal as _signal
+
+        from gitbit import cancel
+
+        config = _make_config_file(tmp_path)
+
+        def interrupted_batch(*args, **kwargs):
+            cancel.request(_signal.SIGINT)
+            return [RepoResult("RepoA", False, "interrupted", interrupted=True)]
+
+        flags = ["--dry-run"] if dry_run else []
+        with patch("gitbit.cli.run_parallel", side_effect=interrupted_batch):
+            result = CliRunner().invoke(main, ["sync-all", "-c", config, *flags])
+        assert result.exit_code == 130
+        assert "Interrupted (SIGINT)." in result.output
+        assert ("Finished results were saved" in result.output) is not dry_run
+
     @pytest.mark.parametrize("second", [2, 15, 1, 3])
     def test_a_signal_after_the_state_is_saved_cannot_change_the_exit_code(
         self, tmp_path, second: int

@@ -673,7 +673,7 @@ def _run_batch(
         sys.exit(1)
 
     resume = f"gitbit {command} -c {shlex.quote(config_path)} --retry-failed"
-    with _interruptible(resume, _SAVED):
+    with _interruptible(resume, "" if dry_run else _SAVED):  # a dry run saves nothing
         try:
             git_ops.ensure_git_version()
             # Hold the lock for the whole run, including the state read/write, so
@@ -1211,7 +1211,7 @@ def migrate_cmd(
     cfg, ctx = _load_migration(config_path, force_overwrite)
     work_dir = cfg.global_config.work_dir
     resume = f"gitbit migrate -c {shlex.quote(config_path)} --retry-failed"
-    with _interruptible(resume, _SAVED):
+    with _interruptible(resume, "" if dry_run else _SAVED):  # a dry run saves nothing
         try:
             _prepare_data_dir(work_dir)
             with run_lock(work_dir):
