@@ -52,7 +52,7 @@ Text that comes from GitLab or from git (error messages, `remote:` lines, issue 
 
 ## Retries and timeouts
 
-Temporary network failures are retried, up to 5 attempts per git command. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch) and a missing prerequisite. An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. A longer request fails instead of stalling the run.
+Temporary network failures are retried, up to 5 attempts per git command. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch) and a missing prerequisite. An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. If GitLab asks for a longer wait, that request fails instead of stalling the run.
 
 ## What a migration leaves behind on purpose
 

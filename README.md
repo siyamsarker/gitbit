@@ -4,7 +4,7 @@ Gitbit keeps copies of your Git repositories in sync, and moves GitLab projects 
 
 ## What Gitbit does
 
-**Mirroring.** You list your repositories in a small JSON file. Gitbit copies each one from its source to its destination: every branch, tag, note and other ref (a ref is a name that points at a commit, such as a branch or tag), plus Git LFS files when you turn them on. The destination ends up identical to the source, rewritten history and deleted branches included. Gitbit works through many repositories in parallel, retries network hiccups, and is happy to run unattended from cron or systemd.
+**Mirroring.** You list your repositories in a small JSON file. Gitbit copies each one from its source to its destination: every branch, tag, note and other ref, plus Git LFS files when you turn them on. (A ref is a name that points at a commit, such as a branch or tag.) The destination ends up identical to the source, rewritten history and deleted branches included. Gitbit works through many repositories in parallel, retries network hiccups, and is happy to run unattended from cron or systemd.
 
 **GitLab migration.** Gitbit moves whole projects between two self-hosted GitLab servers: code, issues, merge requests, wiki and more. It uses GitLab's own export and import, checks both servers before it starts, and compares source and destination when it is done, so you know what arrived. The [migration guide](docs/gitlab-migration.md) walks you through it.
 
@@ -126,7 +126,7 @@ Every command has `-h` / `--help`.
 
 `--only`, `--exclude` and `--retry-failed` cannot be combined.
 
-**Options for `sync`.** It uses your SSH agent or default credentials; for tokens, use a config file.
+**Options for `sync`:** it uses your SSH agent or default credentials; for tokens, use a config file.
 
 | Option | What it does |
 | :--- | :--- |
@@ -177,16 +177,22 @@ sudo install -m 600 -o gitbit /dev/null /etc/gitbit/tokens.env
 sudo install -m 600 -o gitbit repos.json /etc/gitbit/repos.json
 ```
 
-Then put the tokens in `tokens.env`. Write plain `NAME=value` lines (no quotes, spaces or `export`), so cron and systemd read the file the same way:
+Then edit the tokens file with `sudoedit /etc/gitbit/tokens.env`. Write plain `NAME=value` lines (no quotes, spaces or `export`), so cron and systemd read the file the same way:
 
 ```text
 OLD_GITLAB_TOKEN=glpat-...
 NEW_GITLAB_TOKEN=glpat-...
 ```
 
+If your repositories use SSH, give the `gitbit` user its key (for example `/home/gitbit/.ssh/id_ed25519`, mode `0600`, owned by `gitbit`). Then check everything as that user:
+
+```bash
+sudo -u gitbit sh -c 'set -a && . /etc/gitbit/tokens.env && set +a && /home/gitbit/.local/bin/gitbit validate -c /etc/gitbit/repos.json'
+```
+
 Gitbit keeps its state, logs and default mirrors in `~/.gitbit` of the user it runs as. `sync-all` exits with a non-zero code when any repository fails, so your scheduler can report it. If a run is still going when the next one starts, the new one stops at once with `Another gitbit run is using <dir>` and exits with code 1; the running one carries on. (The lock is per mirrors directory.)
 
-**cron** (in the `gitbit` user's crontab: `sudo crontab -u gitbit -e`). `set -a` exports the variables the file sets, so Gitbit can see them. cron has a short `PATH`, so use the full path to `gitbit` (`command -v gitbit` shows it):
+**cron** (in the `gitbit` user's crontab: `sudo crontab -u gitbit -e`). `set -a` exports the variables the file sets, so Gitbit can see them. cron has a short `PATH`, so use the full path to `gitbit` (with the setup above it is `/home/gitbit/.local/bin/gitbit`):
 
 ```text
 0 * * * * set -a && . /etc/gitbit/tokens.env && set +a && /home/gitbit/.local/bin/gitbit sync-all -c /etc/gitbit/repos.json

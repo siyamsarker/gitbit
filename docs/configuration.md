@@ -108,7 +108,7 @@ With no `auth`, `source_auth` or `dest_auth`, git uses your SSH agent and your d
 | :--- | :--- | :--- |
 | `type` | (required) | `"ssh"`. |
 | `private_key` | none | The key to use. Gitbit uses only this key, never another key from your agent. After following symlinks, the path may contain only letters, digits, spaces and `_ . / + @ : , -`. ssh itself refuses a key that others can read. |
-| `known_hosts_file` | none | A known_hosts file to use instead of `~/.ssh/known_hosts`, to pin server keys. It must be a regular file owned by you or root that nobody else can write to, in folders owned by you or root that nobody else can write to (sticky folders such as `/tmp` are fine). Its path may contain only letters, digits and `_ . / + @ : , -`, with no spaces. |
+| `known_hosts_file` | none | A known_hosts file to use instead of `~/.ssh/known_hosts`, to pin server keys. It must be a regular file owned by you or root that nobody else can write to. The same goes for every folder above it, except sticky folders such as `/tmp`. Its path may contain only letters, digits and `_ . / + @ : , -`, with no spaces. |
 | `ssh_host_key_policy` | `accept-new`, or `yes` with `known_hosts_file` | `accept-new` trusts a server the first time it is seen and refuses a changed key. `yes` accepts only keys already in the known_hosts file. Setting `accept-new` together with `known_hosts_file` weakens the pinning, and `validate` warns about it. |
 
 SSH never asks questions: if the key does not work, the run fails at once instead of waiting for a password.
@@ -130,7 +130,7 @@ gitbit sync-all -c repos.json
 | `type` | (required) | `"https"`. |
 | `token_env` | (required) | The name of the environment variable that holds the token. Use a different variable for each server. |
 | `username` | `oauth2` | The user name sent with the token. GitLab accepts `oauth2` for personal access tokens. |
-| `ca_bundle` | none | A PEM file (a text file holding the certificate) of the certificate authority (CA) that signed the server's certificate. Use it for servers with an internal or self-signed certificate. Certificate checks are never turned off. |
+| `ca_bundle` | none | A PEM file (a text file holding certificates) with the certificate of the certificate authority (CA) that signed the server's certificate. Use it for servers with an internal or self-signed certificate. Certificate checks are never turned off. |
 
 The URL of a side that uses a token must start with `https://` (or set `allow_insecure_http`, see above).
 

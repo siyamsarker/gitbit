@@ -66,9 +66,9 @@ GitLab gives an issue, comment or merge request to the same person on the new se
 
 If any of these fails, GitLab gives the contribution to the administrator who ran the import. Gitbit cannot fix that afterwards.
 
-According to [GitLab's documentation](https://docs.gitlab.com/user/project/settings/import_export/), members with the Owner role are imported as Maintainers, and protected branch and tag access levels are kept only when an administrator runs the import. That is another reason to use admin tokens.
-
 To avoid it, read the user mapping warnings from `preflight`. It lists every member, author, assignee and commenter who will not map, with the reason: not a project member, no public email on the source, or no matching user on the destination. Then add them as members, set their public emails, or create their accounts, and run `preflight` again. The scan reads a limited number of issues, merge requests and comments per project (see the `preflight_*` options in [Configuration](configuration.md#global-1)), and `preflight` tells you when a project hit a limit.
+
+According to [GitLab's documentation](https://docs.gitlab.com/user/project/settings/import_export/), members with the Owner role are imported as Maintainers. Protected branch and tag access levels are reset to Maintainers, unless an administrator (or an Owner of the destination's top-level group) runs the import. That is another reason to use admin tokens.
 
 ## The runbook
 
