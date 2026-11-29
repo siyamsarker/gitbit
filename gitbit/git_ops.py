@@ -85,6 +85,24 @@ Reliability guarantees
   Disk space pre-flight
       check_disk_space() is called before git clone --mirror.
 
+  Deletion guard (_check_deletions)
+      The pruning fetch and push make one side exactly like the other, so an
+      emptied, wrong or recreated source would delete every ref of the mirror
+      and, on the next push, of the destination. Before an existing mirror is
+      fetched, its refs (local_refs) are compared with the source's
+      (ls_remote); before a push, the destination's refs with the mirror's.
+      Only refs outside exclude_refs count (those are never pushed or pruned
+      on the destination, and GitLab creates and removes them on its own,
+      e.g. refs/pipelines/<id> while a pipeline runs). The step is refused
+      (DeletionGuardError, not retried) when it would delete more than half of
+      that side's refs AND at least _GUARD_MIN_DELETIONS (10) of them or all
+      of them - an emptied source (no refs at all) is the "all" case.
+      Ordinary clean-ups (some merged branches) stay below that; a different
+      repository behind the URL replaces the ref set wholesale. allow_deletions
+      (--allow-deletions) skips the guard for a run; a dry run and a first
+      clone never run it. It is best effort: refs that change between the
+      ls-remote and the fetch or push are not seen.
+
 Git LFS safety
 --------------
   git-lfs reads part of its configuration from the .lfsconfig file committed
@@ -176,6 +194,7 @@ from .auth import add_git_config, forced_git_config, redirect_policy
 from .config import DEFAULT_EXCLUDED_REFS
 from .exceptions import (
     AuthError,
+    DeletionGuardError,
     DiskSpaceError,
     GitOperationError,
     GitUrlRewriteError,
@@ -208,6 +227,14 @@ MIRROR_REFSPEC = "+refs/*:refs/*"
 # Directory (inside the mirrors directory) where a clone is written before it
 # is renamed into place. Repository names cannot start with '.'.
 PARTIAL_DIR = ".partial"
+
+# Deletion guard (_check_deletions): a fetch or push that would delete more than
+# half of the refs of the side it changes, and at least this many of them (or all
+# of them), is refused unless allow_deletions is set.
+_GUARD_MIN_DELETIONS = 10
+
+# Ref names shown as examples in a DeletionGuardError message.
+_GUARD_EXAMPLES = 5
 
 # Suffix gitbit < 0.5 used for the staging directory ('<name>.partial').
 _LEGACY_PARTIAL_SUFFIX = ".partial"
@@ -824,20 +851,26 @@ def fetch_mirror(
     env: dict[str, str],
     timeout: int,
     dry_run: bool,
+    exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    allow_deletions: bool = False,
 ) -> None:
     """Update an existing bare mirror with every ref from the source.
 
     Runs from within the mirror directory:
         git remote set-url -- origin <src_url>
+        git for-each-ref; git ls-remote -- <src_url>   (deletion guard)
         git fetch --prune origin '+refs/*:refs/*'
 
     set-url keeps the mirror pointed at the URL currently in the config (and
     replaces any credential-bearing URL written by older gitbit versions).
     The forced refspec plus --prune makes every local ref — including tags —
     exactly match the source: new refs are added, rewritten refs are updated,
-    deleted refs are removed.
+    deleted refs are removed. Unless allow_deletions is set, the fetch is
+    refused when it would delete too many of the mirror's refs outside
+    exclude_refs (see "Deletion guard" in the module docstring).
 
     Raises:
+        DeletionGuardError: If the fetch would delete too many refs.
         AuthError:         If git reports an authentication failure.
         RemoteForbiddenError: If the server refuses it (HTTP 403).
         GitOperationError: If the fetch fails after all retry attempts.
@@ -851,6 +884,11 @@ def fetch_mirror(
     )
     if not dry_run:
         ensure_tls_verification(src_url, env=env, cwd=local_dir)
+        if not allow_deletions:
+            mirror = local_refs(local_dir)
+            if mirror:  # an empty mirror has nothing to lose
+                source = ls_remote(src_url, env=env, timeout=timeout, cwd=local_dir)
+                _check_deletions(mirror, source, exclude_refs, fetch=True, url=src_url)
     _retryable_run(
         ["git", "fetch", "--prune", "origin", MIRROR_REFSPEC],
         cwd=local_dir,
@@ -868,6 +906,7 @@ def push_mirror(
     timeout: int,
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    allow_deletions: bool = False,
 ) -> None:
     """Push every ref from a local mirror to a destination, forcing updates.
 
@@ -881,9 +920,14 @@ def push_mirror(
 
     '+' forces non-fast-forward updates (history rewritten on the source) and
     --prune deletes destination refs that no longer exist in the mirror, so the
-    destination ends up identical to the source.
+    destination ends up identical to the source. Unless allow_deletions is
+    set, the destination's refs are listed first (git ls-remote) and the push
+    is refused when it would delete too many of them (see "Deletion guard"
+    in the module docstring): e.g. a mirror emptied by hand, or the wrong
+    destination URL.
 
     Raises:
+        DeletionGuardError:  If the push would delete too many refs.
         AuthError:           If git reports an authentication failure.
         RemoteForbiddenError: If the server refuses it (HTTP 403).
         RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
@@ -891,6 +935,14 @@ def push_mirror(
     """
     if not dry_run:
         ensure_tls_verification(dest_url, env=env, cwd=local_dir, push=True)
+        if not allow_deletions:
+            try:
+                dest = ls_remote(dest_url, env=env, timeout=timeout, cwd=local_dir)
+            except RemoteNotFoundError:
+                # No repository yet (GitLab creates it on the first push): nothing
+                # to delete. The push itself reports a destination that is missing.
+                dest = {}
+            _check_deletions(dest, local_refs(local_dir), exclude_refs, fetch=False, url=dest_url)
     _retryable_run(
         ["git", "push", "--prune", "--", dest_url, MIRROR_REFSPEC]
         + [f"^{pattern}" for pattern in exclude_refs],
@@ -898,6 +950,70 @@ def push_mirror(
         env=env,
         timeout=timeout,
         dry_run=dry_run,
+    )
+
+
+def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
+    """True if `name` matches a refspec pattern: the name itself, or one '*' that
+    matches any characters, '/' included (git's refspec globbing)."""
+    for pattern in patterns:
+        prefix, star, suffix = pattern.partition("*")
+        if not star:
+            if name == pattern:
+                return True
+        elif (
+            len(name) >= len(prefix) + len(suffix)
+            and name.startswith(prefix)
+            and name.endswith(suffix)
+        ):
+            return True
+    return False
+
+
+def _too_many_deletions(doomed: int, total: int) -> bool:
+    """The deletion guard's rule: more than half of `total`, and at least
+    _GUARD_MIN_DELETIONS or all of them."""
+    return doomed * 2 > total and (doomed >= _GUARD_MIN_DELETIONS or doomed == total)
+
+
+def _check_deletions(
+    current: dict[str, str],
+    wanted: dict[str, str],
+    exclude_refs: Sequence[str],
+    *,
+    fetch: bool,
+    url: str,
+) -> None:
+    """Refuse to make `current` (the side that changes) match `wanted` when that
+    would delete too many of its refs outside exclude_refs (_too_many_deletions).
+
+    fetch=True: current is the mirror, wanted the source at `url`; False:
+    current is the destination at `url`, wanted the mirror.
+
+    Raises:
+        DeletionGuardError: Naming the counts, a few of the refs and the override.
+    """
+    names = {name for name in current if not _ref_matches(name, exclude_refs)}
+    doomed = sorted(names - set(wanted))
+    if not _too_many_deletions(len(doomed), len(names)):
+        return
+    action, side = (
+        (f"fetch from {url}", "the mirror's") if fetch else (f"push to {url}", "the destination's")
+    )
+    why = ""
+    if not any(not _ref_matches(name, exclude_refs) for name in wanted):
+        why = "the source advertises no refs; " if fetch else "the local mirror has no refs; "
+    count = f"all {len(doomed)}" if len(doomed) == len(names) else str(len(doomed))
+    examples = ", ".join(doomed[:_GUARD_EXAMPLES]) + (
+        ", ..." if len(doomed) > _GUARD_EXAMPLES else ""
+    )
+    raise DeletionGuardError(
+        clean(
+            f"refusing to {action}: {why}it would delete {count} of {side} {len(names)} "
+            f"refs ({examples}). An emptied, wrong or recreated repository would wipe the "
+            "mirror and then the destination. Check the repository and its URL; if these "
+            "deletions are intended, re-run with --allow-deletions"
+        )
     )
 
 
@@ -1313,17 +1429,21 @@ def local_refs(local_dir: str) -> dict[str, str]:
     return refs
 
 
-def ls_remote(url: str, *, env: dict[str, str], timeout: int) -> dict[str, str]:
+def ls_remote(
+    url: str, *, env: dict[str, str], timeout: int, cwd: str | None = None
+) -> dict[str, str]:
     """Return {refname: object id} for every ref a remote advertises.
 
     Peeled tag entries ('refs/tags/x^{}') and the symbolic 'HEAD' entry are
-    left out, so the result is directly comparable with local_refs().
+    left out, so the result is directly comparable with local_refs(). `cwd`
+    (a mirror) makes the TLS guard and git read that repository's config too,
+    exactly as a fetch or push run there would.
 
     Raises:
         TLSVerificationDisabledError: If git config disables TLS for `url`.
     """
-    ensure_tls_verification(url, env=env)
-    out = _retryable_run(["git", "ls-remote", "--", url], env=env, timeout=timeout).stdout
+    ensure_tls_verification(url, env=env, cwd=cwd)
+    out = _retryable_run(["git", "ls-remote", "--", url], cwd=cwd, env=env, timeout=timeout).stdout
     refs: dict[str, str] = {}
     for line in out.splitlines():
         sha, _, name = line.partition("\t")

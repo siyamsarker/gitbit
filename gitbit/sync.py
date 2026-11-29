@@ -240,6 +240,8 @@ def import_repo(
     *,
     timeout: int,
     dry_run: bool,
+    exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    allow_deletions: bool = False,
     git_follow_redirects: bool = False,
     stage: str = "Import",
 ) -> RepoResult:
@@ -269,6 +271,8 @@ def import_repo(
         dry_run:     When True, log all commands without executing them.
                      The local mirror existence check is still performed, so
                      dry-run accurately reflects what a real run would do.
+        exclude_refs: Ref patterns the fetch's deletion guard does not count.
+        allow_deletions: Skip the deletion guard (git_ops.fetch_mirror).
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
         stage:       Names the step in the failure log line ('<stage> failed: ...').
 
@@ -289,7 +293,15 @@ def import_repo(
 
         if Path(local_dir).exists():
             logger.info("[%s] Fetching updates into existing mirror", repo.name)
-            git_ops.fetch_mirror(local_dir, src_url, env=env, timeout=timeout, dry_run=dry_run)
+            git_ops.fetch_mirror(
+                local_dir,
+                src_url,
+                env=env,
+                timeout=timeout,
+                dry_run=dry_run,
+                exclude_refs=exclude_refs,
+                allow_deletions=allow_deletions,
+            )
         else:
             logger.info("[%s] Cloning mirror from %s", repo.name, safe_url(src_url))
             git_ops.clone_mirror(src_url, local_dir, env=env, timeout=timeout, dry_run=dry_run)
@@ -322,6 +334,7 @@ def export_repo(
     timeout: int,
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    allow_deletions: bool = False,
     git_follow_redirects: bool = False,
     stage: str = "Export",
 ) -> RepoResult:
@@ -348,6 +361,7 @@ def export_repo(
         dry_run:     When True, log all commands without executing them, and
                      skip the local mirror existence check.
         exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
+        allow_deletions: Skip the deletion guard (git_ops.push_mirror).
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
         stage:       Names the step in the failure log line ('<stage> failed: ...').
 
@@ -387,6 +401,7 @@ def export_repo(
             timeout=timeout,
             dry_run=dry_run,
             exclude_refs=exclude_refs,
+            allow_deletions=allow_deletions,
         )
 
         return RepoResult(name=repo.name, success=True, message="export ok")
@@ -408,6 +423,7 @@ def sync_repo(
     timeout: int,
     dry_run: bool,
     exclude_refs: Sequence[str] = DEFAULT_EXCLUDED_REFS,
+    allow_deletions: bool = False,
     git_follow_redirects: bool = False,
     stage_names: tuple[str, str] = ("Import", "Export"),
 ) -> RepoResult:
@@ -425,6 +441,7 @@ def sync_repo(
         timeout:     Maximum seconds allowed for any single git operation.
         dry_run:     When True, log all commands without executing them.
         exclude_refs: Ref patterns never pushed or pruned (GitLab hidden refs).
+        allow_deletions: Skip the deletion guard of the fetch and the push.
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
         stage_names: How the failure log lines name the fetch and the push
                      (migrate: 'Git parity fetch', 'Git parity push').
@@ -438,6 +455,8 @@ def sync_repo(
         mirrors_dir,
         timeout=timeout,
         dry_run=dry_run,
+        exclude_refs=exclude_refs,
+        allow_deletions=allow_deletions,
         git_follow_redirects=git_follow_redirects,
         stage=stage_names[0],
     )
@@ -451,6 +470,7 @@ def sync_repo(
         timeout=timeout,
         dry_run=dry_run,
         exclude_refs=exclude_refs,
+        allow_deletions=allow_deletions,
         git_follow_redirects=git_follow_redirects,
         stage=stage_names[1],
     )

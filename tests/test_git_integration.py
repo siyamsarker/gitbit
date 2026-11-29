@@ -209,6 +209,160 @@ class TestExportGuards:
         assert "import-all" in result.message
 
 
+def _delete_all_refs(repo: Path) -> None:
+    for name in git(repo, "for-each-ref", "--format=%(refname)").splitlines():
+        git(repo, "update-ref", "-d", name)
+
+
+def _other_repo(tmp_path: Path, branches: list[str]) -> Path:
+    """An unrelated repository (e.g. the source recreated, or a wrong URL)."""
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-q", "-b", branches[0])
+    git(other, "commit", "-q", "--allow-empty", "-m", "unrelated")
+    for branch in branches[1:]:
+        git(other, "branch", branch)
+    return other
+
+
+class TestDeletionGuard:
+    """Audit H1: an emptied, wrong or recreated source made one sync-all delete every
+    unprotected branch and tag on the destination (and prune the mirror to 0 refs)."""
+
+    def test_emptied_source_is_refused_and_nothing_is_deleted(self, world) -> None:
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        _delete_all_refs(work)
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "advertises no refs" in result.message
+        assert "--allow-deletions" in result.message
+        assert refs(dest) == before
+        assert refs(Path(mirrors) / "proj") == before
+
+    def test_recreated_or_wrong_source_is_refused(self, world, tmp_path: Path) -> None:
+        _, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        moved = repo.model_copy(update={"source": str(_other_repo(tmp_path, ["trunk"]))})
+        result = sync_repo(moved, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert f"would delete all {len(before)} of the mirror's {len(before)} refs" in (
+            result.message
+        )
+        assert "refs/heads/feature" in result.message  # examples of what would go
+        assert refs(dest) == before
+        assert refs(Path(mirrors) / "proj") == before
+
+    def test_override_lets_the_deletions_through(self, world, tmp_path: Path) -> None:
+        _, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        other = _other_repo(tmp_path, ["trunk"])
+        moved = repo.model_copy(update={"source": str(other)})
+        result = sync_repo(moved, mirrors, timeout=60, dry_run=False, allow_deletions=True)
+        assert result.success, result.message
+        assert refs(dest) == refs(other) == refs(Path(mirrors) / "proj")
+
+    def test_ordinary_branch_cleanup_still_mirrors(self, world) -> None:
+        # 7 of 12 refs deleted: more than half, but fewer than 10 and not all of them.
+        work, dest, mirrors, repo = world
+        for i in range(7):
+            git(work, "branch", f"topic-{i}")
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        assert len(refs(dest)) == 12
+        for i in range(7):
+            git(work, "branch", "-D", f"topic-{i}")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert refs(dest) == _source_refs(work)
+
+    def test_large_deletion_is_refused(self, world) -> None:
+        # 11 of 16 refs deleted: more than half and at least 10.
+        work, dest, mirrors, repo = world
+        for i in range(11):
+            git(work, "branch", f"topic-{i}")
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        for i in range(11):
+            git(work, "branch", "-D", f"topic-{i}")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "would delete 11 of the mirror's 16 refs" in result.message
+        assert refs(dest) == before
+
+    def test_gitlab_internal_refs_do_not_count(self, world) -> None:
+        # refs/pipelines/<id> exist only while a pipeline runs; they are never pushed.
+        work, dest, mirrors, repo = world
+        sha = git(work, "rev-parse", "HEAD")
+        for i in range(30):
+            git(work, "update-ref", f"refs/pipelines/{i}", sha)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        for i in range(30):
+            git(work, "update-ref", "-d", f"refs/pipelines/{i}")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert not [r for r in refs(Path(mirrors) / "proj") if r.startswith("refs/pipelines/")]
+
+    def test_push_from_a_damaged_mirror_is_refused(self, world) -> None:
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        _delete_all_refs(Path(mirrors) / "proj")
+        result = export_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "local mirror has no refs" in result.message
+        assert "--allow-deletions" in result.message
+        assert refs(dest) == before
+
+    def test_push_to_a_destination_with_other_refs_is_refused(self, world, tmp_path) -> None:
+        work, _, mirrors, repo = world
+        other = tmp_path / "other.git"
+        git(
+            tmp_path,
+            "clone",
+            "-q",
+            "--bare",
+            str(_other_repo(tmp_path, ["trunk", "release"])),
+            str(other),
+        )
+        git(other, "config", "receive.denyDeleteCurrent", "ignore")  # HEAD is trunk
+        assert import_repo(repo, mirrors, timeout=60, dry_run=False).success
+        wrong = repo.model_copy(update={"dest": str(other)})
+        result = export_repo(wrong, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "would delete all 2 of the destination's 2 refs" in result.message
+        assert set(refs(other)) == {"refs/heads/trunk", "refs/heads/release"}
+        result = export_repo(wrong, mirrors, timeout=60, dry_run=False, allow_deletions=True)
+        assert result.success, result.message
+        assert refs(other) == _source_refs(work)
+
+    def test_push_guard_ignores_excluded_destination_refs(self, world) -> None:
+        # GitLab's own refs on the destination are never pruned, so never counted.
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        sha = git(work, "rev-parse", "HEAD")
+        for i in range(20):
+            git(dest, "update-ref", f"refs/merge-requests/{i}/head", sha)
+        assert export_repo(repo, mirrors, timeout=60, dry_run=False).success
+        assert len([r for r in refs(dest) if r.startswith("refs/merge-requests/")]) == 20
+
+    def test_dry_run_is_unaffected(self, world) -> None:
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        _delete_all_refs(work)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=True).success
+        assert refs(dest) == before
+
+    def test_first_clone_is_unaffected(self, world) -> None:
+        work, dest, mirrors, repo = world
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "fresh")  # one branch again
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        assert refs(dest) == _source_refs(work)
+
+
 def _mirror_with_lfsconfig(tmp_path: Path, lfsconfig: str, extra: dict[str, str] | None = None):
     """A bare mirror whose HEAD commits the given .lfsconfig (plus extra files)."""
     work = tmp_path / "lfs-work"

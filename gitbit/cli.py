@@ -524,6 +524,20 @@ _retry_failed_option = click.option(
 )
 
 
+_allow_deletions_option = click.option(
+    "--allow-deletions",
+    "allow_deletions",
+    is_flag=True,
+    default=False,
+    help=(
+        "Let this run delete refs even when a fetch or push would delete more than half "
+        "of a repository's refs (at least 10, or all of them). Without it such a step is "
+        "refused: an emptied, wrong or recreated repository would wipe the mirror and then "
+        "the destination."
+    ),
+)
+
+
 def _format_sync_age(iso_str: str | None) -> str:
     """Convert an ISO-8601 timestamp from the state file to a relative age string.
 
@@ -642,6 +656,7 @@ def _run_batch(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Shared body of sync-all, import-all and export-all.
 
@@ -676,6 +691,7 @@ def _run_batch(
                     exclude,
                     fail_fast,
                     retry_failed,
+                    allow_deletions,
                 )
         except GitMirrorError as e:
             _echo(f"Error: {e}", err=True)
@@ -732,6 +748,7 @@ def _run_selected(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> list[RepoResult]:
     """Select repos, run the batch, persist results (not for a dry run). Exits on bad selection."""
     state = load_state(STATE_FILE)
@@ -744,10 +761,11 @@ def _run_selected(
     # CLI flags override config values when provided; fall back to config defaults.
     workers = parallel or cfg.global_config.parallel
     secs = timeout or cfg.global_config.timeout
-    # import_repo never pushes, so it takes no exclude_refs.
-    extra: dict[str, Any] = {"git_follow_redirects": cfg.global_config.git_follow_redirects}
-    if operation is not import_repo:
-        extra["exclude_refs"] = cfg.global_config.exclude_refs
+    extra: dict[str, Any] = {
+        "git_follow_redirects": cfg.global_config.git_follow_redirects,
+        "exclude_refs": cfg.global_config.exclude_refs,  # not pushed, pruned or guarded
+        "allow_deletions": allow_deletions,
+    }
 
     saved: list[RepoResult] = []
     results = run_parallel(
@@ -803,6 +821,7 @@ def _saving_each(command: str, saved: list[RepoResult]) -> Callable[[RepoResult]
 @_exclude_option
 @_fail_fast_option
 @_retry_failed_option
+@_allow_deletions_option
 def sync_all(
     config_path: str,
     dry_run: bool,
@@ -813,6 +832,7 @@ def sync_all(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Full sync: fetch all sources, then push to all destinations.
 
@@ -839,6 +859,7 @@ def sync_all(
         exclude,
         fail_fast,
         retry_failed,
+        allow_deletions,
     )
 
 
@@ -857,6 +878,7 @@ def sync_all(
 @_exclude_option
 @_fail_fast_option
 @_retry_failed_option
+@_allow_deletions_option
 def import_all(
     config_path: str,
     dry_run: bool,
@@ -867,6 +889,7 @@ def import_all(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Fetch all source repositories into local mirrors.
 
@@ -890,6 +913,7 @@ def import_all(
         exclude,
         fail_fast,
         retry_failed,
+        allow_deletions,
     )
 
 
@@ -908,6 +932,7 @@ def import_all(
 @_exclude_option
 @_fail_fast_option
 @_retry_failed_option
+@_allow_deletions_option
 def export_all(
     config_path: str,
     dry_run: bool,
@@ -918,6 +943,7 @@ def export_all(
     exclude: tuple[str, ...],
     fail_fast: bool,
     retry_failed: bool,
+    allow_deletions: bool,
 ) -> None:
     """Push all local mirrors to their configured destinations.
 
@@ -941,6 +967,7 @@ def export_all(
         exclude,
         fail_fast,
         retry_failed,
+        allow_deletions,
     )
 
 
@@ -991,6 +1018,7 @@ def export_all(
 @_dry_run_option
 @_timeout_option
 @_verbose_option
+@_allow_deletions_option
 def sync_single(
     source: str,
     dest: str,
@@ -1001,6 +1029,7 @@ def sync_single(
     dry_run: bool,
     timeout: int | None,
     verbose: bool,
+    allow_deletions: bool,
 ) -> None:
     """Mirror a single repository from source to destination.
 
@@ -1038,6 +1067,7 @@ def sync_single(
                     mirrors_dir,
                     timeout=secs,
                     dry_run=dry_run,
+                    allow_deletions=allow_deletions,
                     git_follow_redirects=git_follow_redirects,
                 )
         except GitMirrorError as e:

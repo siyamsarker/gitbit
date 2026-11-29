@@ -1736,14 +1736,35 @@ class TestBatchGuards:
         assert "refs/merge-requests/*" in mock_rp.call_args[1]["extra_kwargs"]["exclude_refs"]
         assert mock_rp.call_args[1]["extra_kwargs"]["git_follow_redirects"] is False
 
-    def test_import_gets_no_exclude_refs(self, tmp_path):
+    @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
+    @pytest.mark.parametrize("flag", [[], ["--allow-deletions"]])
+    def test_batch_passes_exclude_refs_and_allow_deletions(self, tmp_path, command, flag):
+        """Audit H1: import's fetch guard also skips exclude_refs; --allow-deletions
+        turns the deletion guard off for the run."""
+        from gitbit.config import DEFAULT_EXCLUDED_REFS
+
         config = _make_config_file(tmp_path)
         with (
             patch("gitbit.cli.run_parallel", return_value=[_ok()]) as mock_rp,
             patch("gitbit.cli.print_summary"),
         ):
-            CliRunner().invoke(main, ["import-all", "-c", config])
-        assert mock_rp.call_args[1]["extra_kwargs"] == {"git_follow_redirects": False}
+            CliRunner().invoke(main, [command, "-c", config, *flag])
+        assert mock_rp.call_args[1]["extra_kwargs"] == {
+            "git_follow_redirects": False,
+            "exclude_refs": list(DEFAULT_EXCLUDED_REFS),
+            "allow_deletions": bool(flag),
+        }
+
+    @pytest.mark.parametrize("flag", [[], ["--allow-deletions"]])
+    def test_sync_passes_allow_deletions(self, tmp_path, flag):
+        with patch("gitbit.cli.sync_repo", return_value=_ok("adhoc")) as mock_sync:
+            result = CliRunner().invoke(
+                main,
+                ["sync", "--source", "git@h:o/r.git", "--dest", "git@b:o/r.git"]
+                + ["--mirrors-dir", str(tmp_path / "m"), *flag],
+            )
+        assert result.exit_code == 0, result.output
+        assert mock_sync.call_args[1]["allow_deletions"] is bool(flag)
 
     def test_sync_invalid_name_exits_one(self):
         result = CliRunner().invoke(

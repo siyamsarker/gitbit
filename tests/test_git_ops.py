@@ -769,15 +769,141 @@ class TestTlsVerificationGuard:
         assert checked == ["https://h/g/p.git/info/lfs"]
 
 
+class TestDeletionGuardRule:
+    """Audit H1: the rule and its plumbing; real git cases: test_git_integration.py."""
+
+    @pytest.mark.parametrize(
+        "doomed, total, refused",
+        [
+            (0, 0, False),
+            (1, 1, True),  # all of them (e.g. the only branch of a wrong repository)
+            (1, 2, False),  # half is not more than half
+            (2, 3, False),  # > half, but neither 10 nor all
+            (3, 3, True),
+            (9, 12, False),
+            (10, 19, True),  # > half and at least 10
+            (10, 20, False),  # exactly half
+            (11, 20, True),
+            (400, 1000, False),  # a big clean-up of less than half
+        ],
+    )
+    def test_rule(self, doomed: int, total: int, refused: bool) -> None:
+        from gitbit.git_ops import _too_many_deletions
+
+        assert _too_many_deletions(doomed, total) is refused
+
+    @pytest.mark.parametrize(
+        "name, matched",
+        [
+            ("refs/merge-requests/1/head", True),
+            ("refs/pipelines/7", True),
+            ("refs/x/exact", True),
+            ("refs/x/exact2", False),
+            ("refs/heads/main", False),
+            ("refs/tmp", False),  # "refs/tmp/*" needs the slash
+        ],
+    )
+    def test_patterns_follow_git_refspec_globbing(self, name: str, matched: bool) -> None:
+        from gitbit.git_ops import _ref_matches
+
+        patterns = [*DEFAULT_EXCLUDED_REFS, "refs/x/exact"]
+        assert _ref_matches(name, patterns) is matched
+
+    @staticmethod
+    def _git(mirror: str, remote: str) -> Callable[..., subprocess.CompletedProcess]:
+        guard = fake_git()
+
+        def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+            if cmd[1] == "for-each-ref":
+                return _ok(mirror)
+            if cmd[1] == "ls-remote" and cmd[2] == "--":
+                return _ok(remote)
+            return guard(cmd, **kwargs)
+
+        return run
+
+    MIRROR = "".join(f"{i:040x} refs/heads/b{i}\n" for i in range(3))
+    REMOTE = "".join(f"{i:040x}\trefs/heads/b{i}\n" for i in range(3))
+
+    def test_fetch_refused_before_it_runs(self, mocker, tmp_path: Path) -> None:
+        from gitbit.exceptions import DeletionGuardError
+
+        mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=self._git(self.MIRROR, ""))
+        with pytest.raises(DeletionGuardError, match="source advertises no refs") as e:
+            fetch_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert not any(c[0][0][1] == "fetch" for c in mock_run.call_args_list)
+        assert "all 3 of the mirror's 3 refs" in str(e.value)
+        assert "--allow-deletions" in str(e.value)
+        # The source is listed from inside the mirror, as the fetch would see it.
+        listed = [c for c in mock_run.call_args_list if c[0][0][1:3] == ["ls-remote", "--"]]
+        assert listed[0][1]["cwd"] == str(tmp_path)
+        assert not isinstance(e.value, GitOperationError)  # never retried
+
+    def test_fetch_with_matching_source_runs(self, mocker, tmp_path: Path) -> None:
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._git(self.MIRROR, self.REMOTE)
+        )
+        fetch_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert mock_run.call_args_list[-1][0][0][1] == "fetch"
+
+    def test_allow_deletions_skips_the_listing(self, mocker, tmp_path: Path) -> None:
+        mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=self._git(self.MIRROR, ""))
+        fetch_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False, allow_deletions=True)
+        push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False, allow_deletions=True)
+        ran = [c[0][0][1:3] for c in mock_run.call_args_list]
+        assert ["ls-remote", "--"] not in ran
+        assert not any(r[0] == "for-each-ref" for r in ran)
+
+    def test_push_refused_before_it_runs(self, mocker, tmp_path: Path) -> None:
+        from gitbit.exceptions import DeletionGuardError
+
+        many = "".join(f"{i:040x}\trefs/tags/t{i}\n" for i in range(12))
+        mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=self._git("", many))
+        with pytest.raises(DeletionGuardError, match="local mirror has no refs") as e:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert not any(c[0][0][1] == "push" for c in mock_run.call_args_list)
+        assert "refs/tags/t0, refs/tags/t1, refs/tags/t10, refs/tags/t11, refs/tags/t2, ..." in (
+            str(e.value)
+        )
+
+    def test_push_to_a_destination_without_repository_yet_runs(
+        self, mocker, tmp_path: Path
+    ) -> None:
+        # GitLab: an empty project has no repository until the first push creates it.
+        guard = self._git(self.MIRROR, "")
+
+        def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+            if cmd[1:3] == ["ls-remote", "--"]:
+                return subprocess.CompletedProcess(
+                    cmd, 128, "", "remote: A repository for this project does not exist yet."
+                )
+            return guard(cmd, **kwargs)
+
+        mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=run)
+        push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert mock_run.call_args_list[-1][0][0][1] == "push"
+
+    def test_ref_names_in_the_message_are_cleaned(self, mocker, tmp_path: Path) -> None:
+        from gitbit.exceptions import DeletionGuardError
+
+        evil = f"{0:040x}\trefs/heads/\x1b]8;;x\x07evil\n"
+        mocker.patch("gitbit.git_ops._execute", side_effect=self._git("", evil))
+        with pytest.raises(DeletionGuardError) as e:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert "\x1b" not in str(e.value) and "\x07" not in str(e.value)
+
+
 class TestFetchMirror:
     def test_resets_url_then_force_fetches_all_refs(self, mocker, tmp_path: Path) -> None:
         mock_run = mocker.patch("gitbit.git_ops._execute", side_effect=fake_git())
         fetch_mirror(str(tmp_path), "https://h/g/p.git", env={}, timeout=120, dry_run=False)
         calls = [c[0][0] for c in mock_run.call_args_list]
         assert calls[0] == ["git", "remote", "set-url", "--", "origin", "https://h/g/p.git"]
-        # Then the TLS guard (git ls-remote --get-url, git config ...), then the fetch.
+        # Then the TLS guard (git ls-remote --get-url, git config ...), the deletion
+        # guard's look at the mirror (empty here: no ls-remote needed), then the fetch.
         assert calls[1][1:3] == ["ls-remote", "--get-url"]
-        assert all(c[1] == "config" for c in calls[2:-1])
+        assert all(c[1] == "config" for c in calls[2:-2])
+        assert calls[-2][:2] == ["git", "for-each-ref"]
         assert calls[-1] == ["git", "fetch", "--prune", "origin", "+refs/*:refs/*"]
 
     def test_dry_run_does_not_call_subprocess(self, mocker, tmp_path: Path) -> None:

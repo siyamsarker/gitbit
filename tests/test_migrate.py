@@ -197,6 +197,9 @@ class TestHappyPath:
         assert (
             world.sync.call_args_list[0][1]["exclude_refs"] == world.cfg.global_config.exclude_refs
         )
+        # Audit H1: no deletion guard on the parity sync - the destination was just
+        # overwritten by the import of this source's export (see parity_sync).
+        assert world.sync.call_args_list[0][1]["allow_deletions"] is True
         # Lab: a parity push failure was logged as "Export failed:".
         assert world.sync.call_args_list[0][1]["stage_names"] == (
             "Git parity fetch",
