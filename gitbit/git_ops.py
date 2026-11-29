@@ -99,10 +99,12 @@ Reliability guarantees
       every destination ref it lists is the total. That is exactly what the
       push can see and delete - not refs a server hides from pushes
       (receive.hideRefs: GitHub/Gitea refs/pull/*, Bitbucket
-      refs/pull-requests/*), which ls-remote would list. A destination that
-      answers "not found" (also GitLab's "could not be found or you don't have
-      permission", e.g. a project push-to-create will make) has nothing the
-      push could delete: no preview (_push_target_visible). The step is refused
+      refs/pull-requests/*), which ls-remote would list. If the preview
+      itself (the write channel, as the push) answers that the repository does
+      not exist - also GitLab's "could not be found or you don't have
+      permission" for a project push-to-create will make, anchored and
+      corroborated (_gitlab_not_found) - there is nothing the push could
+      delete and it runs as without the guard. The step is refused
       (DeletionGuardError, not retried) when it would delete more than half of
       that side's refs AND at least _GUARD_MIN_DELETIONS (10) of them or all
       of them - an emptied source (no refs at all) is the "all" case.
@@ -1008,22 +1010,36 @@ def _push_preview(
     '=' (up to date), '+' (forced) and ' ' (fast-forward) are destination refs
     that stay; '*' is a new ref. Up-to-date refs are always listed in porcelain
     mode (git-push(1), OUTPUT). The total is every destination ref listed, so
-    refs hidden from pushes and exclude_refs are in neither number. A
-    destination that does not exist yet, or cannot be seen
-    (_push_target_visible), has nothing to delete: no preview runs.
+    refs hidden from pushes and exclude_refs are in neither number.
+
+    If the preview fails because the repository does not exist (RemoteNotFoundError,
+    or GitLab's ambiguous not-found answer: _gitlab_not_found), the push could
+    not delete anything: it runs as without the guard, so GitLab's push-to-create
+    makes the project (or the push fails exactly as in 0.5.0). Should the
+    preview's own advertisement already create it, the preview lists no
+    destination refs: nothing to delete either. Any other failure is raised.
 
     Raises:
         DeletionGuardError: If the push would delete too many refs.
-        (and whatever the dry-run push raises: auth, 403, TLS, network, ...)
+        (and whatever else the dry-run push raises: auth, 403, TLS, network, ...)
     """
-    if not _push_target_visible(dest_url, env=env, timeout=timeout, cwd=local_dir):
-        return  # nothing the push could delete; it creates the project or fails as before
-    out = _retryable_run(
-        _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain"),
-        cwd=local_dir,
-        env=env,
-        timeout=timeout,
-    ).stdout
+    cmd = _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain")
+
+    def preview() -> Optional[str]:
+        result = _run_command(cmd, cwd=local_dir, env=env, timeout=timeout, check=False)
+        if result.returncode == 0:
+            return result.stdout
+        error = _command_error(result, clean(" ".join(cmd)))
+        if isinstance(error, RemoteNotFoundError) or (
+            isinstance(error, GitOperationError)
+            and _gitlab_not_found(clean(result.stderr).lower(), dest_url)
+        ):
+            return None  # not retried: the answer would be the same
+        raise error
+
+    out = _with_retry(preview)
+    if out is None:
+        return  # no repository to delete from; the push creates it or fails as before
     doomed: list[str] = []
     total = 0
     sends = False
@@ -1071,37 +1087,50 @@ def _too_many_deletions(doomed: int, total: int) -> bool:
     return doomed * 2 > total and (doomed >= _GUARD_MIN_DELETIONS or doomed == total)
 
 
-def _push_target_visible(url: str, *, env: dict[str, str], timeout: int, cwd: str) -> bool:
-    """False if the destination answers that the repository does not exist or
-    cannot be seen; True if it can be read. Anything else fails closed.
+# GitLab's answer, lowercased, when a project does not exist or the user may not
+# see it (no trailing '.'): HTTP 404 with this text/plain body, and gitlab-shell's
+# 'ERROR: ...' over ssh. Push-to-create answers it for a project the first push
+# will create. See _gitlab_not_found.
+_GITLAB_NOT_FOUND = (
+    "the project you were looking for could not be found or you don't have permission " "to view it"
+)
+# git's own line for a 404 over http(s) (http.c: "repository '%s' not found", or
+# the generic "The requested URL returned error: 404").
+_HTTP_NOT_FOUND = "the requested url returned error: 404"
+# git's own line when an ssh remote ends the connection.
+_SSH_UNREADABLE = "fatal: could not read from remote repository."
 
-    `git ls-remote -- <url> HEAD` (one attempt per retry; a network failure is
-    retried like any git step). False for the not-found answers of
-    _NOT_FOUND_RE and for GitLab's "could not be found or you don't have
-    permission to view it" (_NOT_FOUND_AMBIGUOUS: also its answer for a
-    project that does not exist yet - push-to-create makes the first push
-    create it). A push cannot delete refs it cannot see, and GitLab gives no
-    push access without read access, so the guard has nothing to check then:
-    the real push creates the project or fails exactly as without the guard.
-    An authentication failure, HTTP 403, a refused transport or a network
-    error is raised (classified as by _run_command).
+
+def _gitlab_not_found(stderr_lower: str, url: str) -> bool:
+    """True if cleaned, lowercased git stderr is GitLab's not-found answer for `url`.
+
+    Both are required: a whole server line that is exactly GitLab's text
+    ('remote: ' plus an optional 'error: ', as GitLab sends it over http(s) and
+    ssh), and git's own line for that transport - for http(s) "fatal:
+    repository '<url>' not found" or "The requested URL returned error: 404",
+    otherwise "fatal: Could not read from remote repository.". The http shape is
+    verified with real git; the ssh one is gitlab-shell's documented format. A
+    linear scan of the lines.
     """
-    cmd = ["git", "ls-remote", "--", url, "HEAD"]
-
-    def probe() -> bool:
-        result = _run_command(cmd, cwd=cwd, env=env, timeout=timeout, check=False)
-        if result.returncode == 0:
-            return True
-        error = _command_error(result, clean(" ".join(cmd)))
-        if isinstance(error, RemoteNotFoundError):
-            return False
-        if isinstance(error, GitOperationError) and (
-            _NOT_FOUND_AMBIGUOUS in clean(result.stderr).lower()
-        ):
-            return False
-        raise error
-
-    return _with_retry(probe)
+    http = urlsplit(url).scheme.lower() in ("http", "https")
+    server_says = git_says = False
+    for line in stderr_lower.split("\n"):
+        if line.startswith(_REMOTE_PREFIX):
+            text = line[len(_REMOTE_PREFIX) :].strip()
+            if text.startswith("error:"):
+                text = text[len("error:") :].strip()
+            server_says = server_says or text.rstrip(".") == _GITLAB_NOT_FOUND
+        elif http:
+            git_says = (
+                git_says
+                or _HTTP_NOT_FOUND in line
+                or (
+                    line.startswith("fatal: repository '") and line.rstrip().endswith("' not found")
+                )
+            )
+        else:
+            git_says = git_says or line.rstrip() == _SSH_UNREADABLE
+    return server_says and git_says
 
 
 def _check_fetch_deletions(

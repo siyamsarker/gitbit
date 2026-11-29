@@ -17,7 +17,7 @@ import pytest
 
 from gitbit import git_ops
 from gitbit.config import RepoConfig
-from gitbit.exceptions import GitOperationError, UnsafeLfsConfigError
+from gitbit.exceptions import DeletionGuardError, GitOperationError, UnsafeLfsConfigError
 from gitbit.sync import export_repo, import_repo, sync_repo
 
 _GIT_ENV = {
@@ -371,6 +371,93 @@ class TestDeletionGuard:
         assert "local mirror has no refs" in result.message
         assert "all 5 of the destination's 5 refs" in result.message
         assert refs(dest) == before
+
+    def test_write_only_server_is_still_guarded(self, world, tmp_path, monkeypatch) -> None:
+        """Security review: the guard is decided on the push's own (write) channel. A
+        server that answers GitLab's 404 on upload-pack (read) but serves receive-pack
+        (git http-backend) must not get an unguarded prune push."""
+        from http.server import BaseHTTPRequestHandler
+
+        from tests import servers
+
+        monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success  # dest: 5 refs
+        before = refs(dest)
+        root = str(dest.parent)
+        hits: list[str] = []
+
+        class WriteOnly(BaseHTTPRequestHandler):
+            def _backend(self, body: bytes) -> None:
+                path, _, query = self.path.partition("?")
+                hits.append(self.path)
+                if "git-upload-pack" in self.path:
+                    text = (
+                        b"The project you were looking for could not be found or you don't "
+                        b"have permission to view it."
+                    )
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text)
+                    return
+                cgi = {
+                    **_GIT_ENV,
+                    "GIT_PROJECT_ROOT": root,
+                    "GIT_HTTP_EXPORT_ALL": "1",
+                    "REMOTE_USER": "t",  # enables receive-pack
+                    "PATH_INFO": path,
+                    "QUERY_STRING": query,
+                    "REQUEST_METHOD": self.command,
+                    "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                    "CONTENT_LENGTH": str(len(body)),
+                    "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", ""),
+                }
+                out = subprocess.run(
+                    ["git", "http-backend"], input=body, env=cgi, capture_output=True, timeout=60
+                ).stdout
+                head, _, payload = out.partition(b"\r\n\r\n")
+                status = 200
+                headers = []
+                for line in head.decode().split("\r\n"):
+                    key, _, value = line.partition(": ")
+                    if key.lower() == "status":
+                        status = int(value.split()[0])
+                    else:
+                        headers.append((key, value))
+                self.send_response(status)
+                for key, value in headers:
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self) -> None:
+                self._backend(b"")
+
+            def do_POST(self) -> None:
+                self._backend(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        mirror = str(Path(mirrors) / "proj")
+        env = dict(_GIT_ENV)
+        with servers.serve(WriteOnly) as server:
+            url = f"http://127.0.0.1:{server.server_port}/{dest.name}"
+            # The server works for pushes: an ordinary push goes through, guarded.
+            git(work, "branch", "via-http")
+            git_ops.fetch_mirror(mirror, str(work), env=env, timeout=60, dry_run=False)
+            git_ops.push_mirror(mirror, url, env=env, timeout=60, dry_run=False)
+            assert "refs/heads/via-http" in refs(dest)
+            before = refs(dest)
+            # A damaged mirror is refused on the write channel too.
+            _delete_all_refs(Path(mirror))
+            with pytest.raises(DeletionGuardError, match="local mirror has no refs"):
+                git_ops.push_mirror(mirror, url, env=env, timeout=60, dry_run=False)
+        assert refs(dest) == before
+        assert not any("git-upload-pack" in h for h in hits)  # read channel never asked
 
     def test_push_guard_ignores_excluded_destination_refs(self, world) -> None:
         # GitLab's own refs on the destination are never pruned, so never counted.
