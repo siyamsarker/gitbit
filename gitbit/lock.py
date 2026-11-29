@@ -26,7 +26,7 @@ import time
 from contextlib import contextmanager
 from typing import Iterator
 
-from .exceptions import LockError
+from .exceptions import LockError, UnsafePathError
 from .fsutil import open_nofollow, secure_mkdir
 
 try:
@@ -35,6 +35,27 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
     fcntl = None  # type: ignore[assignment]
 
 LOCK_FILE_NAME = ".gitbit.lock"
+
+# Seconds run_lock keeps retrying the lock file's open after ENOENT (_open_lock_file).
+_OPEN_RETRY_SECONDS = 2.0
+
+
+def _open_lock_file(path: str, deadline: float) -> int:
+    """open_nofollow(path, O_RDWR|O_CREAT, 0600), retried on ENOENT until `deadline`.
+
+    On macOS, open(O_CREAT) of a name another process is creating at the same
+    moment sometimes fails with ENOENT (review: 6 processes x 150 state saves
+    into a fresh directory lost 2 of them). The file is created by the next
+    attempt or by the other process. Any other failure (a symlink, ...) is
+    raised at once.
+    """
+    while True:
+        try:
+            return open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except UnsafePathError as e:
+            if not isinstance(e.__cause__, FileNotFoundError) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 @contextmanager
@@ -52,7 +73,7 @@ def run_lock(directory: str) -> Iterator[None]:
     secure_mkdir(directory)
     path = os.path.join(directory, LOCK_FILE_NAME)
     # No O_TRUNC: the file is truncated only once the lock is ours (below).
-    fd = open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_lock_file(path, time.monotonic() + _OPEN_RETRY_SECONDS)
     try:
         if fcntl is not None:
             try:
@@ -75,15 +96,16 @@ def wait_lock(path: str, timeout: float) -> Iterator[None]:
 
     The file is created 0600 if missing and opened with O_NOFOLLOW
     (fsutil.open_nofollow), so a planted symlink is refused, never followed.
-    Its directory must already exist.
+    Its directory must already exist. An ENOENT from the open (macOS create
+    race, _open_lock_file) is retried within the same `timeout`.
 
     Raises:
         LockError:       If another process still holds the lock after `timeout`.
         UnsafePathError: If `path` (or a directory above it) is a symbolic link.
     """
-    fd = open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + timeout
+    fd = _open_lock_file(path, deadline)
     try:
-        deadline = time.monotonic() + timeout
         while fcntl is not None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
