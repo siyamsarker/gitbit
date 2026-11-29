@@ -811,15 +811,18 @@ class TestDeletionGuardRule:
 
     @staticmethod
     def _git(
-        mirror: str, remote: str, preview: str = "", preview_error: str = ""
+        mirror: str, remote: str, preview: str = "", preview_error: str = "", probe_error: str = ""
     ) -> Callable[..., subprocess.CompletedProcess]:
-        """git for the guard: for-each-ref -> `mirror`, ls-remote -> `remote`, the
+        """git for the guard: for-each-ref -> `mirror`, ls-remote -> `remote` (the
+        push's 'ls-remote -- <url> HEAD' probe fails with `probe_error` if given), the
         dry-run push -> `preview` (porcelain) or a failure with `preview_error`."""
         guard = fake_git()
 
         def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
             if cmd[1] == "for-each-ref":
                 return _ok(mirror)
+            if cmd[1:3] == ["ls-remote", "--"] and cmd[-1] == "HEAD" and probe_error:
+                return subprocess.CompletedProcess(cmd, 128, "", probe_error)
             if cmd[1] == "ls-remote" and cmd[2] == "--":
                 return _ok(remote)
             if cmd[1] == "push" and "--dry-run" in cmd:
@@ -925,15 +928,103 @@ class TestDeletionGuardRule:
             c[0][0][1] == "push" and "--dry-run" not in c[0][0] for c in mock_run.call_args_list
         )
 
-    def test_push_to_a_destination_without_repository_yet_runs(
-        self, mocker, tmp_path: Path
+    @pytest.mark.parametrize(
+        "probe_error",
+        [
+            # GitLab, project not created yet (push-to-create) - or not readable:
+            "remote: The project you were looking for could not be found or you don't have "
+            "permission to view it.\nfatal: repository 'https://h/g/p.git/' not found",
+            "remote: A repository for this project does not exist yet.",
+            "fatal: '/srv/x.git' does not appear to be a git repository",
+        ],
+    )
+    def test_destination_not_there_yet_skips_the_preview(
+        self, mocker, tmp_path: Path, probe_error: str
     ) -> None:
-        missing = "fatal: '/srv/x.git' does not appear to be a git repository"
+        """Review of c778ed3: GitLab's 404 for a project that push-to-create would make
+        was retried 5 times and failed the export. A push cannot delete refs it cannot
+        see, so the push runs exactly as without the guard."""
         mock_run = mocker.patch(
-            "gitbit.git_ops._execute", side_effect=self._git("", "", preview_error=missing)
+            "gitbit.git_ops._execute", side_effect=self._git("", "", probe_error=probe_error)
         )
         push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
-        assert mock_run.call_args_list[-1][0][0][:3] == ["git", "push", "--prune"]
+        ran = [c[0][0] for c in mock_run.call_args_list]
+        assert [r for r in ran if r[1:3] == ["ls-remote", "--"]] == [
+            ["git", "ls-remote", "--", SRC, "HEAD"]
+        ]  # one probe, no retries
+        assert not any("--dry-run" in r for r in ran)
+        assert ran[-1][:3] == ["git", "push", "--prune"]
+
+    @pytest.mark.parametrize(
+        "probe_error, error, attempts",
+        [
+            ("fatal: Authentication failed for 'https://h/g/p.git/'", AuthError, 1),
+            (
+                "remote: You are not allowed to download code from this project.\n"
+                "fatal: unable to access 'https://h/g/p.git/': The requested URL returned "
+                "error: 403",
+                "RemoteForbiddenError",
+                1,
+            ),
+            ("fatal: unable to access 'x': Could not resolve host: h", GitOperationError, 5),
+        ],
+    )
+    def test_a_failed_probe_fails_closed(
+        self, mocker, tmp_path: Path, probe_error: str, error, attempts: int
+    ) -> None:
+        from gitbit import exceptions
+
+        if isinstance(error, str):
+            error = getattr(exceptions, error)
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._git("", "", probe_error=probe_error)
+        )
+        with pytest.raises(error):
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        ran = [c[0][0] for c in mock_run.call_args_list]
+        assert len([r for r in ran if r[1:3] == ["ls-remote", "--"]]) == attempts
+        assert not any(r[1] == "push" for r in ran)
+
+    def test_gitlab_404_from_a_real_server_goes_on_to_the_push(
+        self, mocker, tmp_path: Path
+    ) -> None:
+        """Real git against a server answering like GitLab for a project that does not
+        exist yet: 404 with GitLab's text/plain message, for both services."""
+        from http.server import BaseHTTPRequestHandler
+
+        from tests import servers
+
+        mocker.patch("gitbit.git_ops.ensure_tls_verification")  # plain http test server
+        run = mocker.spy(git_ops_module(), "_retryable_run")
+        mirror = tmp_path / "m.git"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+        subprocess.run(["git", "init", "-q", "--bare", str(mirror)], env=env, check=True)
+        hits: list[str] = []
+
+        class GitLab404(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                body = (
+                    b"The project you were looking for could not be found or you don't "
+                    b"have permission to view it."
+                )
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with servers.serve(GitLab404) as server:
+            url = f"http://127.0.0.1:{server.server_port}/g/new.git"
+            with pytest.raises(GitOperationError):  # what the push itself answers
+                push_mirror(str(mirror), url, env=env, timeout=30, dry_run=False)
+        assert len([h for h in hits if "git-upload-pack" in h]) == 1  # the probe, once
+        assert [h for h in hits if "git-receive-pack" in h]  # the real push ran
+        assert not any("--dry-run" in c.args[0] for c in run.call_args_list)
 
     def test_ref_names_in_the_message_are_cleaned(self, mocker, tmp_path: Path) -> None:
         from gitbit.exceptions import DeletionGuardError
@@ -943,6 +1034,12 @@ class TestDeletionGuardRule:
         with pytest.raises(DeletionGuardError) as e:
             push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
         assert "\x1b" not in str(e.value) and "\x07" not in str(e.value)
+
+
+def git_ops_module():
+    from gitbit import git_ops
+
+    return git_ops
 
 
 class TestFetchMirror:

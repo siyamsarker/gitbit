@@ -99,7 +99,10 @@ Reliability guarantees
       every destination ref it lists is the total. That is exactly what the
       push can see and delete - not refs a server hides from pushes
       (receive.hideRefs: GitHub/Gitea refs/pull/*, Bitbucket
-      refs/pull-requests/*), which ls-remote would list. The step is refused
+      refs/pull-requests/*), which ls-remote would list. A destination that
+      answers "not found" (also GitLab's "could not be found or you don't have
+      permission", e.g. a project push-to-create will make) has nothing the
+      push could delete: no preview (_push_target_visible). The step is refused
       (DeletionGuardError, not retried) when it would delete more than half of
       that side's refs AND at least _GUARD_MIN_DELETIONS (10) of them or all
       of them - an emptied source (no refs at all) is the "all" case.
@@ -202,6 +205,7 @@ from .exceptions import (
     AuthError,
     DeletionGuardError,
     DiskSpaceError,
+    GitMirrorError,
     GitOperationError,
     GitUrlRewriteError,
     OperationCancelled,
@@ -601,37 +605,42 @@ def _run_command(
         raise OperationCancelled(f"interrupted ({cancel.signal_name()}): {display}")
 
     if result.returncode != 0 and check:
-        # Classify on all of stderr (a pattern may be in the part the message
-        # leaves out); only the message is capped.
-        stderr = clean(result.stderr.strip())
-        stderr_lower = stderr.lower()
-        detail = f"(exit {result.returncode}): {display}\nstderr: {truncate(stderr)}"
-        # AuthError and RemoteRejectedError are siblings of GitOperationError
-        # (not subclasses), so the retry policy does NOT catch them — they
-        # propagate immediately, skipping all retry attempts.
-        if _TRANSPORT_REFUSED_RE.search(stderr_lower):
-            # auth.build_auth_env()'s protocol allowlist: the same on every attempt.
-            raise PrerequisiteError(
-                "git refused the remote's transport (gitbit allows https, http and ssh, "
-                f"and file for a local remote) {detail}"
-            )
-        if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
-            raise AuthError(f"Authentication failed {detail}")
-        if _FORBIDDEN_PATTERN in stderr_lower:
-            raise RemoteForbiddenError(
-                f"Permission denied by the server (HTTP 403){_server_message(stderr)} {detail}"
-            )
-        if any(p in stderr_lower for p in _REJECTION_PATTERNS):
-            raise RemoteRejectedError(f"Remote rejected the push {detail}")
-        if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
-            raise RemoteNotFoundError(f"Remote repository not found {detail}")
-        if _local_no_space(stderr_lower):
-            raise DiskSpaceError(
-                f"No space left on device on this machine; free disk space and re-run {detail}"
-            )
-        raise GitOperationError(f"Command failed {detail}")
+        raise _command_error(result, display)
 
     return result
+
+
+def _command_error(result: subprocess.CompletedProcess[str], display: str) -> GitMirrorError:
+    """The exception for a failed git command, classified from its stderr."""
+    # Classify on all of stderr (a pattern may be in the part the message
+    # leaves out); only the message is capped.
+    stderr = clean(result.stderr.strip())
+    stderr_lower = stderr.lower()
+    detail = f"(exit {result.returncode}): {display}\nstderr: {truncate(stderr)}"
+    # AuthError and RemoteRejectedError are siblings of GitOperationError
+    # (not subclasses), so the retry policy does NOT catch them — they
+    # propagate immediately, skipping all retry attempts.
+    if _TRANSPORT_REFUSED_RE.search(stderr_lower):
+        # auth.build_auth_env()'s protocol allowlist: the same on every attempt.
+        return PrerequisiteError(
+            "git refused the remote's transport (gitbit allows https, http and ssh, "
+            f"and file for a local remote) {detail}"
+        )
+    if any(p in stderr_lower for p in _AUTH_FAILURE_PATTERNS):
+        return AuthError(f"Authentication failed {detail}")
+    if _FORBIDDEN_PATTERN in stderr_lower:
+        return RemoteForbiddenError(
+            f"Permission denied by the server (HTTP 403){_server_message(stderr)} {detail}"
+        )
+    if any(p in stderr_lower for p in _REJECTION_PATTERNS):
+        return RemoteRejectedError(f"Remote rejected the push {detail}")
+    if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
+        return RemoteNotFoundError(f"Remote repository not found {detail}")
+    if _local_no_space(stderr_lower):
+        return DiskSpaceError(
+            f"No space left on device on this machine; free disk space and re-run {detail}"
+        )
+    return GitOperationError(f"Command failed {detail}")
 
 
 def git_version() -> tuple[int, int, int]:
@@ -992,21 +1001,21 @@ def _push_preview(
     that stay; '*' is a new ref. Up-to-date refs are always listed in porcelain
     mode (git-push(1), OUTPUT). The total is every destination ref listed, so
     refs hidden from pushes and exclude_refs are in neither number. A
-    destination that does not exist yet has nothing to delete.
+    destination that does not exist yet, or cannot be seen
+    (_push_target_visible), has nothing to delete: no preview runs.
 
     Raises:
         DeletionGuardError: If the push would delete too many refs.
         (and whatever the dry-run push raises: auth, 403, TLS, network, ...)
     """
-    try:
-        out = _retryable_run(
-            _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain"),
-            cwd=local_dir,
-            env=env,
-            timeout=timeout,
-        ).stdout
-    except RemoteNotFoundError:
-        return  # no repository yet: nothing to delete; the push reports it as before
+    if not _push_target_visible(dest_url, env=env, timeout=timeout, cwd=local_dir):
+        return  # nothing the push could delete; it creates the project or fails as before
+    out = _retryable_run(
+        _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain"),
+        cwd=local_dir,
+        env=env,
+        timeout=timeout,
+    ).stdout
     doomed: list[str] = []
     total = 0
     sends = False
@@ -1052,6 +1061,39 @@ def _too_many_deletions(doomed: int, total: int) -> bool:
     """The deletion guard's rule: more than half of `total`, and at least
     _GUARD_MIN_DELETIONS or all of them."""
     return doomed * 2 > total and (doomed >= _GUARD_MIN_DELETIONS or doomed == total)
+
+
+def _push_target_visible(url: str, *, env: dict[str, str], timeout: int, cwd: str) -> bool:
+    """False if the destination answers that the repository does not exist or
+    cannot be seen; True if it can be read. Anything else fails closed.
+
+    `git ls-remote -- <url> HEAD` (one attempt per retry; a network failure is
+    retried like any git step). False for the not-found answers of
+    _NOT_FOUND_RE and for GitLab's "could not be found or you don't have
+    permission to view it" (_NOT_FOUND_AMBIGUOUS: also its answer for a
+    project that does not exist yet - push-to-create makes the first push
+    create it). A push cannot delete refs it cannot see, and GitLab gives no
+    push access without read access, so the guard has nothing to check then:
+    the real push creates the project or fails exactly as without the guard.
+    An authentication failure, HTTP 403, a refused transport or a network
+    error is raised (classified as by _run_command).
+    """
+    cmd = ["git", "ls-remote", "--", url, "HEAD"]
+
+    def probe() -> bool:
+        result = _run_command(cmd, cwd=cwd, env=env, timeout=timeout, check=False)
+        if result.returncode == 0:
+            return True
+        error = _command_error(result, clean(" ".join(cmd)))
+        if isinstance(error, RemoteNotFoundError):
+            return False
+        if isinstance(error, GitOperationError) and (
+            _NOT_FOUND_AMBIGUOUS in clean(result.stderr).lower()
+        ):
+            return False
+        raise error
+
+    return _with_retry(probe)
 
 
 def _check_fetch_deletions(
