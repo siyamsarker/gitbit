@@ -68,9 +68,10 @@ Reliability guarantees
       project), RemoteRejectedError (protected branch,
       declined hook, hidden ref), RemoteNotFoundError (git or GitLab
       confirms the repository does not exist: see _NOT_FOUND_RE),
-      PrerequisiteError (git/git-lfs missing) and DiskSpaceError ("No space
-      left on device", here or relayed from the server) are siblings of
-      GitOperationError, so the retry decorator ignores them.
+      PrerequisiteError (git/git-lfs missing) and DiskSpaceError (git reports
+      "No space left on device" on this machine; a server's 'remote:' line
+      saying so does not count) are siblings of GitOperationError, so the
+      retry decorator ignores them.
 
   Atomic clones
       clone_mirror() builds the mirror in '<mirrors>/.partial/<name>' and
@@ -348,9 +349,26 @@ _SCP_LIKE_RE = re.compile(r"^(?:[^@/]+@)?([^/:]+):")
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
 
 # strerror(ENOSPC), the same on Linux and macOS, lowercased. git prints it for a
-# write that failed on this machine ("unable to write file ...", "write error")
-# and relays it from the server ("remote: ..."). Retrying cannot free space.
+# write that failed on this machine ("unable to write file ...", "write error"):
+# retrying cannot free space, so that is a DiskSpaceError (_local_no_space). On a
+# 'remote:' line it is text the server sent, which must not decide that a failure
+# is permanent (a server could send it at will); that stays an ordinary, retried
+# GitOperationError - a full server disk fails fast, so retrying costs only the
+# backoff.
 _NO_SPACE_PATTERN = "no space left on device"
+
+
+def _local_no_space(stderr_lower: str) -> bool:
+    """True if a line of git's own (not a 'remote:' line) reports ENOSPC.
+
+    A linear scan; git starts every line it relays from the server with
+    'remote:' (also after a carriage return, which _decoded turns into a
+    line break).
+    """
+    return any(
+        _NO_SPACE_PATTERN in line and not line.startswith(_REMOTE_PREFIX)
+        for line in stderr_lower.split("\n")
+    )
 
 
 def _timed_out(error: BaseException | None) -> bool:
@@ -537,7 +555,8 @@ def _run_command(
         RemoteForbiddenError: Non-zero exit and git reports HTTP 403 (no auth pattern).
         RemoteNotFoundError: Non-zero exit and the remote repository does not exist.
         RemoteRejectedError: Non-zero exit and the remote refused the push.
-        DiskSpaceError:      Non-zero exit and git reports no space left on device.
+        DiskSpaceError:      Non-zero exit and git reports no space left on device
+                             on this machine (not on a 'remote:' line).
         PrerequisiteError:   git refused the transport (protocol allowlist).
         GitOperationError:   Any other non-zero exit, a timeout, or a missing
                              executable.
@@ -601,10 +620,9 @@ def _run_command(
             raise RemoteRejectedError(f"Remote rejected the push {detail}")
         if _NOT_FOUND_RE.search(stderr_lower) and _NOT_FOUND_AMBIGUOUS not in stderr_lower:
             raise RemoteNotFoundError(f"Remote repository not found {detail}")
-        if _NO_SPACE_PATTERN in stderr_lower:
+        if _local_no_space(stderr_lower):
             raise DiskSpaceError(
-                "No space left on device (on this machine, or on the server if git relays "
-                f"it as 'remote:'); free disk space and re-run {detail}"
+                f"No space left on device on this machine; free disk space and re-run {detail}"
             )
         raise GitOperationError(f"Command failed {detail}")
 

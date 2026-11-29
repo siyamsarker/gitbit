@@ -133,8 +133,9 @@ class DiskSpaceError(GitMirrorError):
     the filesystem that will hold the mirror before running git clone --mirror.
     This prevents partial clones that consume space but leave an unusable,
     corrupted mirror directory behind. It is also raised when git reports
-    "No space left on device" (here, or relayed from the server) and when the
-    disk fills up during a migrate export download.
+    "No space left on device" for this machine (a server's 'remote:' line
+    does not count) and when the disk fills up during a migrate export
+    download.
 
     Not a GitOperationError, so it is never retried: retrying cannot free space.
     Free up disk space and re-run; the clone will restart from scratch.

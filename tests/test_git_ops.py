@@ -1525,7 +1525,8 @@ class TestRetryLimits:
             "error: unable to write file objects/pack/tmp_pack_x: No space left on device\n"
             "fatal: index-pack failed",
             "fatal: sha1 file '<stdout>' write error: No space left on device",
-            "remote: fatal: write error: No space left on device",
+            "remote: Counting objects: 3\nerror: unable to write sha1 filename x: "
+            "No space left on device",
         ],
     )
     def test_no_space_left_is_permanent(self, mocker, stderr: str) -> None:
@@ -1535,11 +1536,33 @@ class TestRetryLimits:
             "gitbit.git_ops._execute",
             return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
         )
-        with pytest.raises(DiskSpaceError, match="No space left on device") as e:
+        with pytest.raises(DiskSpaceError, match="No space left on device on this machine") as e:
             _retryable_run(["git", "fetch", "origin"])
         assert mock_run.call_count == 1
         assert "free disk space" in str(e.value)
         assert not isinstance(e.value, GitOperationError)
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "remote: fatal: write error: No space left on device",
+            "remote:    error: No space left on device\nfatal: the remote end hung up",
+        ],
+    )
+    def test_server_text_cannot_make_a_failure_permanent(self, mocker, stderr: str) -> None:
+        """Security review of the M4 fix: text a server sends ('remote:' lines) must not
+        turn a retryable failure into a permanent local-disk error. Only git's own lines
+        about this machine count; a full disk on the server stays an ordinary, retried
+        failure (it fails fast, so the retries cost only the backoff)."""
+        from gitbit.git_ops import _retryable_run
+
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            return_value=subprocess.CompletedProcess(["git"], 128, "", stderr),
+        )
+        with pytest.raises(GitOperationError, match="No space left on device"):
+            _retryable_run(["git", "fetch", "origin"])
+        assert mock_run.call_count == 5
 
     def test_no_space_left_during_a_clone_is_not_retried(self, mocker, tmp_path: Path) -> None:
         def fake(cmd, **kwargs):
