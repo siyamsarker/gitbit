@@ -102,9 +102,10 @@ Reliability guarantees
       refs/pull-requests/*), which ls-remote would list. If the preview
       itself (the write channel, as the push) answers that the repository does
       not exist - also GitLab's "could not be found or you don't have
-      permission" for a project push-to-create will make, anchored and
-      corroborated (_gitlab_not_found) - there is nothing the push could
-      delete and it runs as without the guard. The step is refused
+      permission" (_gitlab_not_found), e.g. for a project push-to-create will
+      make - the push runs WITHOUT --prune: a repository that does not exist
+      has nothing to prune, and a false not-found (spoofed, transient) can
+      then delete nothing; the next run is guarded again. The step is refused
       (DeletionGuardError, not retried) when it would delete more than half of
       that side's refs AND at least _GUARD_MIN_DELETIONS (10) of them or all
       of them - an emptied source (no refs at all) is the "all" case.
@@ -975,12 +976,16 @@ def push_mirror(
         RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
         GitOperationError:   If git push fails after all retry attempts.
     """
+    prune = True
     if not dry_run:
         ensure_tls_verification(dest_url, env=env, cwd=local_dir, push=True)
         if not allow_deletions:
-            _push_preview(local_dir, dest_url, env=env, timeout=timeout, exclude_refs=exclude_refs)
+            prune = _push_preview(
+                local_dir, dest_url, env=env, timeout=timeout, exclude_refs=exclude_refs
+            )
+    # Retried as every push (5 attempts), also the one without --prune (as in 0.5.0).
     _retryable_run(
-        _push_command(dest_url, exclude_refs),
+        _push_command(dest_url, exclude_refs, *(("--prune",) if prune else ())),
         cwd=local_dir,
         env=env,
         timeout=timeout,
@@ -988,9 +993,9 @@ def push_mirror(
     )
 
 
-def _push_command(dest_url: str, exclude_refs: Sequence[str], *preview: str) -> list[str]:
-    """The mirror push; `preview` options (--dry-run --porcelain) go before '--'."""
-    return ["git", "push", *preview, "--prune", "--", dest_url, MIRROR_REFSPEC] + [
+def _push_command(dest_url: str, exclude_refs: Sequence[str], *options: str) -> list[str]:
+    """The mirror push; `options` (--dry-run, --porcelain, --prune) go before '--'."""
+    return ["git", "push", *options, "--", dest_url, MIRROR_REFSPEC] + [
         f"^{pattern}" for pattern in exclude_refs
     ]
 
@@ -1002,9 +1007,10 @@ def _push_preview(
     env: dict[str, str],
     timeout: int,
     exclude_refs: Sequence[str],
-) -> None:
+) -> bool:
     """Deletion guard of a push: preview it with --dry-run --porcelain and refuse
-    when it would delete too many of the destination's refs.
+    when it would delete too many of the destination's refs. Returns whether the
+    push may prune (False: the destination answered not-found, see below).
 
     Porcelain lines are '<flag>\\t<from>:<to>\\t<summary>'. '-' is a deletion;
     '=' (up to date), '+' (forced) and ' ' (fast-forward) are destination refs
@@ -1013,17 +1019,20 @@ def _push_preview(
     refs hidden from pushes and exclude_refs are in neither number.
 
     If the preview fails because the repository does not exist (RemoteNotFoundError,
-    or GitLab's ambiguous not-found answer: _gitlab_not_found), the push could
-    not delete anything: it runs as without the guard, so GitLab's push-to-create
-    makes the project (or the push fails exactly as in 0.5.0). Should the
-    preview's own advertisement already create it, the preview lists no
-    destination refs: nothing to delete either. Any other failure is raised.
+    or GitLab's ambiguous not-found answer: _gitlab_not_found), False is
+    returned at once (not retried) and the push runs without --prune: GitLab's
+    push-to-create makes the project with every ref (or the push fails exactly
+    as in 0.5.0). Such an answer cannot be fully trusted - a server can make
+    git print any line, a 404 can be transient - so it may never lead to a
+    deletion: without --prune the push only adds and updates refs. Should the
+    preview's own advertisement already create the project, the preview lists
+    no destination refs: nothing to delete. Any other failure is raised.
 
     Raises:
         DeletionGuardError: If the push would delete too many refs.
         (and whatever else the dry-run push raises: auth, 403, TLS, network, ...)
     """
-    cmd = _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain")
+    cmd = _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain", "--prune")
 
     def preview() -> Optional[str]:
         result = _run_command(cmd, cwd=local_dir, env=env, timeout=timeout, check=False)
@@ -1031,15 +1040,19 @@ def _push_preview(
             return result.stdout
         error = _command_error(result, clean(" ".join(cmd)))
         if isinstance(error, RemoteNotFoundError) or (
-            isinstance(error, GitOperationError)
-            and _gitlab_not_found(clean(result.stderr).lower(), dest_url)
+            isinstance(error, GitOperationError) and _gitlab_not_found(clean(result.stderr).lower())
         ):
             return None  # not retried: the answer would be the same
         raise error
 
     out = _with_retry(preview)
     if out is None:
-        return  # no repository to delete from; the push creates it or fails as before
+        logger.warning(
+            "%s answered that the repository does not exist; pushing without --prune "
+            "(nothing can be deleted; a later run prunes, guarded)",
+            clean(dest_url),
+        )
+        return False
     doomed: list[str] = []
     total = 0
     sends = False
@@ -1062,6 +1075,7 @@ def _push_preview(
         side="the destination's",
         why="" if sends else "the local mirror has no refs; ",
     )
+    return True
 
 
 def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
@@ -1094,43 +1108,27 @@ def _too_many_deletions(doomed: int, total: int) -> bool:
 _GITLAB_NOT_FOUND = (
     "the project you were looking for could not be found or you don't have permission " "to view it"
 )
-# git's own line for a 404 over http(s) (http.c: "repository '%s' not found", or
-# the generic "The requested URL returned error: 404").
-_HTTP_NOT_FOUND = "the requested url returned error: 404"
-# git's own line when an ssh remote ends the connection.
-_SSH_UNREADABLE = "fatal: could not read from remote repository."
 
 
-def _gitlab_not_found(stderr_lower: str, url: str) -> bool:
-    """True if cleaned, lowercased git stderr is GitLab's not-found answer for `url`.
+def _gitlab_not_found(stderr_lower: str) -> bool:
+    """True if a whole line of cleaned, lowercased git stderr is GitLab's
+    not-found text, after an optional 'remote:' and an optional 'error:' (http(s)
+    body: 'remote: <text>'; gitlab-shell over ssh: '[remote: ]ERROR: <text>').
 
-    Both are required: a whole server line that is exactly GitLab's text
-    ('remote: ' plus an optional 'error: ', as GitLab sends it over http(s) and
-    ssh), and git's own line for that transport - for http(s) "fatal:
-    repository '<url>' not found" or "The requested URL returned error: 404",
-    otherwise "fatal: Could not read from remote repository.". The http shape is
-    verified with real git; the ssh one is gitlab-shell's documented format. A
-    linear scan of the lines.
+    It only decides between a guarded pruning push and a push without --prune
+    (_push_preview), so it needs no corroboration from git's own lines - which
+    a server can fake anyway (after a CR in an http body; over ssh "Could not
+    read from remote repository." follows any failure). A linear scan.
     """
-    http = urlsplit(url).scheme.lower() in ("http", "https")
-    server_says = git_says = False
     for line in stderr_lower.split("\n"):
-        if line.startswith(_REMOTE_PREFIX):
-            text = line[len(_REMOTE_PREFIX) :].strip()
-            if text.startswith("error:"):
-                text = text[len("error:") :].strip()
-            server_says = server_says or text.rstrip(".") == _GITLAB_NOT_FOUND
-        elif http:
-            git_says = (
-                git_says
-                or _HTTP_NOT_FOUND in line
-                or (
-                    line.startswith("fatal: repository '") and line.rstrip().endswith("' not found")
-                )
-            )
-        else:
-            git_says = git_says or line.rstrip() == _SSH_UNREADABLE
-    return server_says and git_says
+        text = line.strip()
+        if text.startswith(_REMOTE_PREFIX):
+            text = text[len(_REMOTE_PREFIX) :].strip()
+        if text.startswith("error:"):
+            text = text[len("error:") :].strip()
+        if text.rstrip(".") == _GITLAB_NOT_FOUND:
+            return True
+    return False
 
 
 def _check_fetch_deletions(

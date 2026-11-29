@@ -938,21 +938,41 @@ class TestDeletionGuardRule:
             ("git@h:g/p.git", GITLAB_SSH_404),
             (SRC, "remote: A repository for this project does not exist yet."),
             ("/srv/x.git", "fatal: '/srv/x.git' does not appear to be a git repository"),
+            # GitLab's text alone, also unprefixed (raw ssh stderr) or over the other
+            # transport: git's own lines corroborate nothing (review of 6641fc8), and
+            # the push that follows cannot delete anything.
+            (
+                SRC,
+                "remote: The project you were looking for could not be found or you don't "
+                "have permission to view it.",
+            ),
+            (
+                "ssh://git@h/g/p.git",
+                "ERROR: The project you were looking for could not be found or you don't "
+                "have permission to view it.",
+            ),
+            (SRC, GITLAB_SSH_404),
+            ("git@h:g/p.git", GITLAB_HTTPS_404),
         ],
     )
-    def test_destination_not_there_yet_goes_on_to_the_push(
+    def test_destination_not_there_yet_gets_a_push_without_prune(
         self, mocker, tmp_path: Path, url: str, preview_error: str
     ) -> None:
-        """Review: GitLab's 404 for a project push-to-create would make was retried 5
-        times and failed the export. The preview's own answer (same channel as the push)
-        decides: nothing visible to delete, so the push runs as it did in 0.5.0."""
+        """GitLab's 404 for a project push-to-create would make was retried 5 times and
+        failed the export (review of c778ed3). Now the push runs - WITHOUT --prune
+        (review of 6641fc8): a repository that does not exist has nothing to prune, so
+        push-to-create works as in 0.5.0, and a spoofed or transient not-found can no
+        longer delete anything. The next run is guarded again."""
         mock_run = mocker.patch(
             "gitbit.git_ops._execute", side_effect=self._git("", "", preview_error=preview_error)
         )
         push_mirror(str(tmp_path), url, env={}, timeout=60, dry_run=False)
         pushes = [c[0][0] for c in mock_run.call_args_list if c[0][0][1] == "push"]
         assert len(pushes) == 2  # one preview (no retries), then the push itself
-        assert "--dry-run" in pushes[0] and "--dry-run" not in pushes[1]
+        assert "--dry-run" in pushes[0] and "--prune" in pushes[0]
+        assert pushes[1] == ["git", "push", "--", url, "+refs/*:refs/*"] + [
+            f"^{p}" for p in DEFAULT_EXCLUDED_REFS
+        ]
         assert not any(c[0][0][1:3] == ["ls-remote", "--"] for c in mock_run.call_args_list)
 
     def test_push_to_create_during_the_preview_is_fine(self, mocker, tmp_path: Path) -> None:
@@ -975,15 +995,7 @@ class TestDeletionGuardRule:
                 1,
             ),
             (SRC, "fatal: unable to access 'x': Could not resolve host: h", GitOperationError, 5),
-            # The ambiguous text without git's own corroborating line:
-            (
-                SRC,
-                "remote: The project you were looking for could not be found or you don't "
-                "have permission to view it.",
-                GitOperationError,
-                5,
-            ),
-            # ... or not as the whole of a server line:
+            # GitLab's text not as the whole of a server line:
             (
                 SRC,
                 "remote: hello The project you were looking for could not be found or you "
@@ -991,7 +1003,7 @@ class TestDeletionGuardRule:
                 GitOperationError,
                 5,
             ),
-            # ... or not from the server at all:
+            # ... or on a line of git's own:
             (
                 SRC,
                 "fatal: The project you were looking for could not be found or you don't "
@@ -999,9 +1011,6 @@ class TestDeletionGuardRule:
                 GitOperationError,
                 5,
             ),
-            # ... or corroborated by the other transport's line:
-            (SRC, GITLAB_SSH_404, GitOperationError, 5),
-            ("git@h:g/p.git", GITLAB_HTTPS_404, GitOperationError, 5),
         ],
     )
     def test_a_failed_preview_fails_closed(
@@ -1058,7 +1067,8 @@ class TestDeletionGuardRule:
             with pytest.raises(GitOperationError):  # what the push itself answers (0.5.0)
                 push_mirror(str(mirror), url, env=env, timeout=30, dry_run=False)
         pushes = [c.args[0] for c in run.call_args_list if c.args[0][1] == "push"]
-        assert ["--dry-run" in p for p in pushes] == [True] + [False] * 5
+        assert ["--dry-run" in p for p in pushes] == [True] + [False] * 5  # as in 0.5.0
+        assert not any("--prune" in p for p in pushes[1:])
         assert hits and all("service=git-receive-pack" in h for h in hits)  # write channel
 
     def test_ref_names_in_the_message_are_cleaned(self, mocker, tmp_path: Path) -> None:

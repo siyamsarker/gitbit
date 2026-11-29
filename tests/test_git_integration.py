@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -19,6 +21,7 @@ from gitbit import git_ops
 from gitbit.config import RepoConfig
 from gitbit.exceptions import DeletionGuardError, GitOperationError, UnsafeLfsConfigError
 from gitbit.sync import export_repo, import_repo, sync_repo
+from tests import servers
 
 _GIT_ENV = {
     **os.environ,
@@ -225,6 +228,73 @@ def _other_repo(tmp_path: Path, branches: list[str]) -> Path:
     return other
 
 
+_GITLAB_404 = (
+    b"The project you were looking for could not be found or you don't have permission "
+    b"to view it."
+)
+
+
+def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes) -> None:
+    handler.send_response(status)
+    handler.send_header("Content-Type", "text/plain")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _git_http(
+    root: str, intercept: Callable[[BaseHTTPRequestHandler], bool]
+) -> type[BaseHTTPRequestHandler]:
+    """A smart-HTTP git server for the repositories under `root` (git http-backend,
+    receive-pack enabled); `intercept(handler)` may answer a request itself (True)."""
+
+    class GitHttp(BaseHTTPRequestHandler):
+        def _serve(self, body: bytes) -> None:
+            if intercept(self):
+                return
+            path, _, query = self.path.partition("?")
+            cgi = {
+                **_GIT_ENV,
+                "GIT_PROJECT_ROOT": root,
+                "GIT_HTTP_EXPORT_ALL": "1",
+                "REMOTE_USER": "t",  # enables receive-pack
+                "PATH_INFO": path,
+                "QUERY_STRING": query,
+                "REQUEST_METHOD": self.command,
+                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                "CONTENT_LENGTH": str(len(body)),
+                "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", ""),
+            }
+            out = subprocess.run(
+                ["git", "http-backend"], input=body, env=cgi, capture_output=True, timeout=60
+            ).stdout
+            head, _, payload = out.partition(b"\r\n\r\n")
+            status, headers = 200, []
+            for line in head.decode().split("\r\n"):
+                key, _, value = line.partition(": ")
+                if key.lower() == "status":
+                    status = int(value.split()[0])
+                else:
+                    headers.append((key, value))
+            self.send_response(status)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self) -> None:
+            self._serve(b"")
+
+        def do_POST(self) -> None:
+            self._serve(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    return GitHttp
+
+
 class TestDeletionGuard:
     """Audit H1: an emptied, wrong or recreated source made one sync-all delete every
     unprotected branch and tag on the destination (and prune the mirror to 0 refs)."""
@@ -372,79 +442,25 @@ class TestDeletionGuard:
         assert "all 5 of the destination's 5 refs" in result.message
         assert refs(dest) == before
 
-    def test_write_only_server_is_still_guarded(self, world, tmp_path, monkeypatch) -> None:
+    def test_write_only_server_is_still_guarded(self, world, monkeypatch) -> None:
         """Security review: the guard is decided on the push's own (write) channel. A
         server that answers GitLab's 404 on upload-pack (read) but serves receive-pack
         (git http-backend) must not get an unguarded prune push."""
-        from http.server import BaseHTTPRequestHandler
-
-        from tests import servers
-
         monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
         work, dest, mirrors, repo = world
         assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success  # dest: 5 refs
-        before = refs(dest)
-        root = str(dest.parent)
         hits: list[str] = []
 
-        class WriteOnly(BaseHTTPRequestHandler):
-            def _backend(self, body: bytes) -> None:
-                path, _, query = self.path.partition("?")
-                hits.append(self.path)
-                if "git-upload-pack" in self.path:
-                    text = (
-                        b"The project you were looking for could not be found or you don't "
-                        b"have permission to view it."
-                    )
-                    self.send_response(404)
-                    self.send_header("Content-Type", "text/plain")
-                    self.send_header("Content-Length", str(len(text)))
-                    self.end_headers()
-                    self.wfile.write(text)
-                    return
-                cgi = {
-                    **_GIT_ENV,
-                    "GIT_PROJECT_ROOT": root,
-                    "GIT_HTTP_EXPORT_ALL": "1",
-                    "REMOTE_USER": "t",  # enables receive-pack
-                    "PATH_INFO": path,
-                    "QUERY_STRING": query,
-                    "REQUEST_METHOD": self.command,
-                    "CONTENT_TYPE": self.headers.get("Content-Type", ""),
-                    "CONTENT_LENGTH": str(len(body)),
-                    "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", ""),
-                }
-                out = subprocess.run(
-                    ["git", "http-backend"], input=body, env=cgi, capture_output=True, timeout=60
-                ).stdout
-                head, _, payload = out.partition(b"\r\n\r\n")
-                status = 200
-                headers = []
-                for line in head.decode().split("\r\n"):
-                    key, _, value = line.partition(": ")
-                    if key.lower() == "status":
-                        status = int(value.split()[0])
-                    else:
-                        headers.append((key, value))
-                self.send_response(status)
-                for key, value in headers:
-                    self.send_header(key, value)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def do_GET(self) -> None:
-                self._backend(b"")
-
-            def do_POST(self) -> None:
-                self._backend(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
-
-            def log_message(self, *args: object) -> None:
-                pass
+        def read_refused(handler: BaseHTTPRequestHandler) -> bool:
+            hits.append(handler.path)
+            if "git-upload-pack" in handler.path:
+                _send(handler, 404, _GITLAB_404)
+                return True
+            return False
 
         mirror = str(Path(mirrors) / "proj")
         env = dict(_GIT_ENV)
-        with servers.serve(WriteOnly) as server:
+        with servers.serve(_git_http(str(dest.parent), read_refused)) as server:
             url = f"http://127.0.0.1:{server.server_port}/{dest.name}"
             # The server works for pushes: an ordinary push goes through, guarded.
             git(work, "branch", "via-http")
@@ -458,6 +474,95 @@ class TestDeletionGuard:
                 git_ops.push_mirror(mirror, url, env=env, timeout=60, dry_run=False)
         assert refs(dest) == before
         assert not any("git-upload-pack" in h for h in hits)  # read channel never asked
+
+    @pytest.mark.parametrize(
+        "status, body",
+        [
+            (404, _GITLAB_404),  # a transient 404 on an existing project
+            # Review of 6641fc8: after a CR, git does not prefix the body's next line
+            # with 'remote:', so a server can fake git's own corroborating lines.
+            (500, _GITLAB_404 + b"\rfatal: repository 'x' not found"),
+            (500, _GITLAB_404 + b"\rerror: The requested URL returned error: 404"),
+        ],
+    )
+    def test_a_false_not_found_cannot_delete_anything(
+        self, world, monkeypatch, status: int, body: bytes
+    ) -> None:
+        """Review of 6641fc8: one false not-found answer to the preview, then a pruning
+        push took an existing destination from 13 refs to 1 (emptied mirror). After a
+        not-found preview the push no longer prunes."""
+        monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        mirror = Path(mirrors) / "proj"
+        _delete_all_refs(mirror)
+        answered: list[str] = []
+
+        def first_preview_lies(handler: BaseHTTPRequestHandler) -> bool:
+            if "git-receive-pack" in handler.path and not answered:
+                answered.append(handler.path)
+                _send(handler, status, body)
+                return True
+            return False
+
+        with servers.serve(_git_http(str(dest.parent), first_preview_lies)) as server:
+            url = f"http://127.0.0.1:{server.server_port}/{dest.name}"
+            git_ops.push_mirror(str(mirror), url, env=dict(_GIT_ENV), timeout=60, dry_run=False)
+        assert answered
+        assert refs(dest) == before
+
+    def test_a_false_not_found_over_ssh_cannot_delete_anything(self, world, tmp_path) -> None:
+        """Review of 6641fc8: over ssh, git's "Could not read from remote repository."
+        follows any ssh failure, so it corroborates nothing."""
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        mirror = Path(mirrors) / "proj"
+        _delete_all_refs(mirror)
+        mark = tmp_path / "answered"
+        ssh = tmp_path / "ssh.sh"
+        ssh.write_text(
+            "#!/bin/sh\n"  # first connection: GitLab's answer; then the real receive-pack
+            f"if [ ! -e '{mark}' ]; then : > '{mark}'\n"
+            f'  echo "remote: ERROR: {_GITLAB_404.decode()}" >&2; exit 1; fi\n'
+            f"exec git-receive-pack '{dest}'\n"
+        )
+        ssh.chmod(0o700)
+        # GIT_SSH_VARIANT: no 'ssh -G' probe, so the first connection is the preview.
+        env = dict(_GIT_ENV, GIT_SSH_COMMAND=str(ssh), GIT_SSH_VARIANT="ssh")
+        git_ops.push_mirror(str(mirror), "ssh://git@h/g/p.git", env=env, timeout=60, dry_run=False)
+        assert mark.exists()
+        assert refs(dest) == before
+
+    def test_push_to_create_still_creates_the_project_with_every_ref(
+        self, world, tmp_path, monkeypatch
+    ) -> None:
+        """GitLab push-to-create: 404 until the first push creates the project."""
+        monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
+        work, _, mirrors, repo = world
+        assert import_repo(repo, mirrors, timeout=60, dry_run=False).success
+        root = tmp_path / "srv"
+        root.mkdir()
+        new = root / "new.git"
+
+        asked: list[str] = []
+
+        def create_on_push(handler: BaseHTTPRequestHandler) -> bool:
+            if new.exists():
+                return False
+            asked.append(handler.path)
+            if len(asked) == 1:  # the preview: not there yet
+                _send(handler, 404, _GITLAB_404)
+                return True
+            git(root, "init", "-q", "--bare", str(new))  # the real push creates it
+            return False
+
+        with servers.serve(_git_http(str(root), create_on_push)) as server:
+            url = f"http://127.0.0.1:{server.server_port}/new.git"
+            mirror = str(Path(mirrors) / "proj")
+            git_ops.push_mirror(mirror, url, env=dict(_GIT_ENV), timeout=60, dry_run=False)
+        assert refs(new) == _source_refs(work)
 
     def test_push_guard_ignores_excluded_destination_refs(self, world) -> None:
         # GitLab's own refs on the destination are never pruned, so never counted.
