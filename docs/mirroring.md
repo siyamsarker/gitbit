@@ -45,7 +45,7 @@ Every command has `-h` / `--help`.
 | `--fail-fast` | Start no new repository after the first failure. |
 | `--parallel N` | How many repositories run at once. Overrides `parallel` in the config (default 4). |
 | `--timeout SECONDS` | Time limit for each git command. Overrides the config. |
-| `--dry-run` | Print each git command instead of running it. Nothing is saved to `state.json`. The safety net does not run, so a dry run cannot warn you about mass deletions. |
+| `--dry-run` | Print each git command instead of running it. No result is saved. The safety net does not run, so a dry run cannot warn you about mass deletions. |
 | `--allow-deletions` | Let this run delete branches and tags, or move them to unrelated history, even when the safety net would stop it. |
 | `--verbose` | Log more detail, including every git command and retry. |
 
@@ -162,12 +162,12 @@ By default everything lives in `~/.gitbit` of the user running Gitbit. Everythin
 
 | Path | What it is |
 | :--- | :--- |
-| `~/.gitbit/state.json` | The last result for each repository and project, written by `sync-all`, `import-all`, `export-all` and `migrate`. Each result is saved as soon as that repository or project finishes, so a crash keeps the finished ones. `status` and `--retry-failed` read it. Each entry's status is `success`, `failed` or `interrupted`. |
-| `~/.gitbit/state.lock` | Lets several runs save to `state.json` at the same time without losing each other's results. |
+| `<mirrors_dir>/.gitbit-state.json` | The last result for each repository, written by `sync-all`, `import-all` and `export-all`. Each result is saved as soon as that repository finishes, so a crash keeps the finished ones. `status` and `--retry-failed` read it. Each entry's status is `success`, `failed` or `interrupted`. Config files with different `mirrors_dir` folders keep separate results, even for repositories with the same name. Config files that share a `mirrors_dir` share its mirrors and its results. |
+| `<work_dir>/.gitbit-state.json` | The same for `migrate`: the last result for each project. `migrate --retry-failed` reads it. |
 | `~/.gitbit/logs/gitbit.log` | The log. It rotates at 5 MB and keeps 5 older files. |
 | `~/.gitbit/mirrors/` | The default `mirrors_dir`: one bare mirror per repository, named after it. A bare mirror is a copy of the full history, without checked-out files. |
 | `~/.gitbit/migration/` | The default `work_dir` for migrations: export archives, reports, journals and mirrors. |
-| `<mirrors_dir>/.gitbit.lock` | The lock that stops two runs from using the same mirrors at once. `migrate` locks `<work_dir>/.gitbit.lock`. |
+| `<mirrors_dir>/.gitbit.lock` | The lock that stops two runs from using the same mirrors (and the same results file) at once. `migrate` locks `<work_dir>/.gitbit.lock`. |
 
 ## Exit codes
 
@@ -203,10 +203,14 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 | `Insufficient disk space at ...` | Gitbit needs at least 1 GB free before it clones a new mirror. Free some space or move `mirrors_dir`. |
 | `No space left on device on this machine` | The disk holding the mirrors is full. Free some space, then run `--retry-failed`. |
 
+## Upgrading from 0.5.0
+
+- **Results are now kept per folder.** `sync-all`, `import-all` and `export-all` save their results in `<mirrors_dir>/.gitbit-state.json`, and `migrate` in `<work_dir>/.gitbit-state.json`. The old `~/.gitbit/state.json` is no longer read or moved. So `status` and `--retry-failed` know only the results of runs made after the upgrade. You can delete `~/.gitbit/state.json` and `~/.gitbit/state.lock`.
+
 ## Upgrading from 0.3.x
 
 - **Install Python 3.11+ and git 2.31+.** If you run from source, install from `requirements/runtime.txt` as shown in the [README](../README.md#install); the old top-level `requirements.txt` is gone.
-- **Rotate the HTTPS tokens you used with 0.3.x** and delete old log files (`~/.gitbit/logs/gitbit.log*`). 0.3.x put the token in the clone URL, so it could end up in mirror config, logs and `state.json`.
+- **Rotate the HTTPS tokens you used with 0.3.x** and delete old log files (`~/.gitbit/logs/gitbit.log*`). 0.3.x put the token in the clone URL, so it could end up in mirror config, logs and `~/.gitbit/state.json`.
 - **Move tokens out of URLs.** An `https://` URL with a token or user name in it is now a config error. Put the token in an environment variable and set `token_env`. Replace `git://` URLs with `https://` or SSH.
 - **Turn on LFS where you use it.** A repository that tracks LFS files now fails unless it has `"lfs": true` and git-lfs is installed.
 - **Expect forced pushes.** The destination now always matches the source. A protected branch that refuses a forced update is reported as a failure.

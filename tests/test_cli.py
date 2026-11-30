@@ -336,24 +336,21 @@ class TestSyncAll:
     def test_dry_run_leaves_the_state_file_alone(self, tmp_path, command):
         """Audit M1: a dry run transferred nothing, so it must not record 'success'
         (nor 'failed') over the last real result."""
-        from gitbit import cli
-
-        cli.STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state = tmp_path / "mirrors" / ".gitbit-state.json"
+        state.parent.mkdir(mode=0o700)
         before = {"repos": {"RepoA": {"last_sync_status": "failed", "last_error": "real"}}}
-        cli.STATE_FILE.write_text(json.dumps(before))
+        state.write_text(json.dumps(before))
         config = _make_config_file(tmp_path)
         with patch("gitbit.cli.run_parallel", return_value=[_ok()]):
             result = CliRunner().invoke(main, [command, "-c", config, "--dry-run"])
         assert result.exit_code == 0
-        assert json.loads(cli.STATE_FILE.read_text()) == before
+        assert json.loads(state.read_text()) == before
 
     @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
     def test_a_crash_keeps_the_results_of_the_repos_already_finished(self, tmp_path, command):
         """Audit M3: results were saved only after the whole batch, so a SIGKILL, OOM
         kill or reboot lost every finished repository's outcome. Each one is now saved
         as soon as it finishes."""
-        from gitbit import cli
-
         operation = {"sync-all": "sync_repo", "import-all": "import_repo"}.get(
             command, "export_repo"
         )
@@ -370,30 +367,23 @@ class TestSyncAll:
 
         with patch(f"gitbit.cli.{operation}", side_effect=op), pytest.raises(_Crash):
             CliRunner().invoke(main, [command, "-c", config, "--parallel", "1"])
-        repos_saved = json.loads(cli.STATE_FILE.read_text())["repos"]
+        repos_saved = json.loads((tmp_path / "mirrors" / ".gitbit-state.json").read_text())["repos"]
         assert {name: e["last_sync_status"] for name, e in repos_saved.items()} == {
             "R0": "success",
             "R1": "failed",
         }
         assert repos_saved["R1"]["last_command"] == command
 
-    def test_results_saved_by_a_concurrent_run_are_kept(self, tmp_path):
-        """Audit M2: another gitbit run (other config, or migrate) saving its results
-        while this one runs must not be overwritten by this run's save."""
-        from gitbit import cli
-        from gitbit.state import save_state
-
+    def test_results_of_earlier_runs_are_kept(self, tmp_path):
+        """A run rewrites the whole file: entries of repos it did not run stay."""
+        state = tmp_path / "mirrors" / ".gitbit-state.json"
+        state.parent.mkdir(mode=0o700)
+        state.write_text(json.dumps({"repos": {"Other": {"last_sync_status": "failed"}}}))
         config = _make_config_file(tmp_path)
-        save_state({"repos": {"Other": {"last_sync_status": "success"}}}, cli.STATE_FILE)
-
-        def batch(*args, **kwargs):
-            save_state({"repos": {"Other": {"last_sync_status": "failed"}}}, cli.STATE_FILE)
-            return [_ok()]
-
-        with patch("gitbit.cli.run_parallel", side_effect=batch):
+        with patch("gitbit.cli.run_parallel", return_value=[_ok()]):
             result = CliRunner().invoke(main, ["sync-all", "-c", config])
         assert result.exit_code == 0
-        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        repos = json.loads(state.read_text())["repos"]
         assert repos["Other"] == {"last_sync_status": "failed"}
         assert repos["RepoA"]["last_sync_status"] == "success"
 
@@ -441,6 +431,37 @@ class TestSyncAll:
 # ---------------------------------------------------------------------------
 # import-all
 # ---------------------------------------------------------------------------
+
+
+class TestResultsPerDataDirectory:
+    """Audit F4: one ~/.gitbit/state.json, keyed by the bare repository name, was shared
+    by every config. Configs A and B both have 'app': sync-all -c A failed, sync-all -c B
+    succeeded, and then sync-all -c A --retry-failed said "No failed repos recorded"."""
+
+    @staticmethod
+    def _config(tmp_path: Path, label: str) -> str:
+        folder = tmp_path / label
+        folder.mkdir()
+        app = {"name": "app", "source": f"git@h:{label}/app.git", "dest": f"git@b:{label}/a.git"}
+        return _make_config_file(folder, [app])
+
+    def test_the_same_name_in_two_configs_keeps_its_own_result(self, tmp_path):
+        a, b = self._config(tmp_path, "a"), self._config(tmp_path, "b")
+        with patch("gitbit.cli.run_parallel", return_value=[_fail("app")]):
+            assert CliRunner().invoke(main, ["sync-all", "-c", a]).exit_code == 1
+        with patch("gitbit.cli.run_parallel", return_value=[_ok("app")]):
+            assert CliRunner().invoke(main, ["sync-all", "-c", b]).exit_code == 0
+        assert "failed" in CliRunner().invoke(main, ["status", "-c", a]).output
+        assert "success" in CliRunner().invoke(main, ["status", "-c", b]).output
+        with patch("gitbit.cli.run_parallel", return_value=[_ok("app")]) as run:
+            result = CliRunner().invoke(main, ["sync-all", "-c", a, "--retry-failed"])
+        assert result.exit_code == 0, result.output
+        assert "No failed repos recorded" not in result.output
+        assert [repo.name for repo in run.call_args[0][1]] == ["app"]  # A's failure retried
+        for label, status in (("a", "success"), ("b", "success")):
+            saved = json.loads((tmp_path / label / "mirrors" / ".gitbit-state.json").read_text())
+            assert saved["repos"]["app"]["last_sync_status"] == status
+        assert not list((Path.home() / ".gitbit").glob("state.*"))  # no shared file
 
 
 class TestImportAll:
@@ -1958,7 +1979,6 @@ class TestPrivateFilesystem:
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setattr(cli, "_LOG_DIR", home / ".gitbit" / "logs")
         monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
-        monkeypatch.setattr(cli, "STATE_FILE", home / ".gitbit" / "state.json")
         config = _make_config_file(tmp_path)
         with (
             patch("gitbit.cli.run_parallel", return_value=[_ok()]),
@@ -1970,7 +1990,7 @@ class TestPrivateFilesystem:
         logs = real_home / ".gitbit" / "logs"
         assert stat.S_IMODE(logs.stat().st_mode) == 0o700
         assert (logs / "gitbit.log").is_file()
-        assert (real_home / ".gitbit" / "state.json").is_file()
+        assert (tmp_path / "mirrors" / ".gitbit-state.json").is_file()
 
     def test_sync_mirrors_dir_through_own_link_uses_resolved_path(self, tmp_path):
         (tmp_path / "disk").mkdir()
@@ -2165,7 +2185,7 @@ class TestInterruptedBatch:
         import json
         import signal as _signal
 
-        from gitbit import cancel, cli
+        from gitbit import cancel
 
         config = _make_config_file(tmp_path)
 
@@ -2182,7 +2202,7 @@ class TestInterruptedBatch:
         name = _signal.Signals(signum).name
         assert f"Interrupted ({name})" in result.output
         assert f"gitbit sync-all -c {config} --retry-failed" in result.output
-        state = json.loads(cli.STATE_FILE.read_text())
+        state = json.loads((tmp_path / "mirrors" / ".gitbit-state.json").read_text())
         assert state["repos"]["RepoA"]["last_sync_status"] == "success"
         assert state["repos"]["RepoB"]["last_sync_status"] == "interrupted"
 

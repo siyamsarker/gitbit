@@ -221,7 +221,9 @@ _UNKNOWN_KEY = "unknown setting (check its spelling against the documented keys)
 
 # Repo names become directory names under mirrors_dir. Disallowing path
 # separators and a leading dot rules out traversal ("..", "../x") and hidden
-# directories.
+# directories, so a mirror never collides with gitbit's own entries there
+# ('.partial', '.wikis', '.gitbit.lock', '.gitbit-state.json'). Migration
+# project names (_PROJECT_PATH_RE) cannot start with '.' either.
 _REPO_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 _.@+-]*")  # used with fullmatch()
 
 

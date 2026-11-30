@@ -12,7 +12,7 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 **Tokens come only from environment variables.** The config file holds the variable's name (`token_env`), never the token itself. A token written into a `source` or `dest` URL (such as `https://TOKEN@host/...`) is a config error, so Gitbit stops before running anything, and the error message names the field without repeating its value.
 
-**Tokens stay out of URLs, files and logs.** Gitbit hands the token to git privately, for that one git process. It never appears in a URL, on a command line other users could see with `ps`, in a mirror's `.git/config`, in the log, in `state.json` or in a report. If git or a server echoes a token back anyway, Gitbit masks it as `***` before printing or saving anything.
+**Tokens stay out of URLs, files and logs.** Gitbit hands the token to git privately, for that one git process. It never appears in a URL, on a command line other users could see with `ps`, in a mirror's `.git/config`, in the log, in the results file (`.gitbit-state.json`) or in a report. If git or a server echoes a token back anyway, Gitbit masks it as `***` before printing or saving anything.
 
 **Each token goes only to its own server.** git receives the token only for the exact `https://` host (and port) of that remote. A redirect, an LFS server on another host, another port or a plain `http://` address never gets it. The GitLab API token is sent only to the server it belongs to. When GitLab redirects a download to another host (for example object storage), Gitbit follows it only if that host is listed in `allowed_redirect_hosts`, only for downloads, and without the token. Redirects to the machine itself (loopback) or to link-local addresses such as `169.254.169.254` are always refused.
 
@@ -50,7 +50,7 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 ## Output from servers
 
-Text that comes from GitLab or from git (error messages, `remote:` lines, issue titles in reports) is cleaned before it reaches your terminal, the log, `state.json` or a report. Terminal control sequences, which could recolour or rewrite your screen, and invisible characters, which could disguise text, are removed. Very long server messages are shortened.
+Text that comes from GitLab or from git (error messages, `remote:` lines, issue titles in reports) is cleaned before it reaches your terminal, the log, the results file or a report. Terminal control sequences, which could recolour or rewrite your screen, and invisible characters, which could disguise text, are removed. Very long server messages are shortened.
 
 ## Protection against mass deletion
 

@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 from unittest.mock import patch
 
-from gitbit.state import get_failed_repos, load_state, record_results, save_state
+from gitbit.state import get_failed_repos, load_state, record_results, save_state, state_path
 from gitbit.sync import RepoResult
 
 # ---------------------------------------------------------------------------
@@ -139,7 +139,7 @@ class TestSaveState:
         save_state({"repos": {}}, state_file)
         tmp_file = state_file.with_suffix(".tmp")
         assert not tmp_file.exists()
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json", "state.lock"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]
 
     def test_file_and_new_directories_are_owner_only(self, tmp_path: Path) -> None:
         state_file = tmp_path / "home" / ".gitbit" / "state.json"
@@ -207,86 +207,24 @@ class TestSaveState:
         assert "failed to save" in caplog.text.lower()
 
 
-class TestConcurrentSaves:
-    """Audit M2: two runs with different configs (or migrate next to sync-all) share
-    ~/.gitbit/state.json but not a run lock. Each save now merges only its own entries
-    into the file as it is at that moment, under an exclusive lock on state.lock."""
+class TestOneWriterPerFile:
+    """Audit F4: the state file belongs to one data directory, and every writer holds
+    that directory's run lock, so save_state writes the whole state it is given."""
 
-    @staticmethod
-    def _entry(status: str) -> dict:
-        return {"last_sync_status": status}
+    def test_state_path_is_inside_the_data_directory(self, tmp_path: Path) -> None:
+        assert state_path(str(tmp_path)) == tmp_path / ".gitbit-state.json"
 
-    def test_interleaved_saves_keep_both_runs_results(self, tmp_path: Path) -> None:
-        state_file = tmp_path / "state.json"
-        save_state({"repos": {"Old": self._entry("success")}}, state_file)
-        # Run 1 starts (reads the state), run 2 starts and finishes, then run 1 finishes.
-        run1 = load_state(state_file)
-        run2 = load_state(state_file)
-        record_results(run2, [RepoResult("B", False, "boom")], "migrate")
-        save_state({"repos": {"B": run2["repos"]["B"]}}, state_file)
-        record_results(run1, [RepoResult("A", True, "ok")], "sync-all")
-        save_state({"repos": {"A": run1["repos"]["A"]}}, state_file)
-        repos = json.loads(state_file.read_text())["repos"]
-        assert repos["Old"] == self._entry("success")
-        assert repos["A"]["last_sync_status"] == "success"
-        assert repos["B"]["last_sync_status"] == "failed"  # not lost (last writer won before)
-
-    def test_a_save_waits_for_the_lock_and_merges_what_the_holder_wrote(
-        self, tmp_path: Path
-    ) -> None:
-        import threading
-
-        from gitbit.lock import wait_lock
-
-        state_file = tmp_path / "state.json"
-        save_state({"repos": {}}, state_file)
-        saver = threading.Thread(
-            target=save_state, args=({"repos": {"A": self._entry("success")}}, state_file)
-        )
-        with wait_lock(str(tmp_path / "state.lock"), timeout=1):
-            saver.start()
-            saver.join(0.3)
-            assert saver.is_alive()  # blocked on the lock
-            # What the lock holder (another gitbit) writes meanwhile:
-            state_file.write_text(json.dumps({"repos": {"B": self._entry("failed")}}))
-        saver.join(10)
-        assert not saver.is_alive()
-        assert json.loads(state_file.read_text())["repos"] == {
-            "B": self._entry("failed"),
-            "A": self._entry("success"),
-        }
-
-    def test_lock_file_is_private(self, tmp_path: Path) -> None:
-        old = os.umask(0o022)
-        try:
-            save_state({"repos": {}}, tmp_path / "state.json")
-        finally:
-            os.umask(old)
-        assert stat.S_IMODE((tmp_path / "state.lock").stat().st_mode) == 0o600
-
-    def test_symlinked_lock_file_refused_and_target_unchanged(self, tmp_path: Path, caplog) -> None:
-        victim = tmp_path / "victim.txt"
-        victim.write_text("original")
-        (tmp_path / "state.lock").symlink_to(victim)
-        with caplog.at_level(logging.ERROR, logger="gitbit.state"):
-            save_state({"repos": {"A": {}}}, tmp_path / "state.json")
-        assert "symbolic link" in caplog.text
-        assert victim.read_text() == "original"
-        assert not (tmp_path / "state.json").exists()
-
-    def test_lock_held_too_long_is_logged_not_raised(
-        self, tmp_path: Path, caplog, monkeypatch
-    ) -> None:
-        from gitbit import state as state_mod
-        from gitbit.lock import wait_lock
-
-        monkeypatch.setattr(state_mod, "_LOCK_TIMEOUT", 0.2)
-        with wait_lock(str(tmp_path / "state.lock"), timeout=1):
-            with caplog.at_level(logging.ERROR, logger="gitbit.state"):
-                save_state({"repos": {"A": {}}}, tmp_path / "state.json")
-        assert "failed to save" in caplog.text.lower()
-        assert "still locked" in caplog.text
-        assert not (tmp_path / "state.json").exists()
+    def test_the_whole_state_is_written(self, tmp_path: Path) -> None:
+        path = state_path(str(tmp_path))
+        save_state({"repos": {"Old": {"last_sync_status": "failed"}}}, path)
+        state = load_state(path)
+        record_results(state, [RepoResult("A", True, "ok")], "sync-all")
+        save_state(state, path)
+        repos = json.loads(path.read_text())["repos"]
+        assert set(repos) == {"Old", "A"}
+        save_state({"repos": {}}, path)  # nothing is merged in from the file
+        assert json.loads(path.read_text()) == {"repos": {}}
+        assert sorted(p.name for p in tmp_path.iterdir()) == [".gitbit-state.json"]
 
 
 # ---------------------------------------------------------------------------

@@ -116,7 +116,7 @@ When Gitbit creates a project itself, it uses the source project's name. If anot
 
 ## Retrying
 
-Gitbit keeps a journal for each project in `<work_dir>/journal/<project>.json`. It records which steps finished, the source snapshot, the export archive, and which destination project Gitbit's import created. A retry uses it to pick up where it is safe:
+`--retry-failed` picks the projects whose last result in `<work_dir>/.gitbit-state.json` is `failed` or `interrupted`. Gitbit also keeps a journal for each project in `<work_dir>/journal/<project>.json`. It records which steps finished, the source snapshot, the export archive, and which destination project Gitbit's import created. A retry uses it to pick up where it is safe:
 
 ```bash
 gitbit migrate -c migrate.json --retry-failed   # all failed and interrupted projects

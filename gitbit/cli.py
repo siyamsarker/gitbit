@@ -105,7 +105,7 @@ from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
 from .redact import RedactingFilter, clean
-from .state import STATE_FILE, get_failed_repos, load_state, record_results, save_state
+from .state import get_failed_repos, load_state, record_results, save_state, state_path
 from .sync import (
     RepoResult,
     export_repo,
@@ -750,8 +750,13 @@ def _run_selected(
     retry_failed: bool,
     allow_deletions: bool,
 ) -> list[RepoResult]:
-    """Select repos, run the batch, persist results (not for a dry run). Exits on bad selection."""
-    state = load_state(STATE_FILE)
+    """Select repos, run the batch, persist results (not for a dry run). Exits on bad selection.
+
+    The results are kept in '<mirrors_dir>/.gitbit-state.json' (state.state_path);
+    the caller holds that directory's run lock.
+    """
+    path = state_path(cfg.global_config.mirrors_dir)
+    state = load_state(path)
     selected = _select_repos(cfg.repos, only, exclude, retry_failed, state)
     if selected is None:
         sys.exit(1)
@@ -778,30 +783,34 @@ def _run_selected(
         fail_fast=fail_fast,
         extra_kwargs=extra,
         # A dry run transferred nothing: the last real results stay.
-        on_result=None if dry_run else _saving_each(command, saved),
+        on_result=None if dry_run else _saving_each(command, saved, state, path),
     )
     print_summary(results)
     if not dry_run:
-        _save_results(results[len(saved) :], command)  # the never-started ones
+        _save_results(results[len(saved) :], command, state, path)  # the never-started ones
     return results
 
 
-def _save_results(results: list[RepoResult], command: str) -> None:
-    """Merge these results (only) into the state file; see state.save_state."""
+def _save_results(
+    results: list[RepoResult], command: str, state: dict[str, Any], path: Path
+) -> None:
+    """Record these results in `state` and write it to `path` (state.save_state).
+    The caller holds the run lock of the directory `path` is in."""
     if results:
-        update: dict[str, Any] = {}
-        record_results(update, results, command)
-        save_state(update, STATE_FILE)
+        record_results(state, results, command)
+        save_state(state, path)
 
 
-def _saving_each(command: str, saved: list[RepoResult]) -> Callable[[RepoResult], None]:
+def _saving_each(
+    command: str, saved: list[RepoResult], state: dict[str, Any], path: Path
+) -> Callable[[RepoResult], None]:
     """run_parallel's on_result: save each result as soon as it arrives and append
     it to `saved` (run_parallel lists those first, then the never-started ones).
     A crash (SIGKILL, OOM, reboot) then loses only the repos still running."""
 
     def save(result: RepoResult) -> None:
         saved.append(result)
-        _save_results([result], command)
+        _save_results([result], command, state, path)
 
     return save
 
@@ -1215,7 +1224,8 @@ def migrate_cmd(
         try:
             _prepare_data_dir(work_dir)
             with run_lock(work_dir):
-                state = load_state(STATE_FILE)
+                path = state_path(work_dir)  # '<work_dir>/.gitbit-state.json'
+                state = load_state(path)
                 selected = _select_repos(
                     cfg.projects,
                     _project_names(only),
@@ -1248,11 +1258,11 @@ def migrate_cmd(
                     dry_run=dry_run,
                     fail_fast=fail_fast,
                     extra_kwargs={"ctx": ctx},
-                    on_result=None if dry_run else _saving_each("migrate", saved),
+                    on_result=None if dry_run else _saving_each("migrate", saved, state, path),
                 )
                 print_summary(results)
                 if not dry_run:
-                    _save_results(results[len(saved) :], "migrate")  # never started
+                    _save_results(results[len(saved) :], "migrate", state, path)  # never started
         except GitMirrorError as e:
             _echo(f"Error: {e}", err=True)
             sys.exit(1)
@@ -1447,8 +1457,8 @@ def status_cmd(config_path: str, verbose: bool) -> None:
         _echo(f"Error: {e}", err=True)
         sys.exit(1)
 
-    # Load persistent sync state to populate LAST SYNC / STATUS columns.
-    state = load_state(STATE_FILE)
+    # The results of this mirrors_dir's runs, for the LAST SYNC / STATUS columns.
+    state = load_state(state_path(cfg.global_config.mirrors_dir))
     repo_state = state.get("repos", {})
 
     # Collect status for every repo by walking their local mirror directories.

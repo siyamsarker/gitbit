@@ -127,7 +127,7 @@ def test_sync_all_stops_git_and_saves_state(
     _wait_for(lambda: not any(_alive(p) for p in pids), seconds=15)
     output = log.read_text()
     assert f"Interrupted ({signal.Signals(signum).name})" in output
-    state = json.loads((home / ".gitbit" / "state.json").read_text())["repos"]
+    state = json.loads((tmp_path / "m" / ".gitbit-state.json").read_text())["repos"]
     assert state["RepoA"]["last_sync_status"] == "interrupted"
     assert state["RepoB"]["last_sync_status"] == "interrupted"
     assert "before it started" in state["RepoB"]["last_error"]
@@ -154,7 +154,7 @@ def test_migrate_stops_during_export_and_records_every_project(
             process.kill()
     output = log.read_text()
     assert "Summary: 0 succeeded, 2 failed" in output
-    state = json.loads((home / ".gitbit" / "state.json").read_text())["repos"]
+    state = json.loads((tmp_path / "work" / ".gitbit-state.json").read_text())["repos"]
     assert state["g__one"]["last_sync_status"] == "interrupted"
     assert state["g__two"]["last_sync_status"] == "interrupted"
     assert "before it started" in state["g__two"]["last_error"]
@@ -195,7 +195,7 @@ def test_hangup_of_the_terminal_stops_git_and_saves_state(
         if process.poll() is None:
             process.kill()
     _wait_for(lambda: not any(_alive(p) for p in pids), seconds=15)
-    state = json.loads((home / ".gitbit" / "state.json").read_text())["repos"]
+    state = json.loads((tmp_path / "m" / ".gitbit-state.json").read_text())["repos"]
     assert state["RepoA"]["last_sync_status"] == "interrupted"
 
 
@@ -223,7 +223,7 @@ def test_second_ctrl_c_cannot_lose_the_state(
     tmp_path: Path, slow_remote: tuple[Path, Path, Path], harness: str
 ) -> None:
     """Review: the handlers were removed before the state was saved, so a second
-    Ctrl-C raised KeyboardInterrupt there and state.json was never written.
+    Ctrl-C raised KeyboardInterrupt there and the state file was never written.
     Lab (Linux, 2 of 6 runs): a second Ctrl-C after the state was saved but
     before exit(130) ended gitbit by the signal (-2).
 
@@ -254,6 +254,7 @@ def test_second_ctrl_c_cannot_lose_the_state(
             process.kill()
             process.wait(timeout=10)
     assert "Traceback" not in log.read_text()
-    state = json.loads((home / ".gitbit" / "state.json").read_text())["repos"]
+    data = "m" if harness == "sync-all" else "work"  # mirrors_dir or work_dir
+    state = json.loads((tmp_path / data / ".gitbit-state.json").read_text())["repos"]
     assert all(entry["last_sync_status"] == "interrupted" for entry in state.values())
     assert len(state) == 2
