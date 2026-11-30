@@ -269,6 +269,10 @@ _GUARD_MIN_DELETIONS = 10
 # Ref names shown as examples in a DeletionGuardError message.
 _GUARD_EXAMPLES = 5
 
+# An abbreviated or full object id as git prints it (rev-parse --disambiguate
+# needs at least 4 hex digits; SHA-256 ids have 64).
+_OBJECT_PREFIX_RE = re.compile(r"[0-9a-f]{4,64}")  # used with fullmatch()
+
 # Suffix gitbit < 0.5 used for the staging directory ('<name>.partial').
 _LEGACY_PARTIAL_SUFFIX = ".partial"
 
@@ -1127,13 +1131,27 @@ def _push_preview(
 
 def _shares_history(local_dir: str, old: str, new: str) -> bool:
     """True if the destination's old object `old` (as the push preview prints it,
-    possibly abbreviated) and the local ref `new` have a common ancestor in the
-    mirror (`git merge-base`). False when they share no history, or `old` is
-    not in the mirror (e.g. pushed to the destination directly): nothing then
-    shows that the forced update keeps the old commits reachable.
+    abbreviated) and the local ref `new` have a common ancestor in the mirror
+    (`git merge-base`). False when they share no history, or `old` is not in the
+    mirror (e.g. pushed to the destination directly): nothing then shows that the
+    forced update keeps the old commits reachable.
+
+    `old` is resolved as an object id only: it must be hex, and `git rev-parse
+    --disambiguate` must find exactly one object starting with it; merge-base
+    then gets that full id. git resolves a ref name before a short object id,
+    so a ref (e.g. a tag on the source) named like the abbreviation would
+    otherwise stand in for the old commit. Anything else (not hex, no object,
+    ambiguous) counts as not sharing history.
     """
+    if not _OBJECT_PREFIX_RE.fullmatch(old):
+        return False
+    found = _run_command(
+        ["git", "rev-parse", f"--disambiguate={old}"], cwd=local_dir, timeout=60, check=False
+    ).stdout.split()
+    if len(found) != 1:
+        return False
     result = _run_command(
-        ["git", "merge-base", "--end-of-options", old, new],
+        ["git", "merge-base", "--end-of-options", found[0], new],
         cwd=local_dir,
         timeout=300,
         check=False,

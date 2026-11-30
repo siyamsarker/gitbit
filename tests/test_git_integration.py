@@ -768,6 +768,22 @@ class TestDeletionGuard:
         assert "--allow-deletions" in result.message
         assert refs(dest) == before  # the destination is untouched
 
+    def test_a_ref_named_like_the_old_commit_cannot_fake_shared_history(self, world) -> None:
+        """Review S1: the preview prints the old commit abbreviated, and git resolves a
+        ref name before a short object id. A tag named like that abbreviation on the
+        recreated source made merge-base compare the new commit with itself."""
+        work, dest, mirrors, repo = world
+        self._six_refs(work)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        short = git(Path(mirrors) / "proj", "rev-parse", "--short", before["refs/heads/main"])
+        self._recreate(work)
+        git(work, "tag", short)  # a ref named like the abbreviation, on the new main
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "replace 1 with unrelated history" in result.message
+        assert refs(dest) == before
+
     def test_allow_deletions_lets_the_unrelated_rewrite_through(self, world) -> None:
         work, dest, mirrors, repo = world
         self._six_refs(work)
