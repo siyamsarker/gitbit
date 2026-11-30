@@ -6,6 +6,7 @@ import copy
 import json
 import logging
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Any
@@ -1277,6 +1278,7 @@ class TestLegacyWikiMirror:
         assert world.run().success
         legacy = self._legacy(world)
         (Path(world.cfg.global_config.mirrors_dir) / "g__app").mkdir()
+        mocker.patch("gitbit.verify.git_ops.check_mirror")  # plain directories here
         fsck = mocker.patch("gitbit.verify.git_ops.fsck_mirror")
         report = migrate.verify_project(world.ctx, world.project)
         names = [c.name for c in report.checks if c.name.startswith("fsck")]
@@ -1338,6 +1340,19 @@ class TestOwnedWorkDirectories:
 
 
 class TestAfterImport:
+    def test_parity_sync_refuses_a_folder_that_is_not_a_mirror(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Audit F1: migrate's mirrors are checked too (the real sync_repo, check_mirror)."""
+        from gitbit.sync import sync_repo
+
+        mocker.patch("gitbit.migrate.sync_repo", side_effect=sync_repo)
+        folder = Path(world.cfg.global_config.mirrors_dir) / "g__app"
+        folder.mkdir(parents=True)
+        with pytest.raises(MigrationError, match=re.escape(f"{folder} exists but is not a")):
+            migrate.parity_sync(world.ctx, world.project, migrate.Snapshot(dict(REFS), {}, None))
+        assert list(folder.iterdir()) == []
+
     def test_parity_sync_failure(self, world: World) -> None:
         world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
         result = world.run()
@@ -1614,6 +1629,7 @@ class TestLsAndVerifyBranches:
         mirrors = Path(world.cfg.global_config.mirrors_dir)
         (mirrors / "g__app").mkdir(parents=True)
         (mirrors / ".wikis" / "g__app").mkdir(parents=True)
+        mocker.patch("gitbit.verify.git_ops.check_mirror")  # plain directories here
         fsck = mocker.patch("gitbit.verify.git_ops.fsck_mirror")
         report = migrate.verify_project(world.ctx, world.project)
         names = [c.name for c in report.checks if c.name.startswith("fsck")]
@@ -2129,6 +2145,7 @@ class TestInterruption:
             )
         elif where == "fsck":
             Path(world.cfg.global_config.mirrors_dir, "g__app").mkdir(parents=True)
+            mocker.patch("gitbit.verify.git_ops.check_mirror")  # a plain directory here
             mocker.patch(
                 "gitbit.verify.git_ops.fsck_mirror",
                 side_effect=lambda *a, **k: interrupt_git() if armed["on"] else None,

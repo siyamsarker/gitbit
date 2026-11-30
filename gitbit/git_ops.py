@@ -47,6 +47,16 @@ Security guarantees
       the https, http and ssh transports, plus file for a local remote
       (ext:: would run a command).
 
+  Pinned to the mirror
+      A command run in a repository (_run_command's cwd: a mirror, or a clone's
+      staging repository) gets GIT_DIR=<that directory>, so git and git-lfs
+      (which honours GIT_DIR too, proven in tests/test_git_integration.py)
+      never search the parent directories for a repository. Without it, a
+      '<mirrors>/<name>' that is not a repository (an empty folder) inside
+      another repository's work tree made git fetch into, prune and push that
+      enclosing repository. check_mirror() also refuses such a directory
+      before an existing mirror is used, with a clear message.
+
   No interactive prompts
       stdin is /dev/null, and auth.build_auth_env() sets GIT_TERMINAL_PROMPT=0
       and SSH BatchMode, so a missing credential fails fast instead of hanging.
@@ -173,6 +183,7 @@ Public API (called by sync.py / verify.py)
   lfs_push_all()       — git lfs push --all <dest>
   uses_lfs()           — detect LFS filters at branch/tag tips
   ls_remote()          — refs advertised by a remote
+  check_mirror()       — refuse a '<mirrors>/<name>' that is not a bare repository
   local_refs()         — refs stored in a local mirror
   fsck_mirror()        — git fsck --full --no-dangling
   gc_mirror()          — git gc --auto (best-effort, non-fatal)
@@ -219,6 +230,7 @@ from .exceptions import (
     TLSTrustOverrideError,
     TLSVerificationDisabledError,
     UnsafeLfsConfigError,
+    UnsafePathError,
 )
 from .fsutil import secure_mkdir
 from .redact import clean, truncate
@@ -555,7 +567,8 @@ def _run_command(
 
     Args:
         cmd:         The command and arguments as a list. Never a shell string.
-        cwd:         Working directory for the subprocess.
+        cwd:         The repository the command runs in (a mirror, or a clone's
+                     staging repository): the working directory and GIT_DIR.
         env:         Full environment dict for the subprocess. When None, the
                      subprocess inherits the current process environment.
         timeout:     Seconds to wait before killing the process and raising
@@ -595,6 +608,11 @@ def _run_command(
     if dry_run:
         logger.info("[DRY-RUN] Would run: %s", display)
         return subprocess.CompletedProcess(cmd, 0, "", "")
+    if cwd is not None:
+        # Pin git (and git-lfs) to the repository in cwd: without GIT_DIR, a cwd
+        # that is not a repository makes git search the parent directories and act
+        # on whatever repository encloses it (see "Pinned to the mirror").
+        env = {**(os.environ if env is None else env), "GIT_DIR": os.path.abspath(cwd)}
 
     try:
         result = _execute(
@@ -1562,6 +1580,31 @@ def lfs_push_all(
         timeout=timeout,
         dry_run=dry_run,
     )
+
+
+def check_mirror(local_dir: str) -> None:
+    """Refuse an existing '<mirrors>/<name>' that is not a gitbit mirror.
+
+    A mirror is a directory that is a bare git repository of its own: run
+    with GIT_DIR=local_dir (_run_command), `git rev-parse
+    --is-bare-repository` must answer "true". An empty folder, a work tree,
+    or a file (a 'gitdir:' file would point git to another repository) is
+    not one; using it would act on another repository, or fail with git's
+    own confusing message.
+
+    Raises:
+        UnsafePathError: If local_dir is not such a repository (never retried).
+    """
+    if not os.path.isdir(local_dir) or (
+        _run_command(
+            ["git", "rev-parse", "--is-bare-repository"], cwd=local_dir, timeout=60, check=False
+        ).stdout.strip()
+        != "true"
+    ):
+        raise UnsafePathError(
+            f"{local_dir} exists but is not a gitbit mirror (not a bare git repository); "
+            "move it away and run again"
+        )
 
 
 def local_refs(local_dir: str) -> dict[str, str]:

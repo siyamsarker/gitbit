@@ -20,6 +20,13 @@ from gitbit.sync import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _fake_mirrors_pass(mocker) -> None:
+    """The mirrors in these tests are plain directories; the real check_mirror is
+    proven in tests/test_git_integration.py (TestOnlyTheMirrorIsTouched)."""
+    mocker.patch("gitbit.sync.git_ops.check_mirror")
+
+
 def _make_repo(name: str = "TestRepo", lfs: bool = False) -> RepoConfig:
     return RepoConfig(
         name=name,

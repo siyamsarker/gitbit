@@ -197,6 +197,7 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 | `SSL certificate problem` (from git) | The server's certificate is signed by a private CA. Set `ca_bundle` in the `auth` block. |
 | `repository tracks files with Git LFS but lfs=false` | Set `"lfs": true` for that repository and install git-lfs. |
 | `Refusing to use ...: it is group/world-writable` | Others can write to the folder. Run the `chmod go-w` command the message shows, or use a private folder. |
+| `... exists but is not a gitbit mirror (not a bare git repository)` | The repository's folder in `mirrors_dir` holds something else, such as an empty folder or a normal checkout. Move it away, then run again: Gitbit clones a fresh mirror. |
 | `Local mirror not found at ...; run import-all first` | `export-all` has nothing to push yet. Run `import-all` or `sync-all` first. |
 | `Another gitbit run is using ...` | A run with the same mirrors directory is still going. Wait for it to finish. |
 | `Insufficient disk space at ...` | Gitbit needs at least 1 GB free before it clones a new mirror. Free some space or move `mirrors_dir`. |

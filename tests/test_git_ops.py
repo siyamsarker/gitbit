@@ -584,7 +584,9 @@ class TestTlsVerificationGuard:
             ["config", "--get-urlmatch", "--", "http.followRedirects", self.URL + "/"],
             ["config", "--get-urlmatch", "--", "http", self.URL + "/"],
         ]
-        assert all(c[1]["cwd"] == str(tmp_path) and c[1]["env"] == {"A": "1"} for c in calls)
+        # GIT_DIR pins every query to the repository in cwd (never a parent's).
+        env = {"A": "1", "GIT_DIR": str(tmp_path)}
+        assert all(c[1]["cwd"] == str(tmp_path) and c[1]["env"] == env for c in calls)
         mock_run.reset_mock()
         ensure_tls_verification(self.URL + "//", env={})  # not a push: no pushInsteadOf query
         assert [c[0][0][-1] for c in mock_run.call_args_list] == [

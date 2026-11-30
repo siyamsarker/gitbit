@@ -253,8 +253,10 @@ def import_repo(
       Either way mirrors_dir is first created (0700) or checked with
       fsutil.secure_mkdir: a symlinked, shared or foreign directory fails
       the import before any git command runs.
-      - If the local mirror directory DOES exist: runs git remote update --prune
-        to fetch all new refs and remove deleted ones. No re-clone is needed.
+      - If the local mirror directory DOES exist: checks that it is a bare git
+        repository of its own (git_ops.check_mirror; anything else fails the
+        repository), then fetches with --prune to add new refs and remove
+        deleted ones. No re-clone is needed.
 
     After cloning or fetching, if repo.lfs is True, also runs git lfs fetch --all
     to download all binary LFS objects from the source. If repo.lfs is False
@@ -292,6 +294,8 @@ def import_repo(
         env = _git_env(repo, repo.get_source_auth(), src_url, git_follow_redirects)
 
         if Path(local_dir).exists():
+            if not dry_run:
+                git_ops.check_mirror(local_dir)  # never an enclosing repository
             logger.info("[%s] Fetching updates into existing mirror", repo.name)
             git_ops.fetch_mirror(
                 local_dir,
@@ -343,7 +347,8 @@ def export_repo(
     Requires the local mirror to already exist (i.e. import_repo() was called
     first). If the mirror is missing and dry_run=False, returns an explicit
     failure result with a hint to run import-all first — rather than letting
-    git fail with a cryptic error.
+    git fail with a cryptic error. A directory that is not a bare git
+    repository of its own fails too (git_ops.check_mirror).
 
     In dry_run mode, the existence check is skipped. This lets --dry-run show
     the full command sequence (clone, fetch, push) for documentation purposes
@@ -385,6 +390,8 @@ def export_repo(
     dest_url = repo.dest
 
     try:
+        if not dry_run:
+            git_ops.check_mirror(local_dir)  # never an enclosing repository
         dest_env = _git_env(repo, repo.get_dest_auth(), dest_url, git_follow_redirects)
 
         if repo.lfs:
