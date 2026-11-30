@@ -716,6 +716,82 @@ class TestDeletionGuard:
         assert export_repo(repo, mirrors, timeout=60, dry_run=False).success
         assert len([r for r in refs(dest) if r.startswith("refs/merge-requests/")]) == 20
 
+    @staticmethod
+    def _six_refs(work: Path) -> None:
+        """The source of the audit's reproduction: main, dev, feat1, feat2, v1, v2."""
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "base")
+        for branch in ("dev", "feat1", "feat2"):
+            git(work, "branch", branch)
+        git(work, "tag", "v1")
+        git(work, "tag", "v2")
+
+    @staticmethod
+    def _recreate(work: Path) -> None:
+        """The source deleted and created again: one unrelated commit on main."""
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "a new project")
+
+    def test_recreated_source_is_refused_at_the_push(self, world) -> None:
+        """Audit F2: 5 deletions of 6 refs passed (fewer than 10, not all), and the
+        rewrite of main to unrelated history was not counted: the destination kept only
+        main, pointing at unrelated history. Now 5 deleted + 1 replaced = all 6."""
+        work, dest, mirrors, repo = world
+        self._six_refs(work)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        assert len(before) == 6
+        self._recreate(work)
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert result.message.startswith(f"refusing to push to {dest}: it would delete 5 ")
+        assert (
+            "delete 5 and replace 1 with unrelated history: all 6 of the destination's 6 refs "
+            "(deleted: refs/heads/dev, refs/heads/feat1, refs/heads/feat2, refs/tags/v1, "
+            "refs/tags/v2; replaced: refs/heads/main)" in result.message
+        )
+        assert "--allow-deletions" in result.message
+        assert refs(dest) == before  # the destination is untouched
+
+    def test_allow_deletions_lets_the_unrelated_rewrite_through(self, world) -> None:
+        work, dest, mirrors, repo = world
+        self._six_refs(work)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        self._recreate(work)
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False, allow_deletions=True)
+        assert result.success, result.message
+        assert refs(dest) == _source_refs(work)
+
+    def test_a_rebase_force_push_of_a_single_branch_still_mirrors(self, world) -> None:
+        """A forced update that shares history (a rebase, an amend) is not counted,
+        also when it is the only ref of the repository (1 of 1)."""
+        work, dest, mirrors, repo = world
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "base")
+        git(work, "commit", "-q", "--allow-empty", "-m", "work")
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        git(work, "commit", "-q", "--amend", "--allow-empty", "-m", "work, amended")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert refs(dest) == _source_refs(work)
+
+    def test_a_destination_commit_missing_from_the_mirror_counts(self, world) -> None:
+        """The old destination commit is not in the mirror (pushed to the destination
+        directly): its ancestry cannot be checked, so the forced update counts."""
+        work, dest, mirrors, repo = world
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "base")
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        elsewhere = dest.parent / "elsewhere"
+        git(dest.parent, "clone", "-q", "-b", "main", str(dest), str(elsewhere))
+        git(elsewhere, "commit", "-q", "--allow-empty", "-m", "pushed to the destination")
+        git(elsewhere, "push", "-q", "origin", "main")
+        before = refs(dest)
+        result = export_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "delete 0 and replace 1 with unrelated history: all 1 of" in result.message
+        assert refs(dest) == before
+
     def test_dry_run_is_unaffected(self, world) -> None:
         work, dest, mirrors, repo = world
         assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success

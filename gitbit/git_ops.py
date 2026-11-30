@@ -109,16 +109,24 @@ Reliability guarantees
       every destination ref it lists is the total. That is exactly what the
       push can see and delete - not refs a server hides from pushes
       (receive.hideRefs: GitHub/Gitea refs/pull/*, Bitbucket
-      refs/pull-requests/*), which ls-remote would list. If the preview
+      refs/pull-requests/*), which ls-remote would list. A forced update ('+')
+      counts as a deletion when the old destination commit shares no history
+      with the new one in the mirror (git merge-base), or is not in the mirror:
+      a recreated source rewrites its few remaining refs to unrelated history,
+      which loses the old commits as surely as deleting them. A rebase or amend
+      shares history and does not count. The fetch cannot check this before it
+      runs (the new commits are not there yet), so it counts deletions only:
+      the push protects the destination, not the mirror. If the preview
       itself (the write channel, as the push) answers that the repository does
       not exist - also GitLab's "could not be found or you don't have
       permission" (_gitlab_not_found), e.g. for a project push-to-create will
       make - the push runs WITHOUT --prune: a repository that does not exist
       has nothing to prune, and a false not-found (spoofed, transient) can
       then delete nothing; the next run is guarded again. The step is refused
-      (DeletionGuardError, not retried) when it would delete more than half of
-      that side's refs AND at least _GUARD_MIN_DELETIONS (10) of them or all
-      of them - an emptied source (no refs at all) is the "all" case.
+      (DeletionGuardError, not retried) when it would delete (push: or replace
+      with unrelated history) more than half of that side's refs AND at least
+      _GUARD_MIN_DELETIONS (10) of them or all of them - an emptied source (no
+      refs at all) is the "all" case.
       Ordinary clean-ups (some merged branches) stay below that; a different
       repository behind the URL replaces the ref set wholesale. allow_deletions
       (--allow-deletions) skips the guard for a run; a dry run and a first
@@ -1027,14 +1035,22 @@ def _push_preview(
     exclude_refs: Sequence[str],
 ) -> bool:
     """Deletion guard of a push: preview it with --dry-run --porcelain and refuse
-    when it would delete too many of the destination's refs. Returns whether the
-    push may prune (False: the destination answered not-found, see below).
+    when it would delete, or replace with unrelated history, too many of the
+    destination's refs. Returns whether the push may prune (False: the
+    destination answered not-found, see below).
 
     Porcelain lines are '<flag>\\t<from>:<to>\\t<summary>'. '-' is a deletion;
     '=' (up to date), '+' (forced) and ' ' (fast-forward) are destination refs
     that stay; '*' is a new ref. Up-to-date refs are always listed in porcelain
     mode (git-push(1), OUTPUT). The total is every destination ref listed, so
     refs hidden from pushes and exclude_refs are in neither number.
+
+    A forced update ('+', summary '<old>...<new> (forced update)') counts like
+    a deletion when the old destination commit shares no history with the new
+    one in the mirror, or is not in the mirror at all (_shares_history): the
+    old commits would become unreachable, as with a deletion. A forced update
+    after a rebase or an amend shares history and does not count. merge-base
+    runs only when the forced updates could tip the count.
 
     If the preview fails because the repository does not exist (RemoteNotFoundError,
     or GitLab's ambiguous not-found answer: _gitlab_not_found), False is
@@ -1047,7 +1063,8 @@ def _push_preview(
     no destination refs: nothing to delete. Any other failure is raised.
 
     Raises:
-        DeletionGuardError: If the push would delete too many refs.
+        DeletionGuardError: If the push would delete (or replace with unrelated
+                            history) too many refs.
         (and whatever else the dry-run push raises: auth, 403, TLS, network, ...)
     """
     cmd = _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain", "--prune")
@@ -1072,28 +1089,56 @@ def _push_preview(
         )
         return False
     doomed: list[str] = []
+    forced: list[tuple[str, str, str]] = []  # (destination ref, old object, local ref)
     total = 0
     sends = False
     for line in out.split("\n"):
         if line[1:2] != "\t":
             continue  # 'To <url>', 'Done', ...
-        flag, refs = line[0], line[2:].split("\t", 1)[0]
+        flag = line[0]
+        pair, _, summary = line[2:].partition("\t")
+        source, _, target = pair.partition(":")
         if flag == "-":
-            doomed.append(refs.partition(":")[2])
+            doomed.append(target)
             total += 1
         elif flag in ("=", "+", " "):
             total += 1
             sends = True
+            if flag == "+":  # summary: '<old>...<new> (forced update)'
+                forced.append((target, summary.partition("...")[0], source))
         elif flag == "*":
             sends = True
+    replaced: list[str] = []
+    # Ancestry is checked only when the forced updates could tip the count.
+    if _too_many_deletions(len(doomed) + len(forced), total):
+        replaced = [
+            target for target, old, new in forced if not _shares_history(local_dir, old, new)
+        ]
     _refuse_deletions(
         sorted(doomed),
         total,
         action=f"push to {dest_url}",
         side="the destination's",
         why="" if sends else "the local mirror has no refs; ",
+        replaced=sorted(replaced),
     )
     return True
+
+
+def _shares_history(local_dir: str, old: str, new: str) -> bool:
+    """True if the destination's old object `old` (as the push preview prints it,
+    possibly abbreviated) and the local ref `new` have a common ancestor in the
+    mirror (`git merge-base`). False when they share no history, or `old` is
+    not in the mirror (e.g. pushed to the destination directly): nothing then
+    shows that the forced update keeps the old commits reachable.
+    """
+    result = _run_command(
+        ["git", "merge-base", "--end-of-options", old, new],
+        cwd=local_dir,
+        timeout=300,
+        check=False,
+    )
+    return result.returncode == 0
 
 
 def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
@@ -1115,7 +1160,8 @@ def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
 
 def _too_many_deletions(doomed: int, total: int) -> bool:
     """The deletion guard's rule: more than half of `total`, and at least
-    _GUARD_MIN_DELETIONS or all of them."""
+    _GUARD_MIN_DELETIONS or all of them. For a push, `doomed` also counts the
+    forced updates to unrelated history (_push_preview)."""
     return doomed * 2 > total and (doomed >= _GUARD_MIN_DELETIONS or doomed == total)
 
 
@@ -1165,21 +1211,41 @@ def _check_fetch_deletions(
     )
 
 
-def _refuse_deletions(doomed: list[str], total: int, *, action: str, side: str, why: str) -> None:
-    """Raise DeletionGuardError if deleting `doomed` of `total` refs is too many
+def _examples(names: Sequence[str]) -> str:
+    """The first _GUARD_EXAMPLES names, comma-separated, then ', ...' if there are more."""
+    return ", ".join(names[:_GUARD_EXAMPLES]) + (", ..." if len(names) > _GUARD_EXAMPLES else "")
+
+
+def _refuse_deletions(
+    doomed: list[str],
+    total: int,
+    *,
+    action: str,
+    side: str,
+    why: str,
+    replaced: Sequence[str] = (),
+) -> None:
+    """Raise DeletionGuardError if deleting `doomed`, together with replacing
+    `replaced` by unrelated history (a push), is too many of `total` refs
     (_too_many_deletions), naming the counts, a few of the refs and the override."""
-    if not _too_many_deletions(len(doomed), total):
+    counted = len(doomed) + len(replaced)
+    if not _too_many_deletions(counted, total):
         return
-    count = f"all {len(doomed)}" if len(doomed) == total else str(len(doomed))
-    examples = ", ".join(doomed[:_GUARD_EXAMPLES]) + (
-        ", ..." if len(doomed) > _GUARD_EXAMPLES else ""
-    )
+    count = f"all {counted}" if counted == total else str(counted)
+    if replaced:
+        what = (
+            f"delete {len(doomed)} and replace {len(replaced)} with unrelated history: "
+            f"{count} of {side} {total} refs (deleted: {_examples(doomed) or 'none'}; "
+            f"replaced: {_examples(replaced)})"
+        )
+    else:
+        what = f"delete {count} of {side} {total} refs ({_examples(doomed)})"
     raise DeletionGuardError(
         clean(
-            f"refusing to {action}: {why}it would delete {count} of {side} {total} "
-            f"refs ({examples}). An emptied, wrong or recreated repository would wipe the "
-            "mirror and then the destination. Check the repository and its URL; if these "
-            "deletions are intended, re-run with --allow-deletions"
+            f"refusing to {action}: {why}it would {what}. An emptied, wrong or recreated "
+            "repository would wipe the mirror and then the destination. Check the "
+            "repository and its URL; if these changes are intended, re-run with "
+            "--allow-deletions"
         )
     )
 

@@ -90,7 +90,7 @@ flowchart LR
 | :--- | :--- |
 | **Complete copies** | Every branch, tag, note and other ref, rewritten history and deleted branches included. Git LFS files too, when you turn LFS on. |
 | **Many repositories at once** | One config file for all your repositories, processed in parallel (4 at a time by default, up to 32). |
-| **Safety net** | A fetch or push that would delete more than half of a repository's refs (at least 10, or all of them) stops that repository first. `--allow-deletions` lets a run through when you really mean it. |
+| **Safety net** | A fetch or push that would delete more than half of a repository's refs (at least 10, or all of them) stops that repository first. A push also counts a branch or tag it would move to unrelated history, as when the source was deleted and created again. `--allow-deletions` lets a run through when you really mean it. |
 | **Recovers on its own** | Network errors are retried. A wrong token, a protected branch or a full disk fails at once, with a clear message. |
 | **Easy to check** | `status` shows the last result of every repository, `logs` filters the log by repository, level and time, and `--retry-failed` runs only what failed last time. |
 | **Built for schedules** | Runs unattended from cron or a systemd timer. A second run never collides with one that is still going. |

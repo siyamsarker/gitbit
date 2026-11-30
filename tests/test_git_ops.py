@@ -916,6 +916,59 @@ class TestDeletionGuardRule:
             push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
             assert "--dry-run" not in mock_run.call_args_list[-1][0][0]
 
+    def _with_merge_base(self, preview: str, related: bool) -> Callable[..., object]:
+        guard = self._git("", "", preview=preview)
+
+        def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+            if cmd[1] == "merge-base":
+                return subprocess.CompletedProcess(cmd, 0 if related else 1, "", "")
+            return guard(cmd, **kwargs)
+
+        return run
+
+    FORCED = "+\trefs/heads/main:refs/heads/main\tabc1234...def5678 (forced update)\n"
+
+    def test_unrelated_forced_update_counts_as_a_deletion(self, mocker, tmp_path: Path) -> None:
+        """Audit F2: the old commit shares no history with the new one (merge-base)."""
+        from gitbit.exceptions import DeletionGuardError
+
+        preview = self._deleted(["refs/heads/dev", "refs/tags/v1"]) + self.FORCED
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._with_merge_base(preview, False)
+        )
+        with pytest.raises(DeletionGuardError) as e:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert (
+            "it would delete 2 and replace 1 with unrelated history: all 3 of the "
+            "destination's 3 refs (deleted: refs/heads/dev, refs/tags/v1; replaced: "
+            "refs/heads/main)" in str(e.value)
+        )
+        assert "--allow-deletions" in str(e.value)
+        bases = [c for c in mock_run.call_args_list if c[0][0][1] == "merge-base"]
+        assert [c[0][0] for c in bases] == [
+            ["git", "merge-base", "--end-of-options", "abc1234", "refs/heads/main"]
+        ]
+        assert bases[0][1]["cwd"] == str(tmp_path)  # in the mirror
+
+    def test_related_forced_update_does_not_count(self, mocker, tmp_path: Path) -> None:
+        preview = self._deleted(["refs/heads/dev"]) + self.FORCED
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._with_merge_base(preview, True)
+        )
+        push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert "--dry-run" not in mock_run.call_args_list[-1][0][0]  # pushed
+
+    def test_ancestry_is_checked_only_when_it_could_tip_the_count(
+        self, mocker, tmp_path: Path
+    ) -> None:
+        kept = "=\trefs/heads/a:refs/heads/a\t[up to date]\n" * 3
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            side_effect=self._with_merge_base(self.FORCED + kept, False),
+        )
+        push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)  # 1 of 4
+        assert not any(c[0][0][1] == "merge-base" for c in mock_run.call_args_list)
+
     # GitLab's answer for a project that does not exist (push-to-create will make it
     # on the first push) or that the token may not see. HTTPS: verified with real git
     # (2.54) against a local server returning that 404 body. SSH: gitlab-shell's

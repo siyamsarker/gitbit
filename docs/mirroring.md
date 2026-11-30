@@ -18,7 +18,7 @@ If the fetch fails, Gitbit does not push that repository. One failed repository 
 
 **The destination becomes an exact copy of the source.** Branches and tags that exist only on the destination are deleted, and rewritten branches are force-updated. If the destination protects a branch against force pushes, a rewritten branch fails that repository. Gitbit never changes branch protection.
 
-**The safety net.** If a fetch or push would delete more than half of a repository's branches, tags and other refs (at least 10 of them, or all of them), Gitbit stops that repository before anything is deleted. This catches a source that was emptied, or replaced by another repository with far fewer branches and tags. It counts deleted refs only, so rewritten history passes like any other change. If the deletions are what you want, run the same command again with `--allow-deletions`. The details and limits are in [Security](security.md#protection-against-mass-deletion).
+**The safety net.** If a fetch or push would delete more than half of a repository's branches, tags and other refs (at least 10 of them, or all of them), Gitbit stops that repository before anything is deleted. This catches a source that was emptied, or replaced by another repository with far fewer branches and tags. Before a push, a branch or tag that would move to unrelated history (no commit in common with what the destination has now) counts as well, so a source that was deleted and created again is stopped too. A rebase or an amended commit shares history and goes through as usual. If the changes are what you want, run the same command again with `--allow-deletions`. The details and limits are in [Security](security.md#protection-against-mass-deletion).
 
 ## Commands
 
@@ -46,7 +46,7 @@ Every command has `-h` / `--help`.
 | `--parallel N` | How many repositories run at once. Overrides `parallel` in the config (default 4). |
 | `--timeout SECONDS` | Time limit for each git command. Overrides the config. |
 | `--dry-run` | Print each git command instead of running it. Nothing is saved to `state.json`. The safety net does not run, so a dry run cannot warn you about mass deletions. |
-| `--allow-deletions` | Let this run delete branches and tags even when the safety net would stop it. |
+| `--allow-deletions` | Let this run delete branches and tags, or move them to unrelated history, even when the safety net would stop it. |
 | `--verbose` | Log more detail, including every git command and retry. |
 
 `--only`, `--exclude` and `--retry-failed` cannot be combined.
@@ -187,7 +187,7 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 
 | Message | What to do |
 | :--- | :--- |
-| `refusing to fetch from ...` or `refusing to push to ...`, `it would delete N of ... refs` | The safety net stopped the repository. Check that the source is the right repository and was not emptied. If the deletions are intended, run the same command again with `--allow-deletions`. |
+| `refusing to fetch from ...` or `refusing to push to ...`, `it would delete N of ... refs` or `it would delete N and replace M with unrelated history` | The safety net stopped the repository. Check that the source is the right repository and was not emptied or created again. If the changes are intended, run the same command again with `--allow-deletions`. |
 | `unknown setting` | A key in the config file is misspelled or no longer exists. The message names its place in the file, such as `repos.0.dest_auht`. |
 | `Environment variable '...' is not set or empty` | Set the token variable named by `token_env` in the shell, env file or service that runs Gitbit. |
 | `Authentication failed` | The token or SSH key is wrong, expired or has no access to that repository. |
