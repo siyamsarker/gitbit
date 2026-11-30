@@ -234,6 +234,23 @@ def get_repo_status(repo: RepoConfig, mirrors_dir: str) -> RepoStatus:
     )
 
 
+def _refuse_untracked_lfs(local_dir: str) -> None:
+    """Fail a repository with lfs=false whose mirror tracks files with Git LFS.
+
+    Pushed without its LFS objects, the destination would get the pointer
+    files only and lose the file contents. import_repo and export_repo both
+    check it, so export-all after a refused import-all cannot push it either.
+
+    Raises:
+        PrerequisiteError: If a branch or tag tip tracks files with LFS (git_ops.uses_lfs).
+    """
+    if git_ops.uses_lfs(local_dir):
+        raise PrerequisiteError(
+            'repository tracks files with Git LFS but lfs=false; set "lfs": true '
+            "or the LFS file contents will not be mirrored"
+        )
+
+
 def import_repo(
     repo: RepoConfig,
     mirrors_dir: str,
@@ -313,11 +330,8 @@ def import_repo(
         if repo.lfs:
             logger.info("[%s] Fetching LFS objects", repo.name)
             git_ops.lfs_fetch_all(local_dir, src_url, env=env, timeout=timeout, dry_run=dry_run)
-        elif not dry_run and git_ops.uses_lfs(local_dir):
-            raise PrerequisiteError(
-                'repository tracks files with Git LFS but lfs=false; set "lfs": true '
-                "or the LFS file contents will not be mirrored"
-            )
+        elif not dry_run:
+            _refuse_untracked_lfs(local_dir)
 
         return RepoResult(name=repo.name, success=True, message="import ok")
 
@@ -356,8 +370,10 @@ def export_repo(
 
     If repo.lfs is True, git lfs push --all runs FIRST so the destination has
     every LFS object before the refs that reference them arrive (GitLab rejects
-    pushes whose LFS objects are missing). Then all refs are pushed with a
-    forced, pruning mirror refspec that skips exclude_refs.
+    pushes whose LFS objects are missing). If repo.lfs is False but the mirror
+    tracks files with LFS, the export FAILS before any push, as the import
+    does. Then all refs are pushed with a forced, pruning mirror refspec that
+    skips exclude_refs.
 
     Args:
         repo:        Repository configuration (destination URL, auth, lfs flag).
@@ -392,6 +408,8 @@ def export_repo(
     try:
         if not dry_run:
             git_ops.check_mirror(local_dir)  # never an enclosing repository
+            if not repo.lfs:
+                _refuse_untracked_lfs(local_dir)  # as import_repo: never push without them
         dest_env = _git_env(repo, repo.get_dest_auth(), dest_url, git_follow_redirects)
 
         if repo.lfs:

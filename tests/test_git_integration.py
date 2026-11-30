@@ -201,6 +201,21 @@ class TestLfsDetection:
         assert not result.success
         assert "lfs" in result.message.lower()
 
+    def test_lfs_repo_with_lfs_false_fails_export_too(self, world) -> None:
+        """Audit F3: import-all refused the mirror (exit 1), but export-all then pushed
+        the LFS pointer files without their objects and reported success."""
+        work, dest, mirrors, repo = world
+        (work / ".gitattributes").write_text("*.psd filter=lfs diff=lfs merge=lfs -text\n")
+        git(work, "add", ".")
+        git(work, "commit", "-q", "-m", "lfs")
+        imported = import_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not imported.success
+        result = export_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert result.message == imported.message
+        assert 'set "lfs": true' in result.message
+        assert refs(dest) == {}  # nothing was pushed
+
     def test_grep_error_raises(self, tmp_path: Path, mocker) -> None:
         mocker.patch(
             "gitbit.git_ops._run_command",

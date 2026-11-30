@@ -73,7 +73,7 @@ Each entry in the `repos` list is one repository.
 | `auth` | no | How to log in, for both source and destination. |
 | `source_auth` | no | How to log in to the source. Overrides `auth` for the source. |
 | `dest_auth` | no | How to log in to the destination. Overrides `auth` for the destination. |
-| `lfs` | no, default `false` | Also copy Git LFS files. Needs git-lfs. If a branch or tag of the repository tracks files with LFS while this is `false`, the repository fails. LFS files that appear only in old history are not detected, so set `true` for any repository that has ever used LFS. |
+| `lfs` | no, default `false` | Also copy Git LFS files. Needs git-lfs. If a branch or tag of the repository tracks files with LFS while this is `false`, the repository fails before anything is pushed, in `sync-all`, `import-all` and `export-all` alike. LFS files that appear only in old history are not detected, so set `true` for any repository that has ever used LFS. |
 | `allow_insecure_http` | no, default `false` | Allow a plain `http://` URL on a side that uses an HTTPS token. The token is still never sent over `http://`, so that server must allow access without one. |
 
 **URLs.** `source` and `dest` can be:

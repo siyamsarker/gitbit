@@ -195,7 +195,7 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 | `Remote rejected the push` | The destination refused an update, often a protected branch that does not allow force pushes. |
 | `Remote repository not found` | The URL is wrong, or the token or key cannot see that repository. |
 | `SSL certificate problem` (from git) | The server's certificate is signed by a private CA. Set `ca_bundle` in the `auth` block. |
-| `repository tracks files with Git LFS but lfs=false` | Set `"lfs": true` for that repository and install git-lfs. |
+| `repository tracks files with Git LFS but lfs=false` | Set `"lfs": true` for that repository and install git-lfs. Nothing was pushed: `export-all` stops such a repository too. |
 | `Refusing to use ...: it is group/world-writable` | Others can write to the folder. Run the `chmod go-w` command the message shows, or use a private folder. |
 | `... exists but is not a gitbit mirror (not a bare git repository)` | The repository's folder in `mirrors_dir` holds something else, such as an empty folder or a normal checkout. Move it away, then run again: Gitbit clones a fresh mirror. |
 | `Local mirror not found at ...; run import-all first` | `export-all` has nothing to push yet. Run `import-all` or `sync-all` first. |
