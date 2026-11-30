@@ -23,7 +23,6 @@ def _isolated_home(
     # git children inherit XDG_CONFIG_HOME (auth.child_env); never read the
     # developer's real $XDG_CONFIG_HOME/git/config from a test.
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.setattr(cli, "STATE_FILE", home / ".gitbit" / "state.json")
     monkeypatch.setattr(cli, "_LOG_DIR", home / ".gitbit" / "logs")
     monkeypatch.setattr(cli, "_LOG_FILE", home / ".gitbit" / "logs" / "gitbit.log")
 

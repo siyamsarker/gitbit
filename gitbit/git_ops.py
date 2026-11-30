@@ -47,6 +47,18 @@ Security guarantees
       the https, http and ssh transports, plus file for a local remote
       (ext:: would run a command).
 
+  Pinned to the mirror
+      A command run in a repository (_run_command's cwd: a mirror, or a clone's
+      staging repository) gets GIT_DIR=<that directory>, so git and git-lfs
+      (which honours GIT_DIR too, proven in tests/test_git_integration.py)
+      never search the parent directories for a repository; GIT_WORK_TREE,
+      GIT_OBJECT_DIRECTORY, GIT_COMMON_DIR and the other repository-location
+      variables (_REPO_LOCATION_VARS) of the caller's environment are dropped. Without it, a
+      '<mirrors>/<name>' that is not a repository (an empty folder) inside
+      another repository's work tree made git fetch into, prune and push that
+      enclosing repository. check_mirror() also refuses such a directory
+      before an existing mirror is used, with a clear message.
+
   No interactive prompts
       stdin is /dev/null, and auth.build_auth_env() sets GIT_TERMINAL_PROMPT=0
       and SSH BatchMode, so a missing credential fails fast instead of hanging.
@@ -60,7 +72,7 @@ Reliability guarantees
       A timeout is retried once only, and only as the first retry (_should_retry):
       one stalled connection does not fail a run, but a step that simply takes
       longer than `timeout` costs at most 2 x timeout instead of 5 x timeout
-      plus backoff (~26 min with sync's 300 s, ~5 h with migrate's 3600 s).
+      plus backoff (~5 h with the default 3600 s).
 
   Fast-fail for errors that never succeed on retry
       AuthError (bad credentials), RemoteForbiddenError (the server refuses
@@ -99,16 +111,25 @@ Reliability guarantees
       every destination ref it lists is the total. That is exactly what the
       push can see and delete - not refs a server hides from pushes
       (receive.hideRefs: GitHub/Gitea refs/pull/*, Bitbucket
-      refs/pull-requests/*), which ls-remote would list. If the preview
+      refs/pull-requests/*), which ls-remote would list. A forced update ('+')
+      counts as a deletion when the old destination commit shares no history
+      with the new one in the mirror (git merge-base), or is not in the mirror:
+      a recreated source rewrites its few remaining refs to unrelated history,
+      which loses the old commits as surely as deleting them. A rebase or amend
+      shares history and does not count. The fetch cannot check this before it
+      runs (the new commits are not there yet), so it counts deletions only:
+      the push protects the destination, not the mirror. If the preview
       itself (the write channel, as the push) answers that the repository does
       not exist - also GitLab's "could not be found or you don't have
       permission" (_gitlab_not_found), e.g. for a project push-to-create will
-      make - the push runs WITHOUT --prune: a repository that does not exist
-      has nothing to prune, and a false not-found (spoofed, transient) can
-      then delete nothing; the next run is guarded again. The step is refused
-      (DeletionGuardError, not retried) when it would delete more than half of
-      that side's refs AND at least _GUARD_MIN_DELETIONS (10) of them or all
-      of them - an emptied source (no refs at all) is the "all" case.
+      make - the push runs WITHOUT --prune and WITHOUT forcing ('refs/*:refs/*'):
+      a repository that does not exist has nothing to prune or rewrite, and a
+      false not-found (spoofed, transient) can then delete or rewrite nothing
+      (git rejects a diverged ref); the next run is guarded again. The step is refused
+      (DeletionGuardError, not retried) when it would delete (push: or replace
+      with unrelated history) more than half of that side's refs AND at least
+      _GUARD_MIN_DELETIONS (10) of them or all of them - an emptied source (no
+      refs at all) is the "all" case.
       Ordinary clean-ups (some merged branches) stay below that; a different
       repository behind the URL replaces the ref set wholesale. allow_deletions
       (--allow-deletions) skips the guard for a run; a dry run and a first
@@ -173,6 +194,7 @@ Public API (called by sync.py / verify.py)
   lfs_push_all()       — git lfs push --all <dest>
   uses_lfs()           — detect LFS filters at branch/tag tips
   ls_remote()          — refs advertised by a remote
+  check_mirror()       — refuse a '<mirrors>/<name>' that is not a bare repository
   local_refs()         — refs stored in a local mirror
   fsck_mirror()        — git fsck --full --no-dangling
   gc_mirror()          — git gc --auto (best-effort, non-fatal)
@@ -219,6 +241,7 @@ from .exceptions import (
     TLSTrustOverrideError,
     TLSVerificationDisabledError,
     UnsafeLfsConfigError,
+    UnsafePathError,
 )
 from .fsutil import secure_mkdir
 from .redact import clean, truncate
@@ -246,8 +269,29 @@ PARTIAL_DIR = ".partial"
 # of them), is refused unless allow_deletions is set.
 _GUARD_MIN_DELETIONS = 10
 
+# Environment variables that tell git where a repository's parts are, or where to
+# search for one (git(1), "The Git Repository"). Never passed to a command run in a
+# mirror (_run_command with cwd): only GIT_DIR=<the mirror> is.
+_REPO_LOCATION_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    }
+)
+
 # Ref names shown as examples in a DeletionGuardError message.
 _GUARD_EXAMPLES = 5
+
+# An abbreviated or full object id as git prints it (rev-parse --disambiguate
+# needs at least 4 hex digits; SHA-256 ids have 64).
+_OBJECT_PREFIX_RE = re.compile(r"[0-9a-f]{4,64}")  # used with fullmatch()
 
 # Suffix gitbit < 0.5 used for the staging directory ('<name>.partial').
 _LEGACY_PARTIAL_SUFFIX = ".partial"
@@ -555,7 +599,8 @@ def _run_command(
 
     Args:
         cmd:         The command and arguments as a list. Never a shell string.
-        cwd:         Working directory for the subprocess.
+        cwd:         The repository the command runs in (a mirror, or a clone's
+                     staging repository): the working directory and GIT_DIR.
         env:         Full environment dict for the subprocess. When None, the
                      subprocess inherits the current process environment.
         timeout:     Seconds to wait before killing the process and raising
@@ -595,6 +640,15 @@ def _run_command(
     if dry_run:
         logger.info("[DRY-RUN] Would run: %s", display)
         return subprocess.CompletedProcess(cmd, 0, "", "")
+    if cwd is not None:
+        # Pin git (and git-lfs) to the repository in cwd: without GIT_DIR, a cwd
+        # that is not a repository makes git search the parent directories and act
+        # on whatever repository encloses it (see "Pinned to the mirror"). Variables
+        # that would point it at another work tree, object store or common dir are
+        # dropped, whatever the caller's environment holds.
+        base = os.environ if env is None else env
+        env = {key: value for key, value in base.items() if key not in _REPO_LOCATION_VARS}
+        env["GIT_DIR"] = os.path.abspath(cwd)
 
     try:
         result = _execute(
@@ -976,16 +1030,19 @@ def push_mirror(
         RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
         GitOperationError:   If git push fails after all retry attempts.
     """
-    prune = True
+    guarded = True
     if not dry_run:
         ensure_tls_verification(dest_url, env=env, cwd=local_dir, push=True)
         if not allow_deletions:
-            prune = _push_preview(
+            guarded = _push_preview(
                 local_dir, dest_url, env=env, timeout=timeout, exclude_refs=exclude_refs
             )
-    # Retried as every push (5 attempts), also the one without --prune (as in 0.5.0).
+    # Retried as every push (5 attempts), also the one after a not-found preview.
+    # That one neither prunes nor forces: a new repository needs neither, and a
+    # false not-found can then delete or rewrite nothing (git rejects a diverged
+    # ref: RemoteRejectedError).
     _retryable_run(
-        _push_command(dest_url, exclude_refs, *(("--prune",) if prune else ())),
+        _push_command(dest_url, exclude_refs, *(("--prune",) if guarded else ()), force=guarded),
         cwd=local_dir,
         env=env,
         timeout=timeout,
@@ -993,9 +1050,13 @@ def push_mirror(
     )
 
 
-def _push_command(dest_url: str, exclude_refs: Sequence[str], *options: str) -> list[str]:
-    """The mirror push; `options` (--dry-run, --porcelain, --prune) go before '--'."""
-    return ["git", "push", *options, "--", dest_url, MIRROR_REFSPEC] + [
+def _push_command(
+    dest_url: str, exclude_refs: Sequence[str], *options: str, force: bool = True
+) -> list[str]:
+    """The mirror push; `options` (--dry-run, --porcelain, --prune) go before '--'.
+    force=False pushes 'refs/*:refs/*' (no '+'): only new refs and fast-forwards."""
+    refspec = MIRROR_REFSPEC if force else MIRROR_REFSPEC.lstrip("+")
+    return ["git", "push", *options, "--", dest_url, refspec] + [
         f"^{pattern}" for pattern in exclude_refs
     ]
 
@@ -1009,8 +1070,9 @@ def _push_preview(
     exclude_refs: Sequence[str],
 ) -> bool:
     """Deletion guard of a push: preview it with --dry-run --porcelain and refuse
-    when it would delete too many of the destination's refs. Returns whether the
-    push may prune (False: the destination answered not-found, see below).
+    when it would delete, or replace with unrelated history, too many of the
+    destination's refs. Returns whether the push may prune and force (False: the
+    destination answered not-found, see below).
 
     Porcelain lines are '<flag>\\t<from>:<to>\\t<summary>'. '-' is a deletion;
     '=' (up to date), '+' (forced) and ' ' (fast-forward) are destination refs
@@ -1018,18 +1080,28 @@ def _push_preview(
     mode (git-push(1), OUTPUT). The total is every destination ref listed, so
     refs hidden from pushes and exclude_refs are in neither number.
 
+    A forced update ('+', summary '<old>...<new> (forced update)') counts like
+    a deletion when the old destination commit shares no history with the new
+    one in the mirror, or is not in the mirror at all (_history_of; the message
+    names the two apart): the
+    old commits would become unreachable, as with a deletion. A forced update
+    after a rebase or an amend shares history and does not count. merge-base
+    runs only when the forced updates could tip the count.
+
     If the preview fails because the repository does not exist (RemoteNotFoundError,
     or GitLab's ambiguous not-found answer: _gitlab_not_found), False is
-    returned at once (not retried) and the push runs without --prune: GitLab's
-    push-to-create makes the project with every ref (or the push fails exactly
-    as in 0.5.0). Such an answer cannot be fully trusted - a server can make
-    git print any line, a 404 can be transient - so it may never lead to a
-    deletion: without --prune the push only adds and updates refs. Should the
+    returned at once (not retried) and the push runs without --prune and
+    without forcing: GitLab's push-to-create makes the project with every ref
+    (or the push fails exactly as in 0.5.0). Such an answer cannot be fully
+    trusted - a server can make git print any line, a 404 can be transient - so
+    it may never lead to a deletion or a rewrite: that push only adds refs and
+    fast-forwards them, and git rejects a diverged ref. Should the
     preview's own advertisement already create the project, the preview lists
     no destination refs: nothing to delete. Any other failure is raised.
 
     Raises:
-        DeletionGuardError: If the push would delete too many refs.
+        DeletionGuardError: If the push would delete (or replace with unrelated
+                            history) too many refs.
         (and whatever else the dry-run push raises: auth, 403, TLS, network, ...)
     """
     cmd = _push_command(dest_url, exclude_refs, "--dry-run", "--porcelain", "--prune")
@@ -1048,34 +1120,86 @@ def _push_preview(
     out = _with_retry(preview)
     if out is None:
         logger.warning(
-            "%s answered that the repository does not exist; pushing without --prune "
-            "(nothing can be deleted; a later run prunes, guarded)",
+            "%s answered that the repository does not exist; pushing without --prune and "
+            "without forcing (nothing can be deleted or rewritten; a later run mirrors fully, "
+            "guarded)",
             clean(dest_url),
         )
         return False
     doomed: list[str] = []
+    forced: list[tuple[str, str, str]] = []  # (destination ref, old object, local ref)
     total = 0
     sends = False
     for line in out.split("\n"):
         if line[1:2] != "\t":
             continue  # 'To <url>', 'Done', ...
-        flag, refs = line[0], line[2:].split("\t", 1)[0]
+        flag = line[0]
+        pair, _, summary = line[2:].partition("\t")
+        source, _, target = pair.partition(":")
         if flag == "-":
-            doomed.append(refs.partition(":")[2])
+            doomed.append(target)
             total += 1
         elif flag in ("=", "+", " "):
             total += 1
             sends = True
+            if flag == "+":  # summary: '<old>...<new> (forced update)'
+                forced.append((target, summary.partition("...")[0], source))
         elif flag == "*":
             sends = True
+    lost: dict[str, list[str]] = {_UNRELATED: [], _MISSING: []}
+    # Ancestry is checked only when the forced updates could tip the count.
+    if _too_many_deletions(len(doomed) + len(forced), total):
+        for target, old, new in forced:
+            history = _history_of(local_dir, old, new)
+            if history != _SHARED:
+                lost[history].append(target)
     _refuse_deletions(
         sorted(doomed),
         total,
         action=f"push to {dest_url}",
         side="the destination's",
         why="" if sends else "the local mirror has no refs; ",
+        replaced=sorted(lost[_UNRELATED]),
+        overwritten=sorted(lost[_MISSING]),
     )
     return True
+
+
+# _history_of's answers.
+_SHARED, _UNRELATED, _MISSING = "shared", "unrelated", "missing"
+
+
+def _history_of(local_dir: str, old: str, new: str) -> str:
+    """How the destination's old object `old` (as the push preview prints it,
+    abbreviated) relates to the local ref `new` in the mirror:
+
+      _SHARED     `git merge-base` finds a common ancestor (a rebase, an amend
+                  of a later commit): the forced update does not count.
+      _UNRELATED  no common ancestor (or merge-base fails on that object).
+      _MISSING    `old` is not in the mirror (e.g. pushed to the destination
+                  directly), so nothing shows the update keeps its commits.
+
+    `old` is resolved as an object id only: it must be hex, and `git rev-parse
+    --disambiguate` must find exactly one object starting with it; merge-base
+    then gets that full id. git resolves a ref name before a short object id,
+    so a ref (e.g. a tag on the source) named like the abbreviation would
+    otherwise stand in for the old commit. Not hex, no object or an ambiguous
+    prefix (the mirror cannot tell which commit it is) is _MISSING.
+    """
+    if not _OBJECT_PREFIX_RE.fullmatch(old):
+        return _MISSING
+    found = _run_command(
+        ["git", "rev-parse", f"--disambiguate={old}"], cwd=local_dir, timeout=60, check=False
+    ).stdout.split()
+    if len(found) != 1:
+        return _MISSING
+    result = _run_command(
+        ["git", "merge-base", "--end-of-options", found[0], new],
+        cwd=local_dir,
+        timeout=300,
+        check=False,
+    )
+    return _SHARED if result.returncode == 0 else _UNRELATED
 
 
 def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
@@ -1097,7 +1221,8 @@ def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
 
 def _too_many_deletions(doomed: int, total: int) -> bool:
     """The deletion guard's rule: more than half of `total`, and at least
-    _GUARD_MIN_DELETIONS or all of them."""
+    _GUARD_MIN_DELETIONS or all of them. For a push, `doomed` also counts the
+    forced updates to unrelated history (_push_preview)."""
     return doomed * 2 > total and (doomed >= _GUARD_MIN_DELETIONS or doomed == total)
 
 
@@ -1116,7 +1241,7 @@ def _gitlab_not_found(stderr_lower: str) -> bool:
     body: 'remote: <text>'; gitlab-shell over ssh: '[remote: ]ERROR: <text>').
 
     It only decides between a guarded pruning push and a push without --prune
-    (_push_preview), so it needs no corroboration from git's own lines - which
+    and without forcing (_push_preview), so it needs no corroboration from git's own lines - which
     a server can fake anyway (after a CR in an http body; over ssh "Could not
     read from remote repository." follows any failure). A linear scan.
     """
@@ -1147,21 +1272,52 @@ def _check_fetch_deletions(
     )
 
 
-def _refuse_deletions(doomed: list[str], total: int, *, action: str, side: str, why: str) -> None:
-    """Raise DeletionGuardError if deleting `doomed` of `total` refs is too many
-    (_too_many_deletions), naming the counts, a few of the refs and the override."""
-    if not _too_many_deletions(len(doomed), total):
+def _examples(names: Sequence[str]) -> str:
+    """The first _GUARD_EXAMPLES names, comma-separated, then ', ...' if there are more."""
+    return ", ".join(names[:_GUARD_EXAMPLES]) + (", ..." if len(names) > _GUARD_EXAMPLES else "")
+
+
+def _refuse_deletions(
+    doomed: list[str],
+    total: int,
+    *,
+    action: str,
+    side: str,
+    why: str,
+    replaced: Sequence[str] = (),
+    overwritten: Sequence[str] = (),
+) -> None:
+    """Raise DeletionGuardError if deleting `doomed`, together (a push) with
+    replacing `replaced` by unrelated history and overwriting `overwritten`
+    (old commit not in the mirror), is too many of `total` refs
+    (_too_many_deletions), naming each count, a few of the refs and the override."""
+    counted = len(doomed) + len(replaced) + len(overwritten)
+    if not _too_many_deletions(counted, total):
         return
-    count = f"all {len(doomed)}" if len(doomed) == total else str(len(doomed))
-    examples = ", ".join(doomed[:_GUARD_EXAMPLES]) + (
-        ", ..." if len(doomed) > _GUARD_EXAMPLES else ""
-    )
+    count = f"all {counted}" if counted == total else str(counted)
+    if replaced or overwritten:
+        parts = [
+            (f"delete {len(doomed)}", "deleted", doomed),
+            (f"replace {len(replaced)} with unrelated history", "replaced", replaced),
+            (
+                f"overwrite {len(overwritten)} whose destination commit is missing from the "
+                "local mirror (for example after a direct push to the destination)",
+                "overwritten",
+                overwritten,
+            ),
+        ]
+        clauses = [clause for clause, _, names in parts if names]
+        groups = "; ".join(f"{label}: {_examples(names)}" for _, label, names in parts if names)
+        listed = ", ".join(clauses[:-1]) + " and " + clauses[-1] if len(clauses) > 1 else clauses[0]
+        what = f"{listed}: {count} of {side} {total} refs ({groups})"
+    else:
+        what = f"delete {count} of {side} {total} refs ({_examples(doomed)})"
     raise DeletionGuardError(
         clean(
-            f"refusing to {action}: {why}it would delete {count} of {side} {total} "
-            f"refs ({examples}). An emptied, wrong or recreated repository would wipe the "
-            "mirror and then the destination. Check the repository and its URL; if these "
-            "deletions are intended, re-run with --allow-deletions"
+            f"refusing to {action}: {why}it would {what}. An emptied, wrong or recreated "
+            "repository would wipe the mirror and then the destination. Check the "
+            "repository and its URL; if these changes are intended, re-run with "
+            "--allow-deletions"
         )
     )
 
@@ -1562,6 +1718,31 @@ def lfs_push_all(
         timeout=timeout,
         dry_run=dry_run,
     )
+
+
+def check_mirror(local_dir: str) -> None:
+    """Refuse an existing '<mirrors>/<name>' that is not a gitbit mirror.
+
+    A mirror is a directory that is a bare git repository of its own: run
+    with GIT_DIR=local_dir (_run_command), `git rev-parse
+    --is-bare-repository` must answer "true". An empty folder, a work tree,
+    or a file (a 'gitdir:' file would point git to another repository) is
+    not one; using it would act on another repository, or fail with git's
+    own confusing message.
+
+    Raises:
+        UnsafePathError: If local_dir is not such a repository (never retried).
+    """
+    if not os.path.isdir(local_dir) or (
+        _run_command(
+            ["git", "rev-parse", "--is-bare-repository"], cwd=local_dir, timeout=60, check=False
+        ).stdout.strip()
+        != "true"
+    ):
+        raise UnsafePathError(
+            f"{local_dir} exists but is not a gitbit mirror (not a bare git repository); "
+            "move it away and run again"
+        )
 
 
 def local_refs(local_dir: str) -> dict[str, str]:

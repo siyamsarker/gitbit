@@ -9,10 +9,10 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from gitbit import cli
 from gitbit.cli import main
 from gitbit.exceptions import GitLabAPIError, OperationCancelled
 from gitbit.lock import run_lock
+from gitbit.state import state_path
 from tests.test_migrate import World
 
 
@@ -34,6 +34,11 @@ def config(world: World, tmp_path: Path) -> str:
 
 def invoke(*args: str, input: str | None = None) -> Any:
     return CliRunner().invoke(main, list(args), input=input)
+
+
+def _state(world: World) -> Path:
+    """migrate's state file: '<work_dir>/.gitbit-state.json'."""
+    return state_path(world.cfg.global_config.work_dir)
 
 
 class TestPreflightCommand:
@@ -69,30 +74,18 @@ class TestMigrateCommand:
     def test_success_with_yes_records_state(self, world: World, config: str) -> None:
         result = invoke("migrate", "-c", config, "--yes", "--only", "g/app")
         assert result.exit_code == 0, result.output
-        state = json.loads(cli.STATE_FILE.read_text())
+        state = json.loads(_state(world).read_text())
         assert state["repos"]["g__app"]["last_sync_status"] == "success"
         assert state["repos"]["g__app"]["last_command"] == "migrate"
 
-    def test_results_saved_by_a_concurrent_sync_all_are_kept(
-        self, world: World, config: str, mocker: Any
-    ) -> None:
-        """Audit M2: migrate's run lock is on work_dir, a sync-all's on its mirrors_dir;
-        both save ~/.gitbit/state.json. Neither may overwrite the other's results."""
-        from gitbit.state import save_state
-
-        save_state({"repos": {"Mirror": {"last_sync_status": "success"}}}, cli.STATE_FILE)
-        real = cli.run_parallel
-
-        def batch(*args: Any, **kwargs: Any) -> Any:
-            save_state({"repos": {"Mirror": {"last_sync_status": "failed"}}}, cli.STATE_FILE)
-            return real(*args, **kwargs)
-
-        mocker.patch("gitbit.cli.run_parallel", side_effect=batch)
+    def test_results_are_kept_in_the_work_dir(self, world: World, config: str) -> None:
+        """Audit F4: migrate's results live next to its run lock, in work_dir, never in
+        a file other configs or sync-all share (~/.gitbit/state.json until 0.5.0)."""
         result = invoke("migrate", "-c", config, "--yes", "--only", "g/app")
         assert result.exit_code == 0, result.output
-        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
-        assert repos["Mirror"] == {"last_sync_status": "failed"}
-        assert repos["g__app"]["last_sync_status"] == "success"
+        assert _state(world) == Path(world.cfg.global_config.work_dir, ".gitbit-state.json")
+        assert set(json.loads(_state(world).read_text())["repos"]) == {"g__app"}
+        assert not list((Path.home() / ".gitbit").glob("state.*"))
 
     def test_a_crash_keeps_the_results_of_the_projects_already_finished(
         self, world: World, tmp_path: Path, mocker: Any
@@ -117,7 +110,7 @@ class TestMigrateCommand:
         mocker.patch("gitbit.cli.migrate_project", side_effect=migrate)
         with pytest.raises(Crash):
             invoke("migrate", "-c", str(path), "--yes", "--parallel", "1")
-        repos = json.loads(cli.STATE_FILE.read_text())["repos"]
+        repos = json.loads(_state(world).read_text())["repos"]
         assert {n: e["last_sync_status"] for n, e in repos.items()} == {
             "g__p0": "success",
             "g__p1": "failed",
@@ -136,7 +129,7 @@ class TestMigrateCommand:
         result = invoke("migrate", "-c", config, "--dry-run")
         assert result.exit_code == 0, result.output
         assert world.src.calls == [] and world.dst.calls == []
-        assert not cli.STATE_FILE.exists()
+        assert not _state(world).exists()
 
     def test_interrupted_dry_run_does_not_claim_saved_results(
         self, world: World, config: str, mocker: Any
@@ -156,7 +149,7 @@ class TestMigrateCommand:
         assert result.exit_code == 130
         assert "Interrupted (SIGINT)." in result.output
         assert "Finished results were saved" not in result.output
-        assert not cli.STATE_FILE.exists()
+        assert not _state(world).exists()
 
     def test_preflight_errors_block(self, world: World, config: str, mocker: Any) -> None:
         world.dst.settings["import_sources"] = []
@@ -169,7 +162,7 @@ class TestMigrateCommand:
         world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
         result = invoke("migrate", "-c", config, "--yes")
         assert result.exit_code == 1
-        state = json.loads(cli.STATE_FILE.read_text())
+        state = json.loads(_state(world).read_text())
         assert state["repos"]["g__app"]["last_sync_status"] == "failed"
 
     def test_retry_failed_with_nothing_to_retry(self, config: str) -> None:
@@ -275,7 +268,7 @@ class TestRetryAfterLateFailure:
         assert second.exit_code == 0, second.output
         assert "holds gitbit's own unfinished import" in second.output  # preflight: info
         assert world.dst.calls == ["import"]
-        state = json.loads(cli.STATE_FILE.read_text())
+        state = json.loads(_state(world).read_text())
         assert state["repos"]["g__app"]["last_sync_status"] == "success"
 
     def test_preflight_refuses_a_finished_migration(self, world: World, config: str) -> None:
@@ -308,7 +301,7 @@ class TestInterruptedMigration:
         assert result.exit_code == 130, result.output
         assert "Interrupted (SIGINT)" in result.output
         assert f"gitbit migrate -c {config} --retry-failed" in result.output
-        state = json.loads(cli.STATE_FILE.read_text())
+        state = json.loads(_state(world).read_text())
         assert state["repos"]["g__app"]["last_sync_status"] == "interrupted"
         assert world.dst.calls == []
 
@@ -332,7 +325,7 @@ class TestInterruptedMigration:
         assert result.exit_code == 130, result.output
         assert "while waiting for an earlier export of g/app to end" in result.output
         assert f"gitbit migrate -c {config} --retry-failed" in result.output
-        state = json.loads(cli.STATE_FILE.read_text())
+        state = json.loads(_state(world).read_text())
         assert state["repos"]["g__app"]["last_sync_status"] == "interrupted"
         assert world.src.calls == ["schedule-refused"] and world.dst.calls == []
 

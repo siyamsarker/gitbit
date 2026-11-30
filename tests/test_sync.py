@@ -20,6 +20,14 @@ from gitbit.sync import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _fake_mirrors_pass(mocker) -> None:
+    """The mirrors in these tests are plain directories; the real check_mirror and
+    uses_lfs are proven in tests/test_git_integration.py."""
+    mocker.patch("gitbit.sync.git_ops.check_mirror")
+    mocker.patch("gitbit.sync.git_ops.uses_lfs", return_value=False)
+
+
 def _make_repo(name: str = "TestRepo", lfs: bool = False) -> RepoConfig:
     return RepoConfig(
         name=name,
@@ -387,6 +395,33 @@ class TestSyncRepo:
 # ---------------------------------------------------------------------------
 # run_parallel
 # ---------------------------------------------------------------------------
+
+
+class TestLfsUsageCheckedOnce:
+    """Review N1: sync_repo ran the git grep of uses_lfs in import and again in export,
+    on the same unchanged mirror."""
+
+    @pytest.fixture()
+    def mirror(self, mocker, tmp_path: Path) -> Path:
+        mocker.patch("gitbit.sync.git_ops.fetch_mirror")
+        self.push = mocker.patch("gitbit.sync.git_ops.push_mirror")
+        local_dir = tmp_path / "TestRepo"
+        local_dir.mkdir()
+        return local_dir
+
+    def test_sync_repo_checks_it_once(self, mocker, mirror: Path) -> None:
+        uses = mocker.patch("gitbit.sync.git_ops.uses_lfs", return_value=False)
+        result = sync_repo(_make_repo(), str(mirror.parent), timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert uses.call_count == 1
+        self.push.assert_called_once()
+
+    def test_export_alone_still_checks_and_refuses(self, mocker, mirror: Path) -> None:
+        uses = mocker.patch("gitbit.sync.git_ops.uses_lfs", return_value=True)
+        result = export_repo(_make_repo(), str(mirror.parent), timeout=60, dry_run=False)
+        assert not result.success and "lfs=false" in result.message
+        assert uses.call_count == 1
+        self.push.assert_not_called()
 
 
 class TestRunParallel:

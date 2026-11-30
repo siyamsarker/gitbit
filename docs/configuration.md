@@ -24,7 +24,7 @@ Ready-to-edit examples are in the repository: [`repos.example.json`](../repos.ex
 {
   "global": {
     "parallel": 4,
-    "timeout": 300,
+    "timeout": 3600,
     "mirrors_dir": "~/.gitbit/mirrors"
   },
   "repos": [
@@ -54,8 +54,8 @@ Ready-to-edit examples are in the repository: [`repos.example.json`](../repos.ex
 | Option | Default | What it does |
 | :--- | :--- | :--- |
 | `parallel` | `4` | How many repositories are processed at once. 1 to 32. |
-| `timeout` | `300` | Time limit in seconds for each git command (clone, fetch, push, LFS transfer). A command that runs longer is stopped. Clone, fetch, push and LFS commands that fail for a temporary reason are tried up to 5 times in all. A timeout is tried again only if it happened on the first try. At least 10. |
-| `mirrors_dir` | `~/.gitbit/mirrors` | Where the local mirrors live, one folder per repository. Created owner-only if missing. Outside `~/.gitbit` it must belong to you and must not be writable by others (see [Security](security.md#private-files-and-folders)). |
+| `timeout` | `3600` | Time limit in seconds for each git command (clone, fetch, push, LFS transfer). A command that runs longer is stopped. Clone, fetch, push and LFS commands that fail for a temporary reason are tried up to 5 times in all. A timeout is tried again only if it happened on the first try. At least 10. |
+| `mirrors_dir` | `~/.gitbit/mirrors` | Where the local mirrors live, one folder per repository, and the results file `.gitbit-state.json` that `status` and `--retry-failed` read. Created owner-only if missing. Outside `~/.gitbit` it must belong to you and must not be writable by others (see [Security](security.md#private-files-and-folders)). |
 | `exclude_refs` | GitLab's internal refs | Refs that are never pushed and never deleted on the destination. The default is `refs/merge-requests/*`, `refs/pipelines/*`, `refs/environments/*`, `refs/keep-around/*` and `refs/tmp/*`, which GitLab manages itself and refuses on push. Each entry must start with `refs/`. Your list replaces the default, so copy the default entries if you still need them. These refs are also left out when Gitbit counts deletions for its [safety net](security.md#protection-against-mass-deletion). |
 | `git_follow_redirects` | `false` | Let git follow HTTP redirects. Off, so a server or proxy cannot quietly send a mirror somewhere else. Turn it on only if your server redirects on purpose (for example `http` to `https`). It does not affect git-lfs. |
 
@@ -73,7 +73,7 @@ Each entry in the `repos` list is one repository.
 | `auth` | no | How to log in, for both source and destination. |
 | `source_auth` | no | How to log in to the source. Overrides `auth` for the source. |
 | `dest_auth` | no | How to log in to the destination. Overrides `auth` for the destination. |
-| `lfs` | no, default `false` | Also copy Git LFS files. Needs git-lfs. If a branch or tag of the repository tracks files with LFS while this is `false`, the repository fails. LFS files that appear only in old history are not detected, so set `true` for any repository that has ever used LFS. |
+| `lfs` | no, default `false` | Also copy Git LFS files. Needs git-lfs. If a branch or tag of the repository tracks files with LFS while this is `false`, the repository fails before anything is pushed, in `sync-all`, `import-all` and `export-all` alike. LFS files that appear only in old history are not detected, so set `true` for any repository that has ever used LFS. |
 | `allow_insecure_http` | no, default `false` | Allow a plain `http://` URL on a side that uses an HTTPS token. The token is still never sent over `http://`, so that server must allow access without one. |
 
 **URLs.** `source` and `dest` can be:
@@ -188,7 +188,7 @@ The `gitlab` block is required. `global` is optional.
 | `stage_timeout` | `21600` | Seconds to wait for one export or one import to finish (6 hours). At least 60. |
 | `poll_interval` | `10` | Seconds between status checks while an export or import runs. At least 1. |
 | `api_timeout` | `600` | Seconds to wait for an answer from the GitLab API, including after a large upload. At least 10. |
-| `work_dir` | `~/.gitbit/migration` | Gitbit's working folder for migrations: `exports/` (archives, kept as a backup), `reports/`, `journal/` and `mirrors/`. Same rules as `mirrors_dir`. |
+| `work_dir` | `~/.gitbit/migration` | Gitbit's working folder for migrations: `exports/` (archives, kept as a backup), `reports/`, `journal/`, `mirrors/` and the results file `.gitbit-state.json`. Same rules as `mirrors_dir`. |
 | `exclude_refs` | GitLab's internal refs | As in `repos.json`. |
 | `git_follow_redirects` | `false` | As in `repos.json`. |
 | `preflight_author_scan_limit` | `20000` | How many issues plus merge requests per project `preflight` reads to check who will not be mapped to the same user. `verify` uses the same limit to count links between issues. At least 2. |

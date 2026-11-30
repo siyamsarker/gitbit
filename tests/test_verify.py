@@ -265,7 +265,15 @@ class TestFsckCheck:
     def test_absent_mirror(self, tmp_path: Path) -> None:
         assert fsck_check(str(tmp_path / "nope"), timeout=10) is None
 
+    def test_a_directory_that_is_not_a_mirror_fails(self, tmp_path: Path) -> None:
+        check = fsck_check(str(tmp_path), timeout=10)
+        assert check is not None and not check.ok
+        assert check.detail.endswith(
+            "is not a gitbit mirror (not a bare git repository); " "move it away and run again"
+        )
+
     def test_ok_and_failure(self, tmp_path: Path, mocker) -> None:
+        mocker.patch("gitbit.verify.git_ops.check_mirror")  # a plain directory here
         mocker.patch("gitbit.verify.git_ops.fsck_mirror")
         assert fsck_check(str(tmp_path), timeout=10).ok
         from gitbit.exceptions import GitOperationError
@@ -281,6 +289,7 @@ class TestFsckCheck:
         """Review L-a: Ctrl-C during git fsck propagates (the project is unverified)."""
         from gitbit.exceptions import OperationCancelled
 
+        mocker.patch("gitbit.verify.git_ops.check_mirror")  # a plain directory here
         mocker.patch(
             "gitbit.verify.git_ops.fsck_mirror",
             side_effect=OperationCancelled("interrupted (SIGINT): git fsck"),

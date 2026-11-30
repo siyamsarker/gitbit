@@ -584,7 +584,9 @@ class TestTlsVerificationGuard:
             ["config", "--get-urlmatch", "--", "http.followRedirects", self.URL + "/"],
             ["config", "--get-urlmatch", "--", "http", self.URL + "/"],
         ]
-        assert all(c[1]["cwd"] == str(tmp_path) and c[1]["env"] == {"A": "1"} for c in calls)
+        # GIT_DIR pins every query to the repository in cwd (never a parent's).
+        env = {"A": "1", "GIT_DIR": str(tmp_path)}
+        assert all(c[1]["cwd"] == str(tmp_path) and c[1]["env"] == env for c in calls)
         mock_run.reset_mock()
         ensure_tls_verification(self.URL + "//", env={})  # not a push: no pushInsteadOf query
         assert [c[0][0][-1] for c in mock_run.call_args_list] == [
@@ -893,7 +895,8 @@ class TestDeletionGuardRule:
             # '=' up to date, '+' forced, ' ' fast-forward: destination refs that stay.
             ("=\trefs/heads/a:refs/heads/a\t[up to date]\n" * 9, True),  # 10 of 19
             ("=\trefs/heads/a:refs/heads/a\t[up to date]\n" * 10, False),  # 10 of 20
-            ("+\trefs/heads/a:refs/heads/a\tx...y (forced update)\n" * 10, False),
+            # forced updates that share history (merge-base finds a common ancestor)
+            ("+\trefs/heads/a:refs/heads/a\tabc1234...def5678 (forced update)\n" * 10, False),
             (" \trefs/heads/a:refs/heads/a\tx..y\n" * 10, False),
             # New refs ('*') and rejected ones ('!') are not destination refs.
             ("*\trefs/heads/n:refs/heads/n\t[new branch]\n" * 10, True),
@@ -905,7 +908,7 @@ class TestDeletionGuardRule:
 
         preview = self._deleted([f"refs/heads/d{i}" for i in range(10)]) + kept
         mock_run = mocker.patch(
-            "gitbit.git_ops._execute", side_effect=self._git("", "", preview=preview)
+            "gitbit.git_ops._execute", side_effect=self._with_merge_base(preview, True)
         )
         if refused:
             with pytest.raises(DeletionGuardError, match="it would delete (all )?10 of"):
@@ -913,6 +916,121 @@ class TestDeletionGuardRule:
         else:
             push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
             assert "--dry-run" not in mock_run.call_args_list[-1][0][0]
+
+    OLD = "abc1234" + "0" * 33  # the object the abbreviation 'abc1234' names
+
+    def _with_merge_base(
+        self, preview: str, related: bool, objects: tuple[str, ...] = (OLD,)
+    ) -> Callable[..., object]:
+        """The guard's git, plus rev-parse --disambiguate (-> `objects`) and merge-base."""
+        guard = self._git("", "", preview=preview)
+
+        def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+            if cmd[1] == "merge-base":
+                return subprocess.CompletedProcess(cmd, 0 if related else 1, "", "")
+            if cmd[1] == "rev-parse" and cmd[2].startswith("--disambiguate="):
+                return _ok("".join(f"{o}\n" for o in objects))
+            return guard(cmd, **kwargs)
+
+        return run
+
+    FORCED = "+\trefs/heads/main:refs/heads/main\tabc1234...def5678 (forced update)\n"
+
+    def test_unrelated_forced_update_counts_as_a_deletion(self, mocker, tmp_path: Path) -> None:
+        """Audit F2: the old commit shares no history with the new one (merge-base)."""
+        from gitbit.exceptions import DeletionGuardError
+
+        preview = self._deleted(["refs/heads/dev", "refs/tags/v1"]) + self.FORCED
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._with_merge_base(preview, False)
+        )
+        with pytest.raises(DeletionGuardError) as e:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert (
+            "it would delete 2 and replace 1 with unrelated history: all 3 of the "
+            "destination's 3 refs (deleted: refs/heads/dev, refs/tags/v1; replaced: "
+            "refs/heads/main)" in str(e.value)
+        )
+        assert "--allow-deletions" in str(e.value)
+        # Review S1: the abbreviation is resolved as an object only (never as a ref
+        # name), and merge-base gets the full object id.
+        asked = [c for c in mock_run.call_args_list if c[0][0][1] in ("rev-parse", "merge-base")]
+        assert [c[0][0] for c in asked] == [
+            ["git", "rev-parse", "--disambiguate=abc1234"],
+            ["git", "merge-base", "--end-of-options", self.OLD, "refs/heads/main"],
+        ]
+        assert all(c[1]["cwd"] == str(tmp_path) for c in asked)  # in the mirror
+
+    @pytest.mark.parametrize(
+        "summary, objects",
+        [
+            ("abc1234...def5678", ()),  # no such object in the mirror
+            ("abc1234...def5678", (OLD, "abc1234" + "1" * 33)),  # ambiguous
+            ("v1.0...def5678", (OLD,)),  # not an object id at all
+            ("--output=x...def5678", (OLD,)),
+        ],
+    )
+    def test_an_unresolvable_old_commit_counts(
+        self, mocker, tmp_path: Path, summary: str, objects: tuple[str, ...]
+    ) -> None:
+        from gitbit.exceptions import DeletionGuardError
+
+        forced = f"+\trefs/heads/main:refs/heads/main\t{summary} (forced update)\n"
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            side_effect=self._with_merge_base(forced, True, objects),  # merge-base: related
+        )
+        with pytest.raises(DeletionGuardError, match="all 1 of the destination's 1 refs") as e:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert not any(c[0][0][1] == "merge-base" for c in mock_run.call_args_list)
+        assert "missing from the local mirror" in str(e.value)  # review S3
+        assert "unrelated" not in str(e.value)
+
+    def test_deleted_unrelated_and_missing_are_counted_apart(self, mocker, tmp_path: Path) -> None:
+        """Review S3: an old commit that is not in the mirror (a direct push to the
+        destination) is not 'unrelated history'; both count toward the threshold."""
+        from gitbit.exceptions import DeletionGuardError
+
+        preview = (
+            self._deleted(["refs/heads/dev"])
+            + self.FORCED
+            + "+\trefs/heads/x:refs/heads/x\tfff9999...def5678 (forced update)\n"
+        )
+        guard = self._with_merge_base(preview, False)
+
+        def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+            if cmd[1:] == ["rev-parse", "--disambiguate=fff9999"]:
+                return _ok()  # not in the mirror
+            return guard(cmd, **kwargs)
+
+        mocker.patch("gitbit.git_ops._execute", side_effect=run)
+        with pytest.raises(DeletionGuardError) as e:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert (
+            "it would delete 1, replace 1 with unrelated history and overwrite 1 whose "
+            "destination commit is missing from the local mirror (for example after a direct "
+            "push to the destination): all 3 of the destination's 3 refs (deleted: "
+            "refs/heads/dev; replaced: refs/heads/main; overwritten: refs/heads/x)"
+        ) in str(e.value)
+
+    def test_related_forced_update_does_not_count(self, mocker, tmp_path: Path) -> None:
+        preview = self._deleted(["refs/heads/dev"]) + self.FORCED
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute", side_effect=self._with_merge_base(preview, True)
+        )
+        push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert "--dry-run" not in mock_run.call_args_list[-1][0][0]  # pushed
+
+    def test_ancestry_is_checked_only_when_it_could_tip_the_count(
+        self, mocker, tmp_path: Path
+    ) -> None:
+        kept = "=\trefs/heads/a:refs/heads/a\t[up to date]\n" * 3
+        mock_run = mocker.patch(
+            "gitbit.git_ops._execute",
+            side_effect=self._with_merge_base(self.FORCED + kept, False),
+        )
+        push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)  # 1 of 4
+        assert not any(c[0][0][1] == "merge-base" for c in mock_run.call_args_list)
 
     # GitLab's answer for a project that does not exist (push-to-create will make it
     # on the first push) or that the token may not see. HTTPS: verified with real git
@@ -970,7 +1088,9 @@ class TestDeletionGuardRule:
         pushes = [c[0][0] for c in mock_run.call_args_list if c[0][0][1] == "push"]
         assert len(pushes) == 2  # one preview (no retries), then the push itself
         assert "--dry-run" in pushes[0] and "--prune" in pushes[0]
-        assert pushes[1] == ["git", "push", "--", url, "+refs/*:refs/*"] + [
+        # Review S2: and without forcing ('refs/*:refs/*', no leading '+'): a false
+        # not-found must not rewrite existing refs either.
+        assert pushes[1] == ["git", "push", "--", url, "refs/*:refs/*"] + [
             f"^{p}" for p in DEFAULT_EXCLUDED_REFS
         ]
         assert not any(c[0][0][1:3] == ["ls-remote", "--"] for c in mock_run.call_args_list)

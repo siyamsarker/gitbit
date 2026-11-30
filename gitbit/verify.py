@@ -434,12 +434,16 @@ def api_checks(
 def fsck_check(mirror_dir: str, *, timeout: int, label: Optional[str] = None) -> Optional[Check]:
     """Run git fsck on a local mirror if it exists.
 
+    A directory that is not a bare git repository of its own
+    (git_ops.check_mirror) fails the check.
+
     The check is named 'fsck <label>' (default: the directory name).
     """
     if not os.path.isdir(mirror_dir):
         return None
     name = f"fsck {label or os.path.basename(mirror_dir)}"
     try:
+        git_ops.check_mirror(mirror_dir)  # never fsck an enclosing repository
         git_ops.fsck_mirror(mirror_dir, timeout=timeout)
         return Check(name, True, "no corruption")
     except OperationCancelled:

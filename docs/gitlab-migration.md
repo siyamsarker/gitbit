@@ -100,7 +100,7 @@ gitbit migrate -c migrate.json --retry-failed
 
 `migrate` runs `preflight` first and stops if it finds an error. It then asks for confirmation before it changes anything; `--yes` (or `-y`) skips the question, for scripts. `--dry-run` runs the checks and prints what would happen to each project, without exporting or importing anything.
 
-**Command options.** All three commands take `-c FILE`, `--only PATH`, `--exclude PATH` and `--verbose`. `migrate` also takes `--retry-failed`, `--fail-fast`, `--parallel N`, `--dry-run`, `--force-overwrite` and `--yes`. `preflight` also takes `--force-overwrite`, so it can check a run that will use it. `verify` also takes `--report FILE`.
+**Command options.** All three commands take `-c FILE`, `--only PATH`, `--exclude PATH` and `--verbose`. `migrate` also takes `--retry-failed`, `--fail-fast`, `--parallel N` (1 to 8, overrides `parallel`), `--dry-run`, `--force-overwrite` and `--yes`. `preflight` also takes `--force-overwrite`, so it can check a run that will use it. `verify` also takes `--report FILE`.
 
 ## Importing into a project you created first
 
@@ -116,7 +116,7 @@ When Gitbit creates a project itself, it uses the source project's name. If anot
 
 ## Retrying
 
-Gitbit keeps a journal for each project in `<work_dir>/journal/<project>.json`. It records which steps finished, the source snapshot, the export archive, and which destination project Gitbit's import created. A retry uses it to pick up where it is safe:
+`--retry-failed` picks the projects whose last result in `<work_dir>/.gitbit-state.json` is `failed` or `interrupted`. Gitbit also keeps a journal for each project in `<work_dir>/journal/<project>.json`. It records which steps finished, the source snapshot, the export archive, and which destination project Gitbit's import created. A retry uses it to pick up where it is safe:
 
 ```bash
 gitbit migrate -c migrate.json --retry-failed   # all failed and interrupted projects

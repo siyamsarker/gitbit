@@ -53,7 +53,7 @@ Only `make test` and `make check` fail when coverage drops below 100%. Plain `py
 
 Good to know:
 
-- The tests never touch your real `~/.gitbit`. A fixture in `tests/conftest.py` points `HOME`, the state file and the log file at a temporary folder. Keep it that way in new tests.
+- The tests never touch your real `~/.gitbit`. A fixture in `tests/conftest.py` points `HOME` and the log file at a temporary folder; the results file lives in each test's own `mirrors_dir` or `work_dir`. Keep it that way in new tests.
 - `tests/test_git_integration.py` runs real `git` against local repositories. Prefer real-git tests over mocked subprocesses for anything that changes what is fetched or pushed.
 - GitLab API calls are tested with [responses](https://github.com/getsentry/responses), and migration logic with the in-memory fake server in `tests/fake_gitlab.py`.
 - A few tests skip themselves when a tool is missing, for example `openssl`.

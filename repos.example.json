@@ -1,7 +1,7 @@
 {
   "global": {
     "parallel": 4,
-    "timeout": 300,
+    "timeout": 3600,
     "mirrors_dir": "~/.gitbit/mirrors"
   },
   "repos": [

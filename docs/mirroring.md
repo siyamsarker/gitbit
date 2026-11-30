@@ -18,7 +18,7 @@ If the fetch fails, Gitbit does not push that repository. One failed repository 
 
 **The destination becomes an exact copy of the source.** Branches and tags that exist only on the destination are deleted, and rewritten branches are force-updated. If the destination protects a branch against force pushes, a rewritten branch fails that repository. Gitbit never changes branch protection.
 
-**The safety net.** If a fetch or push would delete more than half of a repository's branches, tags and other refs (at least 10 of them, or all of them), Gitbit stops that repository before anything is deleted. This catches a source that was emptied, or replaced by another repository with far fewer branches and tags. It counts deleted refs only, so rewritten history passes like any other change. If the deletions are what you want, run the same command again with `--allow-deletions`. The details and limits are in [Security](security.md#protection-against-mass-deletion).
+**The safety net.** If a fetch or push would delete more than half of a repository's branches, tags and other refs (at least 10 of them, or all of them), Gitbit stops that repository before anything is deleted. This catches a source that was emptied, or replaced by another repository with far fewer branches and tags. Before a push, a branch or tag that would move to unrelated history (no commit in common with what the destination has now) counts as well, so a source that was deleted and created again is stopped too. So does a branch or tag whose current commit on the destination is not in the local mirror, for example after someone pushed to the destination directly. A rebase, or an amended commit that has an earlier commit below it, keeps history in common and goes through as usual. Rewriting a branch's only commit does not. If the changes are what you want, run the same command again with `--allow-deletions`. The details and limits are in [Security](security.md#protection-against-mass-deletion).
 
 ## Commands
 
@@ -43,10 +43,10 @@ Every command has `-h` / `--help`.
 | `--exclude NAME` | Skip this repository. Repeat it for more. |
 | `--retry-failed` | Run only the repositories that failed or were interrupted last time. |
 | `--fail-fast` | Start no new repository after the first failure. |
-| `--parallel N` | How many repositories run at once. Overrides `parallel` in the config (default 4). |
-| `--timeout SECONDS` | Time limit for each git command. Overrides the config. |
-| `--dry-run` | Print each git command instead of running it. Nothing is saved to `state.json`. The safety net does not run, so a dry run cannot warn you about mass deletions. |
-| `--allow-deletions` | Let this run delete branches and tags even when the safety net would stop it. |
+| `--parallel N` | How many repositories run at once, 1 to 32. Overrides `parallel` in the config (default 4). |
+| `--timeout SECONDS` | Time limit for each git command, at least 10. Overrides the config. |
+| `--dry-run` | Print each git command instead of running it. No result is saved. The safety net does not run, so a dry run cannot warn you about mass deletions. |
+| `--allow-deletions` | Let this run delete or overwrite branches and tags even when the safety net would stop it. |
 | `--verbose` | Log more detail, including every git command and retry. |
 
 `--only`, `--exclude` and `--retry-failed` cannot be combined.
@@ -56,11 +56,11 @@ Every command has `-h` / `--help`.
 | Option | What it does |
 | :--- | :--- |
 | `--source URL`, `--dest URL` | Where to copy from and to. Required. |
-| `--name NAME` | Name of the local mirror folder. Default `adhoc`. |
+| `--name NAME` | Name of the local mirror folder, `<mirrors-dir>/<name>`. Default `adhoc`. |
 | `--lfs` | Also copy Git LFS files. |
 | `--mirrors-dir PATH` | Where the local mirror lives. Default `~/.gitbit/mirrors`. |
 | `--git-follow-redirects` | Let git follow HTTP redirects. |
-| `--timeout SECONDS` | Time limit for each git command. Default 300. |
+| `--timeout SECONDS` | Time limit for each git command, at least 10. Default 3600. |
 | `--dry-run`, `--allow-deletions`, `--verbose` | As above. |
 
 **Options for `logs`:**
@@ -69,12 +69,12 @@ Every command has `-h` / `--help`.
 | :--- | :--- |
 | `-n`, `--tail N` | Show the last N entries. Default 100; `0` shows all. |
 | `--level LEVEL` | Show this level and higher: `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
-| `--command NAME` | Only entries from `sync-all`, `import-all`, `export-all`, `sync`, `validate` or `status`. |
+| `--command NAME` | Only entries from `sync-all`, `import-all`, `export-all`, `sync`, `validate`, `status`, `preflight`, `migrate` or `verify`. |
 | `--repo NAME` | Only entries about this repository. |
 | `--since WHEN` | Only entries from `30m`, `2h` or `7d` ago, or from a date such as `2026-05-08` or `2026-05-08T10:30:00`. |
 | `-f`, `--follow` | Keep printing new entries until you press `Ctrl-C`. |
 
-Migration entries are in the log too. Find a project's entries with `--repo group__app`: its `source_path` with `/` replaced by `__`.
+Migration entries are in the log too: use `--command migrate` (or `preflight`, `verify`), and find a project's entries with `--repo group__app`: its `source_path` with `/` replaced by `__`.
 
 ## A typical day
 
@@ -162,12 +162,12 @@ By default everything lives in `~/.gitbit` of the user running Gitbit. Everythin
 
 | Path | What it is |
 | :--- | :--- |
-| `~/.gitbit/state.json` | The last result for each repository and project, written by `sync-all`, `import-all`, `export-all` and `migrate`. Each result is saved as soon as that repository or project finishes, so a crash keeps the finished ones. `status` and `--retry-failed` read it. Each entry's status is `success`, `failed` or `interrupted`. |
-| `~/.gitbit/state.lock` | Lets several runs save to `state.json` at the same time without losing each other's results. |
+| `<mirrors_dir>/.gitbit-state.json` | The last result for each repository, written by `sync-all`, `import-all` and `export-all`. Each result is saved as soon as that repository finishes, so a crash keeps the finished ones. `status` and `--retry-failed` read it. Each entry's status is `success`, `failed` or `interrupted`. Config files with different `mirrors_dir` folders keep separate results, even for repositories with the same name. Config files that share a `mirrors_dir` share its mirrors and its results. |
+| `<work_dir>/.gitbit-state.json` | The same for `migrate`: the last result for each project. `migrate --retry-failed` reads it. |
 | `~/.gitbit/logs/gitbit.log` | The log. It rotates at 5 MB and keeps 5 older files. |
 | `~/.gitbit/mirrors/` | The default `mirrors_dir`: one bare mirror per repository, named after it. A bare mirror is a copy of the full history, without checked-out files. |
 | `~/.gitbit/migration/` | The default `work_dir` for migrations: export archives, reports, journals and mirrors. |
-| `<mirrors_dir>/.gitbit.lock` | The lock that stops two runs from using the same mirrors at once. `migrate` locks `<work_dir>/.gitbit.lock`. |
+| `<mirrors_dir>/.gitbit.lock` | The lock that stops two runs from using the same mirrors (and the same results file) at once. `migrate` locks `<work_dir>/.gitbit.lock`. |
 
 ## Exit codes
 
@@ -175,7 +175,7 @@ By default everything lives in `~/.gitbit` of the user running Gitbit. Everythin
 | :--- | :--- |
 | `0` | Everything worked. |
 | `1` | Something failed: a repository or project, an error in the config file, a pre-flight error, a verification mismatch, or another run holding the lock. Also some command-line problems: a filter that names an unknown repository or combines `--only`, `--exclude` and `--retry-failed`, or a `--since` value that cannot be read. |
-| `2` | The command line was wrong: an unknown option, a missing required option or a bad value. |
+| `2` | The command line was wrong: an unknown option, a missing required option or a bad value, such as `--parallel 0` or a `--timeout` below 10. |
 | `129` | Interrupted by a hangup (SIGHUP), for example a closed terminal or ssh session. |
 | `130` | Interrupted with `Ctrl-C` (SIGINT). |
 | `131` | Interrupted with SIGQUIT. |
@@ -187,7 +187,7 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 
 | Message | What to do |
 | :--- | :--- |
-| `refusing to fetch from ...` or `refusing to push to ...`, `it would delete N of ... refs` | The safety net stopped the repository. Check that the source is the right repository and was not emptied. If the deletions are intended, run the same command again with `--allow-deletions`. |
+| `refusing to fetch from ...` or `refusing to push to ...`, `it would delete N of ... refs`, `replace N with unrelated history` or `overwrite N whose destination commit is missing from the local mirror` | The safety net stopped the repository. Check that the source is the right repository and was not emptied or created again. `overwrite` means the destination has commits Gitbit never fetched, usually from a direct push to the destination: those commits would be lost. If the changes are intended, run the same command again with `--allow-deletions`. |
 | `unknown setting` | A key in the config file is misspelled or no longer exists. The message names its place in the file, such as `repos.0.dest_auht`. |
 | `Environment variable '...' is not set or empty` | Set the token variable named by `token_env` in the shell, env file or service that runs Gitbit. |
 | `Authentication failed` | The token or SSH key is wrong, expired or has no access to that repository. |
@@ -195,17 +195,25 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 | `Remote rejected the push` | The destination refused an update, often a protected branch that does not allow force pushes. |
 | `Remote repository not found` | The URL is wrong, or the token or key cannot see that repository. |
 | `SSL certificate problem` (from git) | The server's certificate is signed by a private CA. Set `ca_bundle` in the `auth` block. |
-| `repository tracks files with Git LFS but lfs=false` | Set `"lfs": true` for that repository and install git-lfs. |
+| `repository tracks files with Git LFS but lfs=false` | Set `"lfs": true` for that repository and install git-lfs. Nothing was pushed: `export-all` stops such a repository too. |
 | `Refusing to use ...: it is group/world-writable` | Others can write to the folder. Run the `chmod go-w` command the message shows, or use a private folder. |
+| `... exists but is not a gitbit mirror (not a bare git repository)` | The repository's folder in `mirrors_dir` holds something else, such as an empty folder or a normal checkout. Move it away, then run again: Gitbit clones a fresh mirror. |
 | `Local mirror not found at ...; run import-all first` | `export-all` has nothing to push yet. Run `import-all` or `sync-all` first. |
 | `Another gitbit run is using ...` | A run with the same mirrors directory is still going. Wait for it to finish. |
 | `Insufficient disk space at ...` | Gitbit needs at least 1 GB free before it clones a new mirror. Free some space or move `mirrors_dir`. |
 | `No space left on device on this machine` | The disk holding the mirrors is full. Free some space, then run `--retry-failed`. |
 
+## Upgrading from 0.5.0
+
+These changes are on the `main` branch, after the 0.5.0 release. They apply when you move from the 0.5.0 release to `main`.
+
+- **Results are now kept per folder.** `sync-all`, `import-all` and `export-all` save their results in `<mirrors_dir>/.gitbit-state.json`, and `migrate` in `<work_dir>/.gitbit-state.json`. The old `~/.gitbit/state.json` is no longer read or moved. So `status` and `--retry-failed` know only the results of runs made after the upgrade. You can delete `~/.gitbit/state.json` and `~/.gitbit/state.lock`.
+- **The default `timeout` is now 3600 seconds** (it was 300), the same as for `migrate`. It applies to `sync-all`, `import-all`, `export-all` and `sync`. A config file that sets `timeout` keeps its own value.
+
 ## Upgrading from 0.3.x
 
 - **Install Python 3.11+ and git 2.31+.** If you run from source, install from `requirements/runtime.txt` as shown in the [README](../README.md#install); the old top-level `requirements.txt` is gone.
-- **Rotate the HTTPS tokens you used with 0.3.x** and delete old log files (`~/.gitbit/logs/gitbit.log*`). 0.3.x put the token in the clone URL, so it could end up in mirror config, logs and `state.json`.
+- **Rotate the HTTPS tokens you used with 0.3.x** and delete old log files (`~/.gitbit/logs/gitbit.log*`). 0.3.x put the token in the clone URL, so it could end up in mirror config, logs and `~/.gitbit/state.json`.
 - **Move tokens out of URLs.** An `https://` URL with a token or user name in it is now a config error. Put the token in an environment variable and set `token_env`. Replace `git://` URLs with `https://` or SSH.
 - **Turn on LFS where you use it.** A repository that tracks LFS files now fails unless it has `"lfs": true` and git-lfs is installed.
 - **Expect forced pushes.** The destination now always matches the source. A protected branch that refuses a forced update is reported as a failure.

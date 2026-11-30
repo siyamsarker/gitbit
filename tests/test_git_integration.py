@@ -19,8 +19,14 @@ import pytest
 
 from gitbit import git_ops
 from gitbit.config import RepoConfig
-from gitbit.exceptions import DeletionGuardError, GitOperationError, UnsafeLfsConfigError
+from gitbit.exceptions import (
+    DeletionGuardError,
+    GitOperationError,
+    UnsafeLfsConfigError,
+    UnsafePathError,
+)
 from gitbit.sync import export_repo, import_repo, sync_repo
+from gitbit.verify import fsck_check
 from tests import servers
 
 _GIT_ENV = {
@@ -34,6 +40,11 @@ _GIT_ENV = {
 }
 
 
+# For tests added with the mirror pinning; skipped where git-lfs is not installed,
+# like the openssl-dependent tests (tests/test_tls_real.py).
+_NEEDS_GIT_LFS = pytest.mark.skipif(not git_ops.lfs_available(), reason="needs git-lfs")
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args], cwd=cwd, env=_GIT_ENV, check=True, capture_output=True, text=True
@@ -41,7 +52,10 @@ def git(cwd: Path, *args: str) -> str:
 
 
 def refs(repo: Path) -> dict[str, str]:
-    return git_ops.local_refs(str(repo))
+    """{refname: object id} of a work tree or a bare repository (git_ops.local_refs
+    reads only a bare mirror: GIT_DIR is the directory itself)."""
+    out = git(repo, "for-each-ref", "--format=%(objectname) %(refname)")
+    return {name: sha for sha, _, name in (line.partition(" ") for line in out.splitlines())}
 
 
 @pytest.fixture()
@@ -192,6 +206,21 @@ class TestLfsDetection:
         assert not result.success
         assert "lfs" in result.message.lower()
 
+    def test_lfs_repo_with_lfs_false_fails_export_too(self, world) -> None:
+        """Audit F3: import-all refused the mirror (exit 1), but export-all then pushed
+        the LFS pointer files without their objects and reported success."""
+        work, dest, mirrors, repo = world
+        (work / ".gitattributes").write_text("*.psd filter=lfs diff=lfs merge=lfs -text\n")
+        git(work, "add", ".")
+        git(work, "commit", "-q", "-m", "lfs")
+        imported = import_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not imported.success
+        result = export_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert result.message == imported.message
+        assert 'set "lfs": true' in result.message
+        assert refs(dest) == {}  # nothing was pushed
+
     def test_grep_error_raises(self, tmp_path: Path, mocker) -> None:
         mocker.patch(
             "gitbit.git_ops._run_command",
@@ -210,6 +239,166 @@ class TestExportGuards:
         result = export_repo(repo, mirrors, timeout=60, dry_run=False)
         assert not result.success
         assert "import-all" in result.message
+
+
+_NOT_A_MIRROR = "exists but is not a gitbit mirror (not a bare git repository)"
+
+
+class TestOnlyTheMirrorIsTouched:
+    """Audit F1: mirrors_dir inside another repository's work tree, and '<mirrors>/<name>'
+    an empty folder. git ran with only cwd=<that folder>, found the enclosing repository,
+    and sync-all rewrote its remote.origin.url, replaced its branches and tags with the
+    source's, pushed them to the destination and reported 'export ok'."""
+
+    @pytest.fixture()
+    def outer(self, world, tmp_path: Path):
+        work, dest, _, repo = world
+        outer = tmp_path / "outer"
+        outer.mkdir()
+        git(outer, "init", "-q", "-b", "main")
+        git(outer, "commit", "-q", "--allow-empty", "-m", "ops")
+        for branch in ("feature", "deploy", "keep1", "keep2"):
+            git(outer, "branch", branch)
+        git(outer, "tag", "ops-v1")
+        # Detached, as in the reproduction: git would otherwise refuse to fetch into
+        # the checked-out branch, and the pruning fetch deleted deploy, keep1, keep2
+        # and ops-v1 (4 of 6 refs: below the deletion guard's threshold).
+        git(outer, "checkout", "-q", "--detach")
+        git(outer, "remote", "add", "origin", "https://ops.example.com/ops.git")
+        mirrors = outer / "mirrors"
+        (mirrors / "proj").mkdir(parents=True)  # not a git repository
+        return outer, refs(outer), str(mirrors), dest, repo
+
+    @staticmethod
+    def _untouched(outer: Path, before: dict[str, str], dest: Path) -> None:
+        assert refs(outer) == before
+        assert git(outer, "config", "remote.origin.url") == "https://ops.example.com/ops.git"
+        assert refs(dest) == {}  # the destination received nothing
+
+    @pytest.mark.parametrize("operation", [sync_repo, import_repo, export_repo])
+    def test_folder_that_is_not_a_mirror_fails_the_repository(self, outer, operation) -> None:
+        outer_dir, before, mirrors, dest, repo = outer
+        result = operation(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert result.message == (
+            f"{Path(mirrors) / 'proj'} {_NOT_A_MIRROR}; move it away and run again"
+        )
+        self._untouched(outer_dir, before, dest)
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda outer, path: None,  # empty folder
+            lambda outer, path: git(path, "init", "-q"),  # a work tree of its own
+            lambda outer, path: (path / "HEAD").write_text("ref: refs/heads/main\n"),
+        ],
+    )
+    def test_only_a_bare_repository_of_its_own_is_a_mirror(self, outer, make) -> None:
+        outer_dir, before, mirrors, dest, _ = outer
+        path = Path(mirrors) / "proj"
+        make(outer_dir, path)
+        with pytest.raises(UnsafePathError, match="is not a gitbit mirror"):
+            git_ops.check_mirror(str(path))
+        self._untouched(outer_dir, before, dest)
+
+    def test_a_gitfile_pointing_elsewhere_is_not_a_mirror(self, outer, tmp_path) -> None:
+        outer_dir, before, mirrors, dest, _ = outer
+        gitfile = Path(mirrors) / "file-mirror"
+        gitfile.write_text(f"gitdir: {outer_dir / '.git'}\n")
+        with pytest.raises(UnsafePathError, match="is not a gitbit mirror"):
+            git_ops.check_mirror(str(gitfile))
+        bare = tmp_path / "elsewhere.git"
+        git(tmp_path, "init", "-q", "--bare", str(bare))
+        gitfile.unlink()
+        gitfile.write_text(f"gitdir: {bare}\n")  # a bare repository, but not this path
+        with pytest.raises(UnsafePathError, match="is not a gitbit mirror"):
+            git_ops.check_mirror(str(gitfile))
+        self._untouched(outer_dir, before, dest)
+
+    def test_a_real_mirror_passes(self, outer) -> None:
+        _, _, mirrors, _, repo = outer
+        (Path(mirrors) / "proj").rmdir()
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        git_ops.check_mirror(str(Path(mirrors) / "proj"))
+
+    @_NEEDS_GIT_LFS
+    def test_every_git_command_is_pinned_to_the_mirror(self, outer, tmp_path) -> None:
+        """Even without check_mirror, no git or git-lfs command reaches the enclosing
+        repository: GIT_DIR is the mirror directory itself."""
+        outer_dir, before, mirrors, dest, repo = outer
+        folder = str(Path(mirrors) / "proj")
+        env = dict(_GIT_ENV)
+        with pytest.raises(GitOperationError, match="not a git repository"):
+            git_ops.fetch_mirror(folder, repo.source, env=env, timeout=60, dry_run=False)
+        with pytest.raises(GitOperationError, match="not a git repository"):
+            git_ops.push_mirror(folder, str(dest), env=env, timeout=60, dry_run=False)
+        with pytest.raises(GitOperationError, match="not a git repository"):
+            git_ops.local_refs(folder)
+        with pytest.raises(GitOperationError, match="not a git repository"):
+            git_ops.uses_lfs(folder)
+        with pytest.raises(GitOperationError, match="not a git repository"):
+            git_ops.fsck_mirror(folder, timeout=60)
+        # git-lfs honours GIT_DIR too: it does not see the enclosing repository.
+        lfs = git_ops._run_command(["git", "lfs", "env"], cwd=folder, env=env, check=False)
+        assert str(outer_dir / ".git") not in lfs.stdout + lfs.stderr
+        with pytest.raises(GitOperationError):
+            git_ops.lfs_push_all(folder, str(dest), env=env, timeout=60, dry_run=False)
+        self._untouched(outer_dir, before, dest)
+
+    @_NEEDS_GIT_LFS
+    def test_git_lfs_works_pinned_to_the_mirror(self, outer, world) -> None:
+        """git-lfs fetch and push honour GIT_DIR: the LFS object lands in the mirror
+        (not the enclosing repository) and reaches the destination."""
+        outer_dir, before, mirrors, dest, _ = outer
+        work = world[0]
+        (Path(mirrors) / "proj").rmdir()
+        git(work, "lfs", "install", "--local")
+        git(work, "lfs", "track", "*.bin")
+        (work / "big.bin").write_text("lfs payload\n")
+        git(work, "add", ".")
+        git(work, "commit", "-q", "-m", "lfs object")
+        oid = git(work, "lfs", "ls-files", "--long").split()[0]
+        # git-lfs pushes to a local destination only through a file:// URL (its
+        # standalone file adapter; a plain path fails, with or without GIT_DIR).
+        lfs_repo = RepoConfig(name="proj", source=str(work), dest=f"file://{dest}", lfs=True)
+        result = sync_repo(lfs_repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert any((Path(mirrors) / "proj" / "lfs" / "objects").rglob(oid))
+        assert any((dest / "lfs" / "objects").rglob(oid))
+        assert not (outer_dir / ".git" / "lfs").exists()
+        assert refs(outer_dir) == before
+
+    @pytest.mark.parametrize(
+        "variable", ["GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]
+    )
+    def test_repository_location_variables_do_not_leak_in(
+        self, world, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+    ) -> None:
+        """Review S4: mirror queries inherited the whole environment. With GIT_WORK_TREE
+        exported, a valid mirror was called "not a gitbit mirror ... move it away"."""
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        mirror = str(Path(mirrors) / "proj")
+        expected = refs(Path(mirror))
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.setenv(variable, str(elsewhere))
+        git_ops.check_mirror(mirror)
+        assert git_ops.local_refs(mirror) == expected
+        assert git_ops.uses_lfs(mirror) is False
+        git_ops.fsck_mirror(mirror, timeout=60)
+        git(work, "branch", "after")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert refs(dest) == _source_refs(work)
+        assert list(elsewhere.iterdir()) == []
+
+    def test_verify_fsck_reports_the_folder(self, outer) -> None:
+        outer_dir, before, mirrors, dest, _ = outer
+        check = fsck_check(str(Path(mirrors) / "proj"), timeout=60)
+        assert check is not None and not check.ok
+        assert _NOT_A_MIRROR in check.detail
+        self._untouched(outer_dir, before, dest)
 
 
 def _delete_all_refs(repo: Path) -> None:
@@ -512,6 +701,43 @@ class TestDeletionGuard:
         assert answered
         assert refs(dest) == before
 
+    def test_a_false_not_found_cannot_rewrite_anything(self, world, monkeypatch) -> None:
+        """Review S2: after a not-found preview the push ran without --prune but still
+        forced ('+refs/*:refs/*'), so a false not-found let an unrelated mirror overwrite
+        an existing destination. That push no longer forces: git rejects the diverged
+        ref, the repository fails, and the destination is unchanged."""
+        from gitbit.exceptions import RemoteRejectedError
+
+        monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        self._recreate(work)  # main: unrelated history
+        mirror = Path(mirrors) / "proj"
+        git_ops.fetch_mirror(
+            str(mirror),
+            str(work),
+            env=dict(_GIT_ENV),
+            timeout=60,
+            dry_run=False,
+            allow_deletions=True,
+        )
+        answered: list[str] = []
+
+        def first_preview_lies(handler: BaseHTTPRequestHandler) -> bool:
+            if "git-receive-pack" in handler.path and not answered:
+                answered.append(handler.path)
+                _send(handler, 404, _GITLAB_404)
+                return True
+            return False
+
+        with servers.serve(_git_http(str(dest.parent), first_preview_lies)) as server:
+            url = f"http://127.0.0.1:{server.server_port}/{dest.name}"
+            with pytest.raises(RemoteRejectedError, match="Remote rejected the push"):
+                git_ops.push_mirror(str(mirror), url, env=dict(_GIT_ENV), timeout=60, dry_run=False)
+        assert answered
+        assert refs(dest) == before
+
     def test_a_false_not_found_over_ssh_cannot_delete_anything(self, world, tmp_path) -> None:
         """Review of 6641fc8: over ssh, git's "Could not read from remote repository."
         follows any ssh failure, so it corroborates nothing."""
@@ -573,6 +799,104 @@ class TestDeletionGuard:
             git(dest, "update-ref", f"refs/merge-requests/{i}/head", sha)
         assert export_repo(repo, mirrors, timeout=60, dry_run=False).success
         assert len([r for r in refs(dest) if r.startswith("refs/merge-requests/")]) == 20
+
+    @staticmethod
+    def _six_refs(work: Path) -> None:
+        """The source of the audit's reproduction: main, dev, feat1, feat2, v1, v2."""
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "base")
+        for branch in ("dev", "feat1", "feat2"):
+            git(work, "branch", branch)
+        git(work, "tag", "v1")
+        git(work, "tag", "v2")
+
+    @staticmethod
+    def _recreate(work: Path) -> None:
+        """The source deleted and created again: one unrelated commit on main."""
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "a new project")
+
+    def test_recreated_source_is_refused_at_the_push(self, world) -> None:
+        """Audit F2: 5 deletions of 6 refs passed (fewer than 10, not all), and the
+        rewrite of main to unrelated history was not counted: the destination kept only
+        main, pointing at unrelated history. Now 5 deleted + 1 replaced = all 6."""
+        work, dest, mirrors, repo = world
+        self._six_refs(work)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        assert len(before) == 6
+        self._recreate(work)
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert result.message.startswith(f"refusing to push to {dest}: it would delete 5 ")
+        assert (
+            "delete 5 and replace 1 with unrelated history: all 6 of the destination's 6 refs "
+            "(deleted: refs/heads/dev, refs/heads/feat1, refs/heads/feat2, refs/tags/v1, "
+            "refs/tags/v2; replaced: refs/heads/main)" in result.message
+        )
+        assert "--allow-deletions" in result.message
+        assert refs(dest) == before  # the destination is untouched
+
+    def test_a_ref_named_like_the_old_commit_cannot_fake_shared_history(self, world) -> None:
+        """Review S1: the preview prints the old commit abbreviated, and git resolves a
+        ref name before a short object id. A tag named like that abbreviation on the
+        recreated source made merge-base compare the new commit with itself."""
+        work, dest, mirrors, repo = world
+        self._six_refs(work)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        short = git(Path(mirrors) / "proj", "rev-parse", "--short", before["refs/heads/main"])
+        self._recreate(work)
+        git(work, "tag", short)  # a ref named like the abbreviation, on the new main
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        assert "replace 1 with unrelated history" in result.message
+        assert refs(dest) == before
+
+    def test_allow_deletions_lets_the_unrelated_rewrite_through(self, world) -> None:
+        work, dest, mirrors, repo = world
+        self._six_refs(work)
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        self._recreate(work)
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False, allow_deletions=True)
+        assert result.success, result.message
+        assert refs(dest) == _source_refs(work)
+
+    def test_a_rebase_force_push_of_a_single_branch_still_mirrors(self, world) -> None:
+        """A forced update that shares history (a rebase, an amend) is not counted,
+        also when it is the only ref of the repository (1 of 1)."""
+        work, dest, mirrors, repo = world
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "base")
+        git(work, "commit", "-q", "--allow-empty", "-m", "work")
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        git(work, "commit", "-q", "--amend", "--allow-empty", "-m", "work, amended")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert refs(dest) == _source_refs(work)
+
+    def test_a_destination_commit_missing_from_the_mirror_counts(self, world) -> None:
+        """The old destination commit is not in the mirror (pushed to the destination
+        directly): its ancestry cannot be checked, so the forced update counts."""
+        work, dest, mirrors, repo = world
+        _delete_all_refs(work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "base")
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        elsewhere = dest.parent / "elsewhere"
+        git(dest.parent, "clone", "-q", "-b", "main", str(dest), str(elsewhere))
+        git(elsewhere, "commit", "-q", "--allow-empty", "-m", "pushed to the destination")
+        git(elsewhere, "push", "-q", "origin", "main")
+        before = refs(dest)
+        result = export_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert not result.success
+        # Review S3: named as what it is, not as unrelated history.
+        assert (
+            "it would overwrite 1 whose destination commit is missing from the local mirror "
+            "(for example after a direct push to the destination): all 1 of the destination's "
+            "1 refs (overwritten: refs/heads/main)" in result.message
+        )
+        assert "unrelated" not in result.message
+        assert refs(dest) == before
 
     def test_dry_run_is_unaffected(self, world) -> None:
         work, dest, mirrors, repo = world

@@ -10,7 +10,7 @@ Config file structure (repos.json):
     {
       "global": {           <- optional; all fields have defaults
         "parallel":    4,
-        "timeout":     300,
+        "timeout":     3600,
         "verbose":     false,
         "mirrors_dir": "~/.gitbit/mirrors"
       },
@@ -77,6 +77,15 @@ from pydantic import (
 from .exceptions import ConfigError
 from .fsutil import resolve_trusted
 from .redact import clean
+
+# Bounds of the numeric settings, shared with the CLI options that override them
+# (cli._parallel_option, _migrate_parallel_option, _timeout_option).
+MAX_PARALLEL = 32  # repos.json "parallel"
+MAX_MIGRATE_PARALLEL = 8  # migrate.json "parallel"
+MIN_TIMEOUT = 10  # "timeout" (seconds), both files
+# Default "timeout" (seconds) of both files and of `gitbit sync`. A timeout is
+# retried once, so a large but healthy clone must fit in it (300 s did not).
+DEFAULT_TIMEOUT = 3600
 
 # GitLab-internal ref namespaces that GitLab (Gitaly) manages itself and rejects
 # on push with "deny updating a hidden ref". They are fetched from the source
@@ -221,7 +230,9 @@ _UNKNOWN_KEY = "unknown setting (check its spelling against the documented keys)
 
 # Repo names become directory names under mirrors_dir. Disallowing path
 # separators and a leading dot rules out traversal ("..", "../x") and hidden
-# directories.
+# directories, so a mirror never collides with gitbit's own entries there
+# ('.partial', '.wikis', '.gitbit.lock', '.gitbit-state.json'). Migration
+# project names (_PROJECT_PATH_RE) cannot start with '.' either.
 _REPO_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 _.@+-]*")  # used with fullmatch()
 
 
@@ -411,7 +422,7 @@ class GlobalConfig(BaseModel):
                      batches but increase memory and network load. Default: 4.
         timeout:     Maximum seconds allowed for any single git operation
                      (clone, fetch, or push). Operations that exceed this are
-                     killed and retried. Constrained to >= 10. Default: 300.
+                     killed and retried once. Constrained to >= 10. Default: 3600.
         verbose:     Has no effect (use the --verbose flag). Still accepted
                      because older documentation listed it, so existing
                      configs keep loading now that unknown keys are refused.
@@ -431,8 +442,8 @@ class GlobalConfig(BaseModel):
 
     model_config = _STRICT_KEYS
 
-    parallel: int = Field(default=4, ge=1, le=32)
-    timeout: int = Field(default=300, ge=10)
+    parallel: int = Field(default=4, ge=1, le=MAX_PARALLEL)
+    timeout: int = Field(default=DEFAULT_TIMEOUT, ge=MIN_TIMEOUT)
     verbose: bool = False
     mirrors_dir: str = Field(default="~/.gitbit/mirrors", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
@@ -1061,8 +1072,8 @@ class MigrationGlobal(BaseModel):
 
     model_config = _STRICT_KEYS
 
-    parallel: int = Field(default=2, ge=1, le=8)
-    timeout: int = Field(default=3600, ge=10)
+    parallel: int = Field(default=2, ge=1, le=MAX_MIGRATE_PARALLEL)
+    timeout: int = Field(default=DEFAULT_TIMEOUT, ge=MIN_TIMEOUT)
     stage_timeout: int = Field(default=6 * 3600, ge=60)
     poll_interval: int = Field(default=10, ge=1)
     api_timeout: int = Field(default=600, ge=10)
