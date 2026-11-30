@@ -361,6 +361,31 @@ class TestOnlyTheMirrorIsTouched:
         assert not (outer_dir / ".git" / "lfs").exists()
         assert refs(outer_dir) == before
 
+    @pytest.mark.parametrize(
+        "variable", ["GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]
+    )
+    def test_repository_location_variables_do_not_leak_in(
+        self, world, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+    ) -> None:
+        """Review S4: mirror queries inherited the whole environment. With GIT_WORK_TREE
+        exported, a valid mirror was called "not a gitbit mirror ... move it away"."""
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        mirror = str(Path(mirrors) / "proj")
+        expected = refs(Path(mirror))
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.setenv(variable, str(elsewhere))
+        git_ops.check_mirror(mirror)
+        assert git_ops.local_refs(mirror) == expected
+        assert git_ops.uses_lfs(mirror) is False
+        git_ops.fsck_mirror(mirror, timeout=60)
+        git(work, "branch", "after")
+        result = sync_repo(repo, mirrors, timeout=60, dry_run=False)
+        assert result.success, result.message
+        assert refs(dest) == _source_refs(work)
+        assert list(elsewhere.iterdir()) == []
+
     def test_verify_fsck_reports_the_folder(self, outer) -> None:
         outer_dir, before, mirrors, dest, _ = outer
         check = fsck_check(str(Path(mirrors) / "proj"), timeout=60)

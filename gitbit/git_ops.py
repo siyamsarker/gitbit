@@ -51,7 +51,9 @@ Security guarantees
       A command run in a repository (_run_command's cwd: a mirror, or a clone's
       staging repository) gets GIT_DIR=<that directory>, so git and git-lfs
       (which honours GIT_DIR too, proven in tests/test_git_integration.py)
-      never search the parent directories for a repository. Without it, a
+      never search the parent directories for a repository; GIT_WORK_TREE,
+      GIT_OBJECT_DIRECTORY, GIT_COMMON_DIR and the other repository-location
+      variables (_REPO_LOCATION_VARS) of the caller's environment are dropped. Without it, a
       '<mirrors>/<name>' that is not a repository (an empty folder) inside
       another repository's work tree made git fetch into, prune and push that
       enclosing repository. check_mirror() also refuses such a directory
@@ -266,6 +268,23 @@ PARTIAL_DIR = ".partial"
 # half of the refs of the side it changes, and at least this many of them (or all
 # of them), is refused unless allow_deletions is set.
 _GUARD_MIN_DELETIONS = 10
+
+# Environment variables that tell git where a repository's parts are, or where to
+# search for one (git(1), "The Git Repository"). Never passed to a command run in a
+# mirror (_run_command with cwd): only GIT_DIR=<the mirror> is.
+_REPO_LOCATION_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    }
+)
 
 # Ref names shown as examples in a DeletionGuardError message.
 _GUARD_EXAMPLES = 5
@@ -624,8 +643,12 @@ def _run_command(
     if cwd is not None:
         # Pin git (and git-lfs) to the repository in cwd: without GIT_DIR, a cwd
         # that is not a repository makes git search the parent directories and act
-        # on whatever repository encloses it (see "Pinned to the mirror").
-        env = {**(os.environ if env is None else env), "GIT_DIR": os.path.abspath(cwd)}
+        # on whatever repository encloses it (see "Pinned to the mirror"). Variables
+        # that would point it at another work tree, object store or common dir are
+        # dropped, whatever the caller's environment holds.
+        base = os.environ if env is None else env
+        env = {key: value for key, value in base.items() if key not in _REPO_LOCATION_VARS}
+        env["GIT_DIR"] = os.path.abspath(cwd)
 
     try:
         result = _execute(
