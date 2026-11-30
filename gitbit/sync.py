@@ -355,6 +355,7 @@ def export_repo(
     allow_deletions: bool = False,
     git_follow_redirects: bool = False,
     stage: str = "Export",
+    lfs_checked: bool = False,
 ) -> RepoResult:
     """Push a local mirror to the destination repository.
 
@@ -385,6 +386,8 @@ def export_repo(
         allow_deletions: Skip the deletion guard (git_ops.push_mirror).
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
         stage:       Names the step in the failure log line ('<stage> failed: ...').
+        lfs_checked: The LFS usage check already ran on this unchanged mirror
+                     (sync_repo, right after import_repo): skip the second git grep.
 
     Returns:
         RepoResult(success=True) on completion.
@@ -408,7 +411,7 @@ def export_repo(
     try:
         if not dry_run:
             git_ops.check_mirror(local_dir)  # never an enclosing repository
-            if not repo.lfs:
+            if not repo.lfs and not lfs_checked:
                 _refuse_untracked_lfs(local_dir)  # as import_repo: never push without them
         dest_env = _git_env(repo, repo.get_dest_auth(), dest_url, git_follow_redirects)
 
@@ -498,6 +501,7 @@ def sync_repo(
         allow_deletions=allow_deletions,
         git_follow_redirects=git_follow_redirects,
         stage=stage_names[1],
+        lfs_checked=True,  # import_repo just checked this mirror
     )
 
 
