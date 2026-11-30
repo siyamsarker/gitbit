@@ -83,7 +83,7 @@ class TestLoadConfig:
         cfg = load_config(str(p))
         # defaults should be applied
         assert cfg.global_config.parallel == 4
-        assert cfg.global_config.timeout == 300
+        assert cfg.global_config.timeout == 3600  # as migrate; 300 killed large clones
 
 
 class TestAuthConfigExpansion:

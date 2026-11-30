@@ -60,7 +60,7 @@ Every command has `-h` / `--help`.
 | `--lfs` | Also copy Git LFS files. |
 | `--mirrors-dir PATH` | Where the local mirror lives. Default `~/.gitbit/mirrors`. |
 | `--git-follow-redirects` | Let git follow HTTP redirects. |
-| `--timeout SECONDS` | Time limit for each git command. Default 300. |
+| `--timeout SECONDS` | Time limit for each git command, at least 10. Default 3600. |
 | `--dry-run`, `--allow-deletions`, `--verbose` | As above. |
 
 **Options for `logs`:**
@@ -206,6 +206,7 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 ## Upgrading from 0.5.0
 
 - **Results are now kept per folder.** `sync-all`, `import-all` and `export-all` save their results in `<mirrors_dir>/.gitbit-state.json`, and `migrate` in `<work_dir>/.gitbit-state.json`. The old `~/.gitbit/state.json` is no longer read or moved. So `status` and `--retry-failed` know only the results of runs made after the upgrade. You can delete `~/.gitbit/state.json` and `~/.gitbit/state.lock`.
+- **The default `timeout` is now 3600 seconds** (it was 300), the same as for `migrate`. It applies to `sync-all`, `import-all`, `export-all` and `sync`. A config file that sets `timeout` keeps its own value.
 
 ## Upgrading from 0.3.x
 

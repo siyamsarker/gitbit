@@ -24,7 +24,7 @@ Ready-to-edit examples are in the repository: [`repos.example.json`](../repos.ex
 {
   "global": {
     "parallel": 4,
-    "timeout": 300,
+    "timeout": 3600,
     "mirrors_dir": "~/.gitbit/mirrors"
   },
   "repos": [
@@ -54,7 +54,7 @@ Ready-to-edit examples are in the repository: [`repos.example.json`](../repos.ex
 | Option | Default | What it does |
 | :--- | :--- | :--- |
 | `parallel` | `4` | How many repositories are processed at once. 1 to 32. |
-| `timeout` | `300` | Time limit in seconds for each git command (clone, fetch, push, LFS transfer). A command that runs longer is stopped. Clone, fetch, push and LFS commands that fail for a temporary reason are tried up to 5 times in all. A timeout is tried again only if it happened on the first try. At least 10. |
+| `timeout` | `3600` | Time limit in seconds for each git command (clone, fetch, push, LFS transfer). A command that runs longer is stopped. Clone, fetch, push and LFS commands that fail for a temporary reason are tried up to 5 times in all. A timeout is tried again only if it happened on the first try. At least 10. |
 | `mirrors_dir` | `~/.gitbit/mirrors` | Where the local mirrors live, one folder per repository, and the results file `.gitbit-state.json` that `status` and `--retry-failed` read. Created owner-only if missing. Outside `~/.gitbit` it must belong to you and must not be writable by others (see [Security](security.md#private-files-and-folders)). |
 | `exclude_refs` | GitLab's internal refs | Refs that are never pushed and never deleted on the destination. The default is `refs/merge-requests/*`, `refs/pipelines/*`, `refs/environments/*`, `refs/keep-around/*` and `refs/tmp/*`, which GitLab manages itself and refuses on push. Each entry must start with `refs/`. Your list replaces the default, so copy the default entries if you still need them. These refs are also left out when Gitbit counts deletions for its [safety net](security.md#protection-against-mass-deletion). |
 | `git_follow_redirects` | `false` | Let git follow HTTP redirects. Off, so a server or proxy cannot quietly send a mirror somewhere else. Turn it on only if your server redirects on purpose (for example `http` to `https`). It does not affect git-lfs. |

@@ -682,7 +682,8 @@ class TestSyncSingle:
         _, kwargs = mock_sync.call_args
         assert kwargs["timeout"] == 600
 
-    def test_default_timeout_is_300(self):
+    def test_default_timeout_is_3600(self):
+        """Audit: 300 s killed large but healthy clones; the default is now migrate's."""
         runner = CliRunner()
         with patch("gitbit.cli.sync_repo", return_value=_ok()) as mock_sync:
             runner.invoke(
@@ -696,7 +697,7 @@ class TestSyncSingle:
                 ],
             )
         _, kwargs = mock_sync.call_args
-        assert kwargs["timeout"] == 300
+        assert kwargs["timeout"] == 3600
 
     def test_dry_run_propagated(self):
         runner = CliRunner()

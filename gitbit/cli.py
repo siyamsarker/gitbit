@@ -90,6 +90,7 @@ from pydantic import ValidationError
 
 from . import __version__, cancel, git_ops
 from .config import (
+    DEFAULT_TIMEOUT,
     MAX_MIGRATE_PARALLEL,
     MAX_PARALLEL,
     MIN_TIMEOUT,
@@ -491,8 +492,8 @@ _timeout_option = click.option(
     default=None,
     type=click.IntRange(min=MIN_TIMEOUT),
     metavar="SECONDS",
-    help=f"Maximum time allowed per git command (at least {MIN_TIMEOUT}). "
-    "Overrides the config value.",
+    help=f"Maximum time allowed per git command (at least {MIN_TIMEOUT}). Overrides the "
+    f"config value; sync uses {DEFAULT_TIMEOUT} unless given.",
 )
 _verbose_option = click.option(
     "--verbose",
@@ -1071,7 +1072,7 @@ def sync_single(
     except GitMirrorError as e:
         _echo(f"Error: {e}", err=True)
         sys.exit(1)
-    secs = timeout or 300
+    secs = timeout or DEFAULT_TIMEOUT
 
     # Build a minimal RepoConfig with no auth block — credentials come from
     # the ambient SSH agent or environment, which git uses by default.

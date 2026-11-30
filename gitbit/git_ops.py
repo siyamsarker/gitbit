@@ -70,7 +70,7 @@ Reliability guarantees
       A timeout is retried once only, and only as the first retry (_should_retry):
       one stalled connection does not fail a run, but a step that simply takes
       longer than `timeout` costs at most 2 x timeout instead of 5 x timeout
-      plus backoff (~26 min with sync's 300 s, ~5 h with migrate's 3600 s).
+      plus backoff (~5 h with the default 3600 s).
 
   Fast-fail for errors that never succeed on retry
       AuthError (bad credentials), RemoteForbiddenError (the server refuses
