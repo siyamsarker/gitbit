@@ -980,9 +980,38 @@ class TestDeletionGuardRule:
             "gitbit.git_ops._execute",
             side_effect=self._with_merge_base(forced, True, objects),  # merge-base: related
         )
-        with pytest.raises(DeletionGuardError, match="all 1 of the destination's 1 refs"):
+        with pytest.raises(DeletionGuardError, match="all 1 of the destination's 1 refs") as e:
             push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
         assert not any(c[0][0][1] == "merge-base" for c in mock_run.call_args_list)
+        assert "missing from the local mirror" in str(e.value)  # review S3
+        assert "unrelated" not in str(e.value)
+
+    def test_deleted_unrelated_and_missing_are_counted_apart(self, mocker, tmp_path: Path) -> None:
+        """Review S3: an old commit that is not in the mirror (a direct push to the
+        destination) is not 'unrelated history'; both count toward the threshold."""
+        from gitbit.exceptions import DeletionGuardError
+
+        preview = (
+            self._deleted(["refs/heads/dev"])
+            + self.FORCED
+            + "+\trefs/heads/x:refs/heads/x\tfff9999...def5678 (forced update)\n"
+        )
+        guard = self._with_merge_base(preview, False)
+
+        def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+            if cmd[1:] == ["rev-parse", "--disambiguate=fff9999"]:
+                return _ok()  # not in the mirror
+            return guard(cmd, **kwargs)
+
+        mocker.patch("gitbit.git_ops._execute", side_effect=run)
+        with pytest.raises(DeletionGuardError) as e:
+            push_mirror(str(tmp_path), SRC, env={}, timeout=60, dry_run=False)
+        assert (
+            "it would delete 1, replace 1 with unrelated history and overwrite 1 whose "
+            "destination commit is missing from the local mirror (for example after a direct "
+            "push to the destination): all 3 of the destination's 3 refs (deleted: "
+            "refs/heads/dev; replaced: refs/heads/main; overwritten: refs/heads/x)"
+        ) in str(e.value)
 
     def test_related_forced_update_does_not_count(self, mocker, tmp_path: Path) -> None:
         preview = self._deleted(["refs/heads/dev"]) + self.FORCED

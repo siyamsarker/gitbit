@@ -857,7 +857,13 @@ class TestDeletionGuard:
         before = refs(dest)
         result = export_repo(repo, mirrors, timeout=60, dry_run=False)
         assert not result.success
-        assert "delete 0 and replace 1 with unrelated history: all 1 of" in result.message
+        # Review S3: named as what it is, not as unrelated history.
+        assert (
+            "it would overwrite 1 whose destination commit is missing from the local mirror "
+            "(for example after a direct push to the destination): all 1 of the destination's "
+            "1 refs (overwritten: refs/heads/main)" in result.message
+        )
+        assert "unrelated" not in result.message
         assert refs(dest) == before
 
     def test_dry_run_is_unaffected(self, world) -> None:

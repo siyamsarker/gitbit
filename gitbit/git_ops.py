@@ -1059,7 +1059,8 @@ def _push_preview(
 
     A forced update ('+', summary '<old>...<new> (forced update)') counts like
     a deletion when the old destination commit shares no history with the new
-    one in the mirror, or is not in the mirror at all (_shares_history): the
+    one in the mirror, or is not in the mirror at all (_history_of; the message
+    names the two apart): the
     old commits would become unreachable, as with a deletion. A forced update
     after a rebase or an amend shares history and does not count. merge-base
     runs only when the forced updates could tip the count.
@@ -1122,51 +1123,60 @@ def _push_preview(
                 forced.append((target, summary.partition("...")[0], source))
         elif flag == "*":
             sends = True
-    replaced: list[str] = []
+    lost: dict[str, list[str]] = {_UNRELATED: [], _MISSING: []}
     # Ancestry is checked only when the forced updates could tip the count.
     if _too_many_deletions(len(doomed) + len(forced), total):
-        replaced = [
-            target for target, old, new in forced if not _shares_history(local_dir, old, new)
-        ]
+        for target, old, new in forced:
+            history = _history_of(local_dir, old, new)
+            if history != _SHARED:
+                lost[history].append(target)
     _refuse_deletions(
         sorted(doomed),
         total,
         action=f"push to {dest_url}",
         side="the destination's",
         why="" if sends else "the local mirror has no refs; ",
-        replaced=sorted(replaced),
+        replaced=sorted(lost[_UNRELATED]),
+        overwritten=sorted(lost[_MISSING]),
     )
     return True
 
 
-def _shares_history(local_dir: str, old: str, new: str) -> bool:
-    """True if the destination's old object `old` (as the push preview prints it,
-    abbreviated) and the local ref `new` have a common ancestor in the mirror
-    (`git merge-base`). False when they share no history, or `old` is not in the
-    mirror (e.g. pushed to the destination directly): nothing then shows that the
-    forced update keeps the old commits reachable.
+# _history_of's answers.
+_SHARED, _UNRELATED, _MISSING = "shared", "unrelated", "missing"
+
+
+def _history_of(local_dir: str, old: str, new: str) -> str:
+    """How the destination's old object `old` (as the push preview prints it,
+    abbreviated) relates to the local ref `new` in the mirror:
+
+      _SHARED     `git merge-base` finds a common ancestor (a rebase, an amend
+                  of a later commit): the forced update does not count.
+      _UNRELATED  no common ancestor (or merge-base fails on that object).
+      _MISSING    `old` is not in the mirror (e.g. pushed to the destination
+                  directly), so nothing shows the update keeps its commits.
 
     `old` is resolved as an object id only: it must be hex, and `git rev-parse
     --disambiguate` must find exactly one object starting with it; merge-base
     then gets that full id. git resolves a ref name before a short object id,
     so a ref (e.g. a tag on the source) named like the abbreviation would
-    otherwise stand in for the old commit. Anything else (not hex, no object,
-    ambiguous) counts as not sharing history.
+    otherwise stand in for the old commit. Not hex, no object or an ambiguous
+    prefix (the mirror cannot tell which commit it is) is _MISSING.
     """
     if not _OBJECT_PREFIX_RE.fullmatch(old):
-        return False
+        return _MISSING
     found = _run_command(
         ["git", "rev-parse", f"--disambiguate={old}"], cwd=local_dir, timeout=60, check=False
     ).stdout.split()
     if len(found) != 1:
-        return False
+        return _MISSING
     result = _run_command(
         ["git", "merge-base", "--end-of-options", found[0], new],
         cwd=local_dir,
         timeout=300,
         check=False,
     )
-    return result.returncode == 0
+    return _SHARED if result.returncode == 0 else _UNRELATED
 
 
 def _ref_matches(name: str, patterns: Sequence[str]) -> bool:
@@ -1252,20 +1262,31 @@ def _refuse_deletions(
     side: str,
     why: str,
     replaced: Sequence[str] = (),
+    overwritten: Sequence[str] = (),
 ) -> None:
-    """Raise DeletionGuardError if deleting `doomed`, together with replacing
-    `replaced` by unrelated history (a push), is too many of `total` refs
-    (_too_many_deletions), naming the counts, a few of the refs and the override."""
-    counted = len(doomed) + len(replaced)
+    """Raise DeletionGuardError if deleting `doomed`, together (a push) with
+    replacing `replaced` by unrelated history and overwriting `overwritten`
+    (old commit not in the mirror), is too many of `total` refs
+    (_too_many_deletions), naming each count, a few of the refs and the override."""
+    counted = len(doomed) + len(replaced) + len(overwritten)
     if not _too_many_deletions(counted, total):
         return
     count = f"all {counted}" if counted == total else str(counted)
-    if replaced:
-        what = (
-            f"delete {len(doomed)} and replace {len(replaced)} with unrelated history: "
-            f"{count} of {side} {total} refs (deleted: {_examples(doomed) or 'none'}; "
-            f"replaced: {_examples(replaced)})"
-        )
+    if replaced or overwritten:
+        parts = [
+            (f"delete {len(doomed)}", "deleted", doomed),
+            (f"replace {len(replaced)} with unrelated history", "replaced", replaced),
+            (
+                f"overwrite {len(overwritten)} whose destination commit is missing from the "
+                "local mirror (for example after a direct push to the destination)",
+                "overwritten",
+                overwritten,
+            ),
+        ]
+        clauses = [clause for clause, _, names in parts if names]
+        groups = "; ".join(f"{label}: {_examples(names)}" for _, label, names in parts if names)
+        listed = ", ".join(clauses[:-1]) + " and " + clauses[-1] if len(clauses) > 1 else clauses[0]
+        what = f"{listed}: {count} of {side} {total} refs ({groups})"
     else:
         what = f"delete {count} of {side} {total} refs ({_examples(doomed)})"
     raise DeletionGuardError(

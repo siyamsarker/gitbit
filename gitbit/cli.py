@@ -547,8 +547,8 @@ _allow_deletions_option = click.option(
     default=False,
     help=(
         "Let this run delete refs even when a fetch or push would delete more than half "
-        "of a repository's refs (at least 10, or all of them; a push also counts refs it "
-        "would move to unrelated history). Without it such a step is refused: an emptied, "
+        "of a repository's refs (at least 10, or all of them; a push also counts forced "
+        "updates that keep no old commit). Without it such a step is refused: an emptied, "
         "wrong or recreated repository would wipe the mirror and then the destination."
     ),
 )
