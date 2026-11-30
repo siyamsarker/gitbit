@@ -1019,7 +1019,7 @@ def export_all(
     default="adhoc",
     show_default=True,
     metavar="NAME",
-    help="Label used for the local mirror directory (<name>.git).",
+    help="Name of the local mirror folder, <mirrors-dir>/<name>; also labels the log lines.",
 )
 @click.option(
     "--lfs",

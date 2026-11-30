@@ -682,6 +682,13 @@ class TestSyncSingle:
         _, kwargs = mock_sync.call_args
         assert kwargs["timeout"] == 600
 
+    def test_name_help_shows_the_real_mirror_folder(self):
+        """Audit: the help said '<name>.git'; the mirror is '<mirrors_dir>/<name>'."""
+        result = CliRunner().invoke(main, ["sync", "--help"])
+        assert result.exit_code == 0
+        assert "<name>.git" not in result.output
+        assert "<mirrors-dir>/<name>" in " ".join(result.output.split())
+
     def test_default_timeout_is_3600(self):
         """Audit: 300 s killed large but healthy clones; the default is now migrate's."""
         runner = CliRunner()

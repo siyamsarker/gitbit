@@ -56,7 +56,7 @@ Every command has `-h` / `--help`.
 | Option | What it does |
 | :--- | :--- |
 | `--source URL`, `--dest URL` | Where to copy from and to. Required. |
-| `--name NAME` | Name of the local mirror folder. Default `adhoc`. |
+| `--name NAME` | Name of the local mirror folder, `<mirrors-dir>/<name>`. Default `adhoc`. |
 | `--lfs` | Also copy Git LFS files. |
 | `--mirrors-dir PATH` | Where the local mirror lives. Default `~/.gitbit/mirrors`. |
 | `--git-follow-redirects` | Let git follow HTTP redirects. |
