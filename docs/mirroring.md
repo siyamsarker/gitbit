@@ -69,12 +69,12 @@ Every command has `-h` / `--help`.
 | :--- | :--- |
 | `-n`, `--tail N` | Show the last N entries. Default 100; `0` shows all. |
 | `--level LEVEL` | Show this level and higher: `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
-| `--command NAME` | Only entries from `sync-all`, `import-all`, `export-all`, `sync`, `validate` or `status`. |
+| `--command NAME` | Only entries from `sync-all`, `import-all`, `export-all`, `sync`, `validate`, `status`, `preflight`, `migrate` or `verify`. |
 | `--repo NAME` | Only entries about this repository. |
 | `--since WHEN` | Only entries from `30m`, `2h` or `7d` ago, or from a date such as `2026-05-08` or `2026-05-08T10:30:00`. |
 | `-f`, `--follow` | Keep printing new entries until you press `Ctrl-C`. |
 
-Migration entries are in the log too. Find a project's entries with `--repo group__app`: its `source_path` with `/` replaced by `__`.
+Migration entries are in the log too: use `--command migrate` (or `preflight`, `verify`), and find a project's entries with `--repo group__app`: its `source_path` with `/` replaced by `__`.
 
 ## A typical day
 

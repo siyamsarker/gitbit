@@ -1630,8 +1630,19 @@ def _matches_filters(
 @click.option(
     "--command",
     "cmd_filter",
+    # Every command that writes log lines, under the name it logs with (_setup_logging).
     type=click.Choice(
-        ["sync-all", "import-all", "export-all", "sync", "validate", "status"],
+        [
+            "sync-all",
+            "import-all",
+            "export-all",
+            "sync",
+            "validate",
+            "status",
+            "preflight",
+            "migrate",
+            "verify",
+        ],
         case_sensitive=False,
     ),
     default=None,
@@ -1673,7 +1684,7 @@ def logs_cmd(
 
     \b
     Reads ~/.gitbit/logs/gitbit.log and all rotated backups.
-    Every sync, validate, and status run is recorded there automatically.
+    Every command except logs itself records its runs there automatically.
 
     \b
     Examples:

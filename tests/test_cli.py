@@ -1577,6 +1577,27 @@ class TestLogsCmd:
 
     _ENTRIES = [f"2026-05-08T10:30:0{i} INFO     sync-all     [RepoA] msg{i}" for i in range(5)]
 
+    @pytest.mark.parametrize("command", ["preflight", "migrate", "verify"])
+    def test_migration_commands_can_be_filtered(self, command):
+        """Audit: --command offered only the mirroring commands, so the log lines of
+        preflight, migrate and verify could not be selected (exit 2)."""
+        lines = [
+            f"2026-05-08T10:30:00 INFO     {name}  [g__app] from {name}"
+            for name in ("sync-all", "preflight", "migrate", "verify")
+        ]
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=lines),
+        ):
+            result = CliRunner().invoke(main, ["logs", "--command", command])
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == [line for line in lines if f"from {command}" in line]
+
+    def test_every_command_that_logs_can_be_filtered(self):
+        """Each command logs under its own name (_setup_logging); logs only reads."""
+        option = next(p for p in main.commands["logs"].params if p.name == "cmd_filter")
+        assert set(option.type.choices) == set(main.commands) - {"logs"}
+
     def test_no_log_files_prints_message(self):
         runner = CliRunner()
         with patch("gitbit.cli._log_files", return_value=[]):
