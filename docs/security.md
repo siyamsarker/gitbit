@@ -2,7 +2,7 @@
 
 This page explains, in plain words, how Gitbit protects your tokens and your data, and where its protection stops.
 
-[README](../README.md) | [Migration](gitlab-migration.md) | [Configuration](configuration.md) | [Security](security.md) | [Contributing](../CONTRIBUTING.md)
+**Audience:** Operators and security reviewers · **Back to:** [README](../README.md) · [All guides](../README.md#documentation)
 
 ---
 
@@ -52,7 +52,7 @@ Text that comes from GitLab or from git (error messages, `remote:` lines, issue 
 
 ## Protection against mass deletion
 
-Mirroring makes the destination match the source, deletions included. That is what you want, until a source is emptied by mistake, recreated, or the config points at the wrong repository. Then one run could delete every branch and tag on the destination, and in your local mirror too. Gitbit has a safety net for that:
+Mirroring makes the destination match the source, deletions included. That is what you want, until a source is emptied by mistake, replaced by another repository, or the config points at the wrong one. Then one run could delete every branch and tag on the destination, and in your local mirror too. Gitbit has a safety net for that:
 
 - Before each fetch, Gitbit lists the source's refs and compares them with the local mirror. Before each push, it does a trial run of the push and counts what it would delete on the destination.
 - The repository is stopped when a step would delete more than half of the refs, and that is at least 10 of them or all of them. Ordinary clean-ups, such as deleting a few merged branches, go through.
@@ -76,6 +76,7 @@ The files in `requirements/` pin every dependency to an exact version with its S
 
 ## Known limitations
 
+- **The safety net counts deleted refs, not lost commits.** A force-pushed branch, or a source recreated with mostly the same branch and tag names, is mirrored like any other change, and the old commits are then no longer reachable on the destination. In a repository with fewer than 10 refs, only the deletion of all of them stops the run.
 - **Folder checks happen when Gitbit opens a folder.** Gitbit cannot stop the folder's owner (you, or root) from changing permissions later.
 - **LFS over SSH:** for an SSH remote, the LFS server's HTTPS address is only known at run time. Gitbit forces certificate checks in general, but a host-specific `http.<that host>.sslVerify=false` in your own git config would still apply to it.
 - **git-lfs has its own HTTP client.** `git_follow_redirects` controls git only.
@@ -90,4 +91,4 @@ Please do not open a public issue. See [Contributing](../CONTRIBUTING.md#reporti
 
 ---
 
-[Back to README](../README.md) | Gitbit is MIT licensed
+[Back to the README](../README.md) · [All guides](../README.md#documentation) · Found a mistake? [Open an issue](https://github.com/siyamsarker/gitbit/issues)

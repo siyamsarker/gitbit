@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="Gitbit logo">
+  <rect width="120" height="120" rx="26" fill="#0f766e"/>
+  <path d="M34 34v52M34 52c0 14 20 14 20 28" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/>
+  <path d="M86 34v52M86 52c0 14-20 14-20 28" fill="none" stroke="#99f6e4" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="34" cy="34" r="8" fill="#ffffff"/>
+  <circle cx="34" cy="86" r="8" fill="#ffffff"/>
+  <circle cx="86" cy="34" r="8" fill="#99f6e4"/>
+  <circle cx="86" cy="86" r="8" fill="#99f6e4"/>
+  <circle cx="54" cy="80" r="5" fill="#ffffff"/>
+  <circle cx="66" cy="80" r="5" fill="#99f6e4"/>
+  <path d="M51 22h18M63 16l6 6-6 6" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -2,7 +2,7 @@
 
 This page takes you step by step through moving projects from one self-hosted GitLab server to another with Gitbit.
 
-[README](../README.md) | [Migration](gitlab-migration.md) | [Configuration](configuration.md) | [Security](security.md) | [Contributing](../CONTRIBUTING.md)
+**Audience:** GitLab administrators · **Back to:** [README](../README.md) · [All guides](../README.md#documentation)
 
 ---
 
@@ -21,7 +21,7 @@ For each project, `migrate` runs these steps and stops at the first failure:
 3. **Overwrite guard.** A project already at the destination path is replaced only if it is empty, or if it is Gitbit's own unfinished import. Anything else needs [`--force-overwrite`](#replacing-a-project-that-has-data---force-overwrite).
 4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (kept as a backup), checks that the file is intact and that its branches and tags match the snapshot.
 5. **Import.** Gitbit uploads the archive to the destination and waits. If GitLab reports any part it could not import, the project fails.
-6. **Git sync.** Gitbit mirrors the repository and the wiki straight from source to destination with git, LFS files first. If the source did not change, this changes nothing; it is a safety net.
+6. **Git sync.** Gitbit mirrors the repository and the wiki from source to destination with git, through a local mirror on the Gitbit machine, LFS files first. If the source did not change, this changes nothing; it is a safety net.
 7. **Verify.** The same checks as `gitbit verify`. The report is saved as `<work_dir>/reports/<project>.json`.
 8. **Freeze check.** Gitbit takes the snapshot again. If anything changed on the source during the migration, the project fails, because the copy may be out of date.
 
@@ -205,4 +205,4 @@ Not tested: export downloads redirected to object storage, the destination's max
 
 ---
 
-[Back to README](../README.md) | Gitbit is MIT licensed
+[Back to the README](../README.md) · [All guides](../README.md#documentation) · Found a mistake? [Open an issue](https://github.com/siyamsarker/gitbit/issues)

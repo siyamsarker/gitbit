@@ -2,7 +2,7 @@
 
 This page lists every option in Gitbit's two config files: `repos.json` for mirroring and `migrate.json` for GitLab migration.
 
-[README](../README.md) | [Migration](gitlab-migration.md) | [Configuration](configuration.md) | [Security](security.md) | [Contributing](../CONTRIBUTING.md)
+**Audience:** Everyone who writes a config file · **Back to:** [README](../README.md) · [All guides](../README.md#documentation)
 
 ---
 
@@ -223,4 +223,4 @@ Paths have at least two parts (`group/project`) and use letters, digits and `_ .
 
 ---
 
-[Back to README](../README.md) | Gitbit is MIT licensed
+[Back to the README](../README.md) · [All guides](../README.md#documentation) · Found a mistake? [Open an issue](https://github.com/siyamsarker/gitbit/issues)

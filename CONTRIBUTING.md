@@ -2,7 +2,7 @@
 
 This page shows you how to set up Gitbit for development, run its checks, and send a change.
 
-[README](README.md) | [Migration](docs/gitlab-migration.md) | [Configuration](docs/configuration.md) | [Security](docs/security.md) | [Contributing](CONTRIBUTING.md)
+**Audience:** Developers · **Back to:** [README](README.md) · [All guides](README.md#documentation)
 
 ---
 
@@ -98,4 +98,4 @@ Please **do not** report security problems in a public issue. Use the "Report a 
 
 ---
 
-[Back to README](README.md) | Gitbit is MIT licensed
+[Back to the README](README.md) · [All guides](README.md#documentation) · Found a mistake? [Open an issue](https://github.com/siyamsarker/gitbit/issues)
