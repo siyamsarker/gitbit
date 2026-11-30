@@ -205,6 +205,8 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 
 ## Upgrading from 0.5.0
 
+These changes are on the `main` branch, after the 0.5.0 release. They apply when you move from the 0.5.0 release to `main`.
+
 - **Results are now kept per folder.** `sync-all`, `import-all` and `export-all` save their results in `<mirrors_dir>/.gitbit-state.json`, and `migrate` in `<work_dir>/.gitbit-state.json`. The old `~/.gitbit/state.json` is no longer read or moved. So `status` and `--retry-failed` know only the results of runs made after the upgrade. You can delete `~/.gitbit/state.json` and `~/.gitbit/state.lock`.
 - **The default `timeout` is now 3600 seconds** (it was 300), the same as for `migrate`. It applies to `sync-all`, `import-all`, `export-all` and `sync`. A config file that sets `timeout` keeps its own value.
 

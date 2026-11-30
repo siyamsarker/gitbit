@@ -8,9 +8,9 @@ sync/import/export operation. There is one per data directory
     <mirrors_dir>/.gitbit-state.json   sync-all, import-all, export-all
     <work_dir>/.gitbit-state.json      migrate
 
-so two configs with a repository of the same name never mix their results
-(gitbit <= 0.5.0 kept one ~/.gitbit/state.json for every config and command;
-it is no longer read). Repository and project names cannot start with '.'
+so two configs with a repository of the same name never mix their results.
+Earlier releases (0.5.0 and before) kept one ~/.gitbit/state.json for every
+config and command; it is no longer read. Repository and project names cannot start with '.'
 (config.py), so the file never collides with a mirror.
 
 It is read before each batch command to support --retry-failed (which re-runs
