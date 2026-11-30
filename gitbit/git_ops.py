@@ -120,9 +120,10 @@ Reliability guarantees
       itself (the write channel, as the push) answers that the repository does
       not exist - also GitLab's "could not be found or you don't have
       permission" (_gitlab_not_found), e.g. for a project push-to-create will
-      make - the push runs WITHOUT --prune: a repository that does not exist
-      has nothing to prune, and a false not-found (spoofed, transient) can
-      then delete nothing; the next run is guarded again. The step is refused
+      make - the push runs WITHOUT --prune and WITHOUT forcing ('refs/*:refs/*'):
+      a repository that does not exist has nothing to prune or rewrite, and a
+      false not-found (spoofed, transient) can then delete or rewrite nothing
+      (git rejects a diverged ref); the next run is guarded again. The step is refused
       (DeletionGuardError, not retried) when it would delete (push: or replace
       with unrelated history) more than half of that side's refs AND at least
       _GUARD_MIN_DELETIONS (10) of them or all of them - an emptied source (no
@@ -1006,16 +1007,19 @@ def push_mirror(
         RemoteRejectedError: If the remote refuses refs (e.g. protected branch).
         GitOperationError:   If git push fails after all retry attempts.
     """
-    prune = True
+    guarded = True
     if not dry_run:
         ensure_tls_verification(dest_url, env=env, cwd=local_dir, push=True)
         if not allow_deletions:
-            prune = _push_preview(
+            guarded = _push_preview(
                 local_dir, dest_url, env=env, timeout=timeout, exclude_refs=exclude_refs
             )
-    # Retried as every push (5 attempts), also the one without --prune (as in 0.5.0).
+    # Retried as every push (5 attempts), also the one after a not-found preview.
+    # That one neither prunes nor forces: a new repository needs neither, and a
+    # false not-found can then delete or rewrite nothing (git rejects a diverged
+    # ref: RemoteRejectedError).
     _retryable_run(
-        _push_command(dest_url, exclude_refs, *(("--prune",) if prune else ())),
+        _push_command(dest_url, exclude_refs, *(("--prune",) if guarded else ()), force=guarded),
         cwd=local_dir,
         env=env,
         timeout=timeout,
@@ -1023,9 +1027,13 @@ def push_mirror(
     )
 
 
-def _push_command(dest_url: str, exclude_refs: Sequence[str], *options: str) -> list[str]:
-    """The mirror push; `options` (--dry-run, --porcelain, --prune) go before '--'."""
-    return ["git", "push", *options, "--", dest_url, MIRROR_REFSPEC] + [
+def _push_command(
+    dest_url: str, exclude_refs: Sequence[str], *options: str, force: bool = True
+) -> list[str]:
+    """The mirror push; `options` (--dry-run, --porcelain, --prune) go before '--'.
+    force=False pushes 'refs/*:refs/*' (no '+'): only new refs and fast-forwards."""
+    refspec = MIRROR_REFSPEC if force else MIRROR_REFSPEC.lstrip("+")
+    return ["git", "push", *options, "--", dest_url, refspec] + [
         f"^{pattern}" for pattern in exclude_refs
     ]
 
@@ -1040,7 +1048,7 @@ def _push_preview(
 ) -> bool:
     """Deletion guard of a push: preview it with --dry-run --porcelain and refuse
     when it would delete, or replace with unrelated history, too many of the
-    destination's refs. Returns whether the push may prune (False: the
+    destination's refs. Returns whether the push may prune and force (False: the
     destination answered not-found, see below).
 
     Porcelain lines are '<flag>\\t<from>:<to>\\t<summary>'. '-' is a deletion;
@@ -1058,11 +1066,12 @@ def _push_preview(
 
     If the preview fails because the repository does not exist (RemoteNotFoundError,
     or GitLab's ambiguous not-found answer: _gitlab_not_found), False is
-    returned at once (not retried) and the push runs without --prune: GitLab's
-    push-to-create makes the project with every ref (or the push fails exactly
-    as in 0.5.0). Such an answer cannot be fully trusted - a server can make
-    git print any line, a 404 can be transient - so it may never lead to a
-    deletion: without --prune the push only adds and updates refs. Should the
+    returned at once (not retried) and the push runs without --prune and
+    without forcing: GitLab's push-to-create makes the project with every ref
+    (or the push fails exactly as in 0.5.0). Such an answer cannot be fully
+    trusted - a server can make git print any line, a 404 can be transient - so
+    it may never lead to a deletion or a rewrite: that push only adds refs and
+    fast-forwards them, and git rejects a diverged ref. Should the
     preview's own advertisement already create the project, the preview lists
     no destination refs: nothing to delete. Any other failure is raised.
 
@@ -1087,8 +1096,9 @@ def _push_preview(
     out = _with_retry(preview)
     if out is None:
         logger.warning(
-            "%s answered that the repository does not exist; pushing without --prune "
-            "(nothing can be deleted; a later run prunes, guarded)",
+            "%s answered that the repository does not exist; pushing without --prune and "
+            "without forcing (nothing can be deleted or rewritten; a later run mirrors fully, "
+            "guarded)",
             clean(dest_url),
         )
         return False
@@ -1198,7 +1208,7 @@ def _gitlab_not_found(stderr_lower: str) -> bool:
     body: 'remote: <text>'; gitlab-shell over ssh: '[remote: ]ERROR: <text>').
 
     It only decides between a guarded pruning push and a push without --prune
-    (_push_preview), so it needs no corroboration from git's own lines - which
+    and without forcing (_push_preview), so it needs no corroboration from git's own lines - which
     a server can fake anyway (after a CR in an http body; over ssh "Could not
     read from remote repository." follows any failure). A linear scan.
     """

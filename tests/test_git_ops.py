@@ -1059,7 +1059,9 @@ class TestDeletionGuardRule:
         pushes = [c[0][0] for c in mock_run.call_args_list if c[0][0][1] == "push"]
         assert len(pushes) == 2  # one preview (no retries), then the push itself
         assert "--dry-run" in pushes[0] and "--prune" in pushes[0]
-        assert pushes[1] == ["git", "push", "--", url, "+refs/*:refs/*"] + [
+        # Review S2: and without forcing ('refs/*:refs/*', no leading '+'): a false
+        # not-found must not rewrite existing refs either.
+        assert pushes[1] == ["git", "push", "--", url, "refs/*:refs/*"] + [
             f"^{p}" for p in DEFAULT_EXCLUDED_REFS
         ]
         assert not any(c[0][0][1:3] == ["ls-remote", "--"] for c in mock_run.call_args_list)

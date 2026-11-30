@@ -669,6 +669,43 @@ class TestDeletionGuard:
         assert answered
         assert refs(dest) == before
 
+    def test_a_false_not_found_cannot_rewrite_anything(self, world, monkeypatch) -> None:
+        """Review S2: after a not-found preview the push ran without --prune but still
+        forced ('+refs/*:refs/*'), so a false not-found let an unrelated mirror overwrite
+        an existing destination. That push no longer forces: git rejects the diverged
+        ref, the repository fails, and the destination is unchanged."""
+        from gitbit.exceptions import RemoteRejectedError
+
+        monkeypatch.setattr(git_ops, "ensure_tls_verification", lambda *a, **k: None)
+        work, dest, mirrors, repo = world
+        assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
+        before = refs(dest)
+        self._recreate(work)  # main: unrelated history
+        mirror = Path(mirrors) / "proj"
+        git_ops.fetch_mirror(
+            str(mirror),
+            str(work),
+            env=dict(_GIT_ENV),
+            timeout=60,
+            dry_run=False,
+            allow_deletions=True,
+        )
+        answered: list[str] = []
+
+        def first_preview_lies(handler: BaseHTTPRequestHandler) -> bool:
+            if "git-receive-pack" in handler.path and not answered:
+                answered.append(handler.path)
+                _send(handler, 404, _GITLAB_404)
+                return True
+            return False
+
+        with servers.serve(_git_http(str(dest.parent), first_preview_lies)) as server:
+            url = f"http://127.0.0.1:{server.server_port}/{dest.name}"
+            with pytest.raises(RemoteRejectedError, match="Remote rejected the push"):
+                git_ops.push_mirror(str(mirror), url, env=dict(_GIT_ENV), timeout=60, dry_run=False)
+        assert answered
+        assert refs(dest) == before
+
     def test_a_false_not_found_over_ssh_cannot_delete_anything(self, world, tmp_path) -> None:
         """Review of 6641fc8: over ssh, git's "Could not read from remote repository."
         follows any ssh failure, so it corroborates nothing."""

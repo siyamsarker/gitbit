@@ -62,7 +62,7 @@ Mirroring makes the destination match the source, deletions included. That is wh
 - Refs in `exclude_refs` are not counted, and neither are refs the destination hides from pushes (such as pull request refs on GitHub, Gitea or Bitbucket).
 - When it stops a repository, the step that would delete does not run. A stopped fetch leaves the mirror as it was, and a stopped push leaves the destination's refs as they were. With `lfs` on, LFS files may already have been uploaded before the push check; that only adds files. The message names the URL, how many refs would be deleted and how many replaced by unrelated history, and a few example refs. The repository is marked `failed`, and Gitbit does not try it again in that run.
 - If the changes are what you want, run the same command again with `--allow-deletions`. It counts for that run only, so after `import-all --allow-deletions` the next `export-all` needs it too. In a repository with a single branch and no tags, renaming that branch also needs it.
-- If the destination answers that the repository does not exist (for example a GitLab project that the first push will create), Gitbit pushes without deleting anything and logs a warning. The next run is checked as usual.
+- If the destination answers that the repository does not exist (for example a GitLab project that the first push will create), Gitbit pushes without deleting or overwriting anything and logs a warning. If the repository does exist after all and its branches have moved apart, that push is rejected and the repository fails, unchanged. The next run is checked as usual.
 - A first clone and `--dry-run` are not checked. `migrate` does not use this check; it has its own.
 
 ## Retries and timeouts
