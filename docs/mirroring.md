@@ -43,8 +43,8 @@ Every command has `-h` / `--help`.
 | `--exclude NAME` | Skip this repository. Repeat it for more. |
 | `--retry-failed` | Run only the repositories that failed or were interrupted last time. |
 | `--fail-fast` | Start no new repository after the first failure. |
-| `--parallel N` | How many repositories run at once. Overrides `parallel` in the config (default 4). |
-| `--timeout SECONDS` | Time limit for each git command. Overrides the config. |
+| `--parallel N` | How many repositories run at once, 1 to 32. Overrides `parallel` in the config (default 4). |
+| `--timeout SECONDS` | Time limit for each git command, at least 10. Overrides the config. |
 | `--dry-run` | Print each git command instead of running it. No result is saved. The safety net does not run, so a dry run cannot warn you about mass deletions. |
 | `--allow-deletions` | Let this run delete branches and tags, or move them to unrelated history, even when the safety net would stop it. |
 | `--verbose` | Log more detail, including every git command and retry. |
@@ -175,7 +175,7 @@ By default everything lives in `~/.gitbit` of the user running Gitbit. Everythin
 | :--- | :--- |
 | `0` | Everything worked. |
 | `1` | Something failed: a repository or project, an error in the config file, a pre-flight error, a verification mismatch, or another run holding the lock. Also some command-line problems: a filter that names an unknown repository or combines `--only`, `--exclude` and `--retry-failed`, or a `--since` value that cannot be read. |
-| `2` | The command line was wrong: an unknown option, a missing required option or a bad value. |
+| `2` | The command line was wrong: an unknown option, a missing required option or a bad value, such as `--parallel 0` or a `--timeout` below 10. |
 | `129` | Interrupted by a hangup (SIGHUP), for example a closed terminal or ssh session. |
 | `130` | Interrupted with `Ctrl-C` (SIGINT). |
 | `131` | Interrupted with SIGQUIT. |

@@ -100,7 +100,7 @@ gitbit migrate -c migrate.json --retry-failed
 
 `migrate` runs `preflight` first and stops if it finds an error. It then asks for confirmation before it changes anything; `--yes` (or `-y`) skips the question, for scripts. `--dry-run` runs the checks and prints what would happen to each project, without exporting or importing anything.
 
-**Command options.** All three commands take `-c FILE`, `--only PATH`, `--exclude PATH` and `--verbose`. `migrate` also takes `--retry-failed`, `--fail-fast`, `--parallel N`, `--dry-run`, `--force-overwrite` and `--yes`. `preflight` also takes `--force-overwrite`, so it can check a run that will use it. `verify` also takes `--report FILE`.
+**Command options.** All three commands take `-c FILE`, `--only PATH`, `--exclude PATH` and `--verbose`. `migrate` also takes `--retry-failed`, `--fail-fast`, `--parallel N` (1 to 8, overrides `parallel`), `--dry-run`, `--force-overwrite` and `--yes`. `preflight` also takes `--force-overwrite`, so it can check a run that will use it. `verify` also takes `--report FILE`.
 
 ## Importing into a project you created first
 

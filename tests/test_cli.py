@@ -1720,6 +1720,40 @@ class TestLogsCmd:
 
 
 class TestBatchGuards:
+    @pytest.mark.parametrize(
+        "args",
+        [
+            # Audit: plain ints. --parallel -1 crashed with a ValueError traceback, and
+            # migrate --parallel 50 bypassed its limit of 8 (config: 1-32, 1-8, >= 10).
+            ["sync-all", "--parallel", "-1"],
+            ["sync-all", "--parallel", "0"],
+            ["import-all", "--parallel", "33"],
+            ["export-all", "--timeout", "9"],
+            ["migrate", "--parallel", "9"],
+            ["migrate", "--parallel", "50"],
+            ["sync", "--source", "a", "--dest", "b", "--timeout", "-5"],
+        ],
+    )
+    def test_out_of_range_numbers_are_usage_errors(self, tmp_path, args):
+        config = ["-c", _make_config_file(tmp_path)] if args[0] != "sync" else []
+        with patch("gitbit.cli.run_parallel") as run, patch("gitbit.cli.sync_repo") as sync:
+            result = CliRunner().invoke(main, [*args, *config])
+        assert result.exit_code == 2, result.output
+        assert "Invalid value for '--" in result.output
+        assert "Traceback" not in result.output and result.exception is not None
+        run.assert_not_called()
+        sync.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "args",
+        [["sync-all", "--parallel", "32", "--timeout", "10"], ["sync-all", "--parallel", "1"]],
+    )
+    def test_the_bounds_themselves_are_accepted(self, tmp_path, args):
+        with patch("gitbit.cli.run_parallel", return_value=[_ok()]) as run:
+            result = CliRunner().invoke(main, [*args, "-c", _make_config_file(tmp_path)])
+        assert result.exit_code == 0, result.output
+        assert run.call_args[1]["workers"] == int(args[2])
+
     @pytest.mark.parametrize("command", ["sync-all", "import-all", "export-all"])
     def test_old_git_exits_one(self, tmp_path, command):
         from gitbit.exceptions import PrerequisiteError

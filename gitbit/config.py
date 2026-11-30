@@ -78,6 +78,12 @@ from .exceptions import ConfigError
 from .fsutil import resolve_trusted
 from .redact import clean
 
+# Bounds of the numeric settings, shared with the CLI options that override them
+# (cli._parallel_option, _migrate_parallel_option, _timeout_option).
+MAX_PARALLEL = 32  # repos.json "parallel"
+MAX_MIGRATE_PARALLEL = 8  # migrate.json "parallel"
+MIN_TIMEOUT = 10  # "timeout" (seconds), both files
+
 # GitLab-internal ref namespaces that GitLab (Gitaly) manages itself and rejects
 # on push with "deny updating a hidden ref". They are fetched from the source
 # but never pushed, and never pruned on the destination.
@@ -433,8 +439,8 @@ class GlobalConfig(BaseModel):
 
     model_config = _STRICT_KEYS
 
-    parallel: int = Field(default=4, ge=1, le=32)
-    timeout: int = Field(default=300, ge=10)
+    parallel: int = Field(default=4, ge=1, le=MAX_PARALLEL)
+    timeout: int = Field(default=300, ge=MIN_TIMEOUT)
     verbose: bool = False
     mirrors_dir: str = Field(default="~/.gitbit/mirrors", validate_default=True)
     exclude_refs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_REFS))
@@ -1063,8 +1069,8 @@ class MigrationGlobal(BaseModel):
 
     model_config = _STRICT_KEYS
 
-    parallel: int = Field(default=2, ge=1, le=8)
-    timeout: int = Field(default=3600, ge=10)
+    parallel: int = Field(default=2, ge=1, le=MAX_MIGRATE_PARALLEL)
+    timeout: int = Field(default=3600, ge=MIN_TIMEOUT)
     stage_timeout: int = Field(default=6 * 3600, ge=60)
     poll_interval: int = Field(default=10, ge=1)
     api_timeout: int = Field(default=600, ge=10)

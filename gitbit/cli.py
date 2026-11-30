@@ -90,6 +90,9 @@ from pydantic import ValidationError
 
 from . import __version__, cancel, git_ops
 from .config import (
+    MAX_MIGRATE_PARALLEL,
+    MAX_PARALLEL,
+    MIN_TIMEOUT,
     Config,
     MigrationConfig,
     MigrationProject,
@@ -465,19 +468,31 @@ _dry_run_option = click.option(
     default=False,
     help="Print each git command without executing it. No data is transferred.",
 )
+# The same bounds as the config values they override (config.py); a value outside
+# them is a usage error (exit 2), never a traceback or a bypassed limit.
 _parallel_option = click.option(
     "--parallel",
     default=None,
-    type=int,
+    type=click.IntRange(1, MAX_PARALLEL),
     metavar="N",
-    help="Number of repositories to process concurrently. Overrides the config value.",
+    help=f"Number of repositories to process concurrently (1-{MAX_PARALLEL}). "
+    "Overrides the config value.",
+)
+_migrate_parallel_option = click.option(
+    "--parallel",
+    default=None,
+    type=click.IntRange(1, MAX_MIGRATE_PARALLEL),
+    metavar="N",
+    help=f"Number of projects to migrate concurrently (1-{MAX_MIGRATE_PARALLEL}). "
+    "Overrides the config value.",
 )
 _timeout_option = click.option(
     "--timeout",
     default=None,
-    type=int,
+    type=click.IntRange(min=MIN_TIMEOUT),
     metavar="SECONDS",
-    help="Maximum time allowed per repository operation. Overrides the config value.",
+    help=f"Maximum time allowed per git command (at least {MIN_TIMEOUT}). "
+    "Overrides the config value.",
 )
 _verbose_option = click.option(
     "--verbose",
@@ -1188,7 +1203,7 @@ def preflight_cmd(
 @main.command("migrate")
 @_config_option
 @_dry_run_option
-@_parallel_option
+@_migrate_parallel_option
 @_verbose_option
 @_only_option
 @_exclude_option
