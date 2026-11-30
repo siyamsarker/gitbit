@@ -40,6 +40,11 @@ _GIT_ENV = {
 }
 
 
+# For tests added with the mirror pinning; skipped where git-lfs is not installed,
+# like the openssl-dependent tests (tests/test_tls_real.py).
+_NEEDS_GIT_LFS = pytest.mark.skipif(not git_ops.lfs_available(), reason="needs git-lfs")
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args], cwd=cwd, env=_GIT_ENV, check=True, capture_output=True, text=True
@@ -316,6 +321,7 @@ class TestOnlyTheMirrorIsTouched:
         assert sync_repo(repo, mirrors, timeout=60, dry_run=False).success
         git_ops.check_mirror(str(Path(mirrors) / "proj"))
 
+    @_NEEDS_GIT_LFS
     def test_every_git_command_is_pinned_to_the_mirror(self, outer, tmp_path) -> None:
         """Even without check_mirror, no git or git-lfs command reaches the enclosing
         repository: GIT_DIR is the mirror directory itself."""
@@ -339,6 +345,7 @@ class TestOnlyTheMirrorIsTouched:
             git_ops.lfs_push_all(folder, str(dest), env=env, timeout=60, dry_run=False)
         self._untouched(outer_dir, before, dest)
 
+    @_NEEDS_GIT_LFS
     def test_git_lfs_works_pinned_to_the_mirror(self, outer, world) -> None:
         """git-lfs fetch and push honour GIT_DIR: the LFS object lands in the mirror
         (not the enclosing repository) and reaches the destination."""
