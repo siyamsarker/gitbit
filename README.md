@@ -78,7 +78,7 @@ Before each fetch and each push, Gitbit checks what the step would delete. If it
 
 ```mermaid
 flowchart LR
-    O["Old GitLab"] -- "1. export archive<br/>3. fetch refs" --> G["Gitbit machine<br/>(archive kept as a backup)"]
+    O["Old GitLab"] -- "1. export archive<br/>3. fetch refs" --> G["Gitbit machine<br/>(imported archive kept,<br/>see keep_exports)"]
     G -- "2. import archive<br/>4. push refs, then compare" --> N["New GitLab"]
 ```
 

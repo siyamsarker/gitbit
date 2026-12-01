@@ -89,6 +89,14 @@ class TestPreflightCommand:
         assert "--parallel N" in result.output
         assert "Number of projects to check concurrently (1-8)" in result.output
 
+    def test_migrate_parallel_help_names_preflight(self) -> None:
+        result = invoke("migrate", "--help")
+        text = " ".join(result.output.split())
+        assert (
+            "Number of projects to migrate concurrently (1-8), and to check in the pre-flight "
+            "that runs first. Overrides the config value parallel." in text
+        )
+
     def test_migrate_runs_preflight_with_its_parallel(
         self, world: World, config: str, mocker: Any
     ) -> None:

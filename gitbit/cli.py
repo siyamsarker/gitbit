@@ -484,8 +484,8 @@ _migrate_parallel_option = click.option(
     default=None,
     type=click.IntRange(1, MAX_MIGRATE_PARALLEL),
     metavar="N",
-    help=f"Number of projects to migrate concurrently (1-{MAX_MIGRATE_PARALLEL}). "
-    "Overrides the config value.",
+    help=f"Number of projects to migrate concurrently (1-{MAX_MIGRATE_PARALLEL}), and to "
+    "check in the pre-flight that runs first. Overrides the config value parallel.",
 )
 _preflight_parallel_option = click.option(
     "--parallel",

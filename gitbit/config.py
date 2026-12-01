@@ -1053,8 +1053,9 @@ class MigrationGlobal(BaseModel):
         poll_interval: Seconds between export/import status checks.
         api_timeout:   Seconds to wait for a GitLab API connection or response
                        (also bounds the wait after a large archive upload).
-        work_dir:      Directory for export archives (kept as a backup),
-                       local mirrors and verification reports.
+        work_dir:      Directory for export archives (which stay after a
+                       project's success is set by keep_exports), local
+                       mirrors, journals and verification reports.
         exclude_refs:  GitLab-internal ref namespaces never pushed or pruned.
         git_follow_redirects: As GlobalConfig.git_follow_redirects (default False).
         preflight_author_scan_limit: Issues plus merge requests read per project
