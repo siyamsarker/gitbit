@@ -1124,6 +1124,60 @@ class TestGitFollowRedirects:
         assert values["http.followRedirects"] == "initial"
 
 
+class TestParityDiskSpace:
+    """Before the parity sync clones the mirrors, free space must cover the
+    project: max(1 GB, (repository_size + wiki_size + lfs_objects_size) x 1.1),
+    sizes from the source project's statistics (bytes)."""
+
+    GB = 1024**3
+
+    def _sized(self, world: World) -> None:
+        world.project.lfs = True
+        world.sp["statistics"] = {
+            "storage_size": 50 * self.GB,  # not what a mirror holds
+            "repository_size": 2 * self.GB,
+            "wiki_size": self.GB // 2,
+            "lfs_objects_size": self.GB // 2,
+        }
+
+    def test_too_little_space_fails_before_the_clone(self, world: World, mocker: Any) -> None:
+        self._sized(world)
+        usage = mocker.patch(
+            "gitbit.git_ops.shutil.disk_usage", return_value=mocker.Mock(free=3 * self.GB)
+        )
+        result = world.run()
+        assert not result.success
+        mirrors = world.cfg.global_config.mirrors_dir
+        assert result.message.startswith(
+            f"Insufficient disk space at {mirrors}: 3.00 GB free, need 3.3 GB"
+        )
+        usage.assert_called_once_with(mirrors)
+        world.sync.assert_not_called()
+        saved = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert saved is not None and saved.failed_stage == "parity"
+
+    def test_enough_space_clones(self, world: World, mocker: Any) -> None:
+        self._sized(world)
+        mocker.patch(
+            "gitbit.git_ops.shutil.disk_usage", return_value=mocker.Mock(free=int(3.31 * self.GB))
+        )
+        assert world.run().success
+        world.sync.assert_called()
+
+    def test_small_project_needs_the_usual_1_gb(self, world: World, mocker: Any) -> None:
+        mocker.patch("gitbit.git_ops.shutil.disk_usage", return_value=mocker.Mock(free=self.GB - 1))
+        result = world.run()
+        assert not result.success and "need 1.0 GB" in result.message
+
+    def test_existing_mirror_is_not_checked(self, world: World, mocker: Any) -> None:
+        """A fetch into an existing mirror only adds what changed."""
+        self._sized(world)
+        os.makedirs(os.path.join(world.cfg.global_config.mirrors_dir, "g__app"))
+        mocker.patch("gitbit.git_ops.shutil.disk_usage", side_effect=AssertionError("checked"))
+        mocker.patch("gitbit.migrate.fsck_check", return_value=None)  # not a real mirror
+        assert world.run().success
+
+
 class TestParitySyncConfig:
     """Internal RepoConfig objects inherit allow_insecure_http and never raise raw errors."""
 

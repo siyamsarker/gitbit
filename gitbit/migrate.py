@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import re
 import secrets
@@ -508,7 +509,7 @@ def export_estimate(source: dict[str, Any]) -> Optional[int]:
     hardly compress, so the sum is close to (and usually above) its size.
     """
     stats = source.get("statistics") or {}
-    sizes = [stats[key] for key in _EXPORTED_SIZES if isinstance(stats.get(key), int)]
+    sizes: list[int] = [stats[k] for k in _EXPORTED_SIZES if isinstance(stats.get(k), int)]
     return sum(sizes) if sizes else None
 
 
@@ -1067,12 +1068,38 @@ def _adopt_legacy_wiki(ctx: MigrationContext, project: MigrationProject) -> None
     logger.info("[%s] Moved legacy wiki mirror %s to %s", project.name, legacy, new)
 
 
-def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot) -> None:
+# Project statistics (bytes) of what the parity step's mirrors hold.
+_MIRRORED_SIZES = ("repository_size", "wiki_size", "lfs_objects_size")
+
+
+def _parity_space_gb(source: dict[str, Any]) -> float:
+    """Free space (GB of 1024**3 bytes) the parity step needs before it clones:
+    max(git_ops.MIN_FREE_GB, 1.1 x the mirrored sizes from the source project's
+    statistics), rounded up to 0.01 GB. Missing statistics count as 0."""
+    stats = source.get("statistics") or {}
+    size: int = sum(stats[k] for k in _MIRRORED_SIZES if isinstance(stats.get(k), int))
+    return max(git_ops.MIN_FREE_GB, math.ceil(size * 1.1 / 1024**3 * 100) / 100)
+
+
+def parity_sync(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    snap: Snapshot,
+    source: Optional[dict[str, Any]] = None,
+) -> None:
     """Mirror repo (and wiki) from source to destination with the git engine.
 
     The repository mirror is '<mirrors>/<name>', the wiki mirror
     '<mirrors>/.wikis/<name>' (see the module docstring). A repository or
     wiki without any ref on the source is skipped (no git or LFS step).
+
+    When a mirror has to be cloned, the free space at the mirrors folder must
+    first be at least _parity_space_gb(source) (`source`: the source project
+    with its statistics, from resolve()); git_ops.clone_mirror's own check
+    only asks for MIN_FREE_GB. A fetch into an existing mirror is not checked.
+
+    Raises:
+        DiskSpaceError: Too little free space for the clone.
     """
     g = ctx.cfg.global_config
     src, dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
@@ -1088,6 +1115,8 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
     if snap.wiki_refs:
         _adopt_legacy_wiki(ctx, project)
         targets.append((f"{project.name} (wiki)", True, ctx.subdir("mirrors", WIKI_DIR)))
+    if any(not os.path.lexists(os.path.join(d, project.name)) for _, _, d in targets):
+        git_ops.check_disk_space(g.mirrors_dir, _parity_space_gb(source or {}))
     for label, wiki, mirrors_dir in targets:
         try:
             repo = RepoConfig(
@@ -1558,7 +1587,7 @@ def migrate_project(
         stage = "parity"
         cancel.check("before the git parity step")
         logger.info("[%s] Git parity sync", name)
-        parity_sync(ctx, project, before)
+        parity_sync(ctx, project, before, plan.source)
         journal.complete("parity")
         _save(ctx, journal)
 
