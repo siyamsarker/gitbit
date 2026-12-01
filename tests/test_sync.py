@@ -567,10 +567,10 @@ class TestGetRepoStatus:
     def test_size_reflects_file_contents(self, tmp_path: Path) -> None:
         mirror = tmp_path / "SizedRepo"
         mirror.mkdir()
-        (mirror / "packfile").write_bytes(b"x" * 1024 * 512)  # 512 KB
+        (mirror / "packfile").write_bytes(b"x" * 500_000)
         repo = _make_repo("SizedRepo")
         status = get_repo_status(repo, str(tmp_path))
-        assert status.size_mb == pytest.approx(0.5, abs=0.01)
+        assert status.size_mb == 0.5  # decimal MB (10**6 bytes)
 
     def test_dir_size_handles_oserror_gracefully(self, tmp_path: Path, mocker) -> None:
         from gitbit.sync import _dir_size_mb

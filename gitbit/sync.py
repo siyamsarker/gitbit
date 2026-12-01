@@ -169,7 +169,8 @@ def _dir_size_mb(path: str) -> float:
         path: Root directory to measure. Must exist.
 
     Returns:
-        Total size of all readable files under path, in megabytes.
+        Total size of all readable files under path, in decimal megabytes
+        (10**6 bytes, as fsutil.size_text).
         Returns 0.0 if the directory is empty or all stat calls fail.
     """
     total = 0
@@ -179,7 +180,7 @@ def _dir_size_mb(path: str) -> float:
                 total += os.path.getsize(os.path.join(dirpath, fname))
             except OSError:
                 pass  # File disappeared or is unreadable between walk and stat; skip it
-    return total / (1024 * 1024)
+    return total / 10**6
 
 
 def _dir_last_modified(path: str) -> Optional[float]:

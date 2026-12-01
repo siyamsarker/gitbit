@@ -1101,11 +1101,11 @@ class TestExport:
     @pytest.mark.parametrize(
         "length, estimate, needed",
         [
-            # The server's Content-Length decides, plus the 64 MiB margin...
-            ("3000000000", None, 3_000_000_000 + 64 * 1024**2),
-            ("3000000000", 10, 3_000_000_000 + 64 * 1024**2),
+            # The server's Content-Length decides, plus the 64 MB margin...
+            ("3000000000", None, "3.06 GB"),
+            ("3000000000", 10, "3.06 GB"),
             # ...and without one, the caller's estimate (project statistics).
-            (None, 2_000_000_000, 2_000_000_000 + 64 * 1024**2),
+            (None, 2_000_000_000, "2.06 GB"),
         ],
     )
     def test_too_little_space_is_refused_before_writing(
@@ -1115,7 +1115,7 @@ class TestExport:
         mocker: Any,
         length: Any,
         estimate: Any,
-        needed: int,
+        needed: str,
     ) -> None:
         from gitbit.exceptions import DiskSpaceError
 
@@ -1127,12 +1127,11 @@ class TestExport:
         with pytest.raises(DiskSpaceError) as e:
             client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
         usage.assert_called_once_with(str(tmp_path))
-        gb = 1024**3  # as git_ops.check_disk_space
         assert str(e.value) == (
             f"Insufficient disk space at {tmp_path} for the export archive: "
-            f"{1_000_000_000 / gb:.2f} GB free, need {needed / gb:.2f} GB ("
+            f"1.00 GB free, need {needed} ("
             + ("the size the server sent" if length else "estimated from the project's size")
-            + ", plus 0.06 GB to spare). Free space there, or set work_dir to a folder on a "
+            + ", plus 64.0 MB to spare). Free space there, or set work_dir to a folder on a "
             "larger disk, then re-run"
         )
         assert os.listdir(tmp_path) == []  # no archive, no '.part' left behind

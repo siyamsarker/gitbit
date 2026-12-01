@@ -909,3 +909,25 @@ class TestRestrictFile:
         mocker.patch("gitbit.fsutil.os.geteuid", return_value=os.geteuid() + 1)
         assert fsutil.restrict_file(f) is False
         assert _mode(f) == 0o644
+
+
+class TestSizeText:
+    """gitbit's one convention for sizes it shows: 1 MB = 10**6, 1 GB = 10**9 bytes."""
+
+    @pytest.mark.parametrize(
+        "size, text",
+        [
+            (0, "0.0 MB"),
+            (2_000, "0.0 MB"),
+            (2_500_000, "2.5 MB"),
+            (999_949_999, "999.9 MB"),
+            (10**9, "1.00 GB"),
+            (2_340_000_000, "2.34 GB"),
+            (64 * 10**6, "64.0 MB"),
+            (2**63 - 1, "9223372036.85 GB"),
+        ],
+    )
+    def test_decimal_mb_and_gb(self, size: int, text: str) -> None:
+        from gitbit.fsutil import size_text
+
+        assert size_text(size) == text

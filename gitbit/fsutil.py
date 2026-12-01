@@ -87,6 +87,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import logging
+import math
 import os
 import secrets
 import stat
@@ -636,3 +637,17 @@ def restrict_file(path: StrPath) -> bool:
         return True
     finally:
         os.close(fd)
+
+
+def size_text(size: float) -> str:
+    """A byte count as gitbit shows sizes: decimal units, 1 MB = 10**6 and
+    1 GB = 10**9 bytes. '2.5 MB' below 1 GB, '2.34 GB' from 1 GB up.
+
+    Every size in a message, log line or finding goes through here, so they
+    all use one convention (the disk checks compare in the same units).
+    Rounded down, so a size is never shown larger than it is (999,999,999
+    bytes is '999.9 MB', not '1000.0 MB').
+    """
+    if size >= 10**9:
+        return f"{math.floor(size / 10**7) / 100:.2f} GB"
+    return f"{math.floor(size / 10**5) / 10:.1f} MB"

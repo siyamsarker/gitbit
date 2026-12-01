@@ -200,7 +200,7 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 | `... exists but is not a gitbit mirror (not a bare git repository)` | The repository's folder in `mirrors_dir` holds something else, such as an empty folder or a normal checkout. Move it away, then run again: Gitbit clones a fresh mirror. |
 | `Local mirror not found at ...; run import-all first` | `export-all` has nothing to push yet. Run `import-all` or `sync-all` first. |
 | `Another gitbit run is using ...` | A run with the same mirrors directory is still going. Wait for it to finish. |
-| `Insufficient disk space at ...` | Gitbit needs at least 1 GB free before it clones a new mirror. Free some space or move `mirrors_dir`. |
+| `Insufficient disk space at ...` | Gitbit needs at least 1 GB free before it clones a new mirror. Free some space or move `mirrors_dir`. Gitbit shows sizes in decimal units: 1 MB is 1,000,000 bytes and 1 GB is 1,000,000,000 bytes. |
 | `No space left on device on this machine` | The disk holding the mirrors is full. Free some space, then run `--retry-failed`. |
 
 ## Upgrading from 0.5.0

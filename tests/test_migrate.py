@@ -1129,7 +1129,7 @@ class TestParityDiskSpace:
     project: max(1 GB, (repository_size + wiki_size + lfs_objects_size) x 1.1),
     sizes from the source project's statistics (bytes)."""
 
-    GB = 1024**3
+    GB = 10**9  # decimal, as every size gitbit shows
 
     def _sized(self, world: World) -> None:
         world.project.lfs = True
@@ -1149,7 +1149,7 @@ class TestParityDiskSpace:
         assert not result.success
         mirrors = world.cfg.global_config.mirrors_dir
         assert result.message.startswith(
-            f"Insufficient disk space at {mirrors}: 3.00 GB free, need 3.3 GB"
+            f"Insufficient disk space at {mirrors}: 3.00 GB free, need 3.30 GB"
         )
         usage.assert_called_once_with(mirrors)
         world.sync.assert_not_called()
@@ -1167,7 +1167,7 @@ class TestParityDiskSpace:
     def test_small_project_needs_the_usual_1_gb(self, world: World, mocker: Any) -> None:
         mocker.patch("gitbit.git_ops.shutil.disk_usage", return_value=mocker.Mock(free=self.GB - 1))
         result = world.run()
-        assert not result.success and "need 1.0 GB" in result.message
+        assert not result.success and "999.9 MB free, need 1.00 GB" in result.message
 
     @pytest.mark.parametrize("bad", [True, -(10**12), "3000000000", 2.5e9, 2**63, 10**400])
     def test_an_invalid_statistic_is_skipped(self, world: World, bad: Any) -> None:

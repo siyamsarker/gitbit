@@ -41,6 +41,7 @@ from . import cancel, git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError, OperationCancelled
+from .fsutil import size_text
 from .journal import load_journal
 from .migrate import (
     ARCHIVE_SUFFIX,
@@ -600,8 +601,8 @@ def _project_checks(
             Finding(
                 "warning",
                 project.name,
-                f"project storage is {size / 1e6:.0f} MB and the destination max_import_size is "
-                f"{max_import_bytes / 1e6:.0f} MB; the import may be rejected if the archive "
+                f"project storage is {size_text(size)} and the destination max_import_size is "
+                f"{size_text(max_import_bytes)}; the import may be rejected if the archive "
                 "exceeds it",
             )
         )
@@ -746,8 +747,8 @@ def run_preflight(
         Finding(
             level,
             "instance",
-            f"work_dir free space {free / 1e9:.1f} GB; projects total {total / 1e9:.1f} GB "
-            f"(about {needed / 1e9:.1f} GB recommended)",
+            f"work_dir free space {size_text(free)}; projects total {size_text(total)} "
+            f"(about {size_text(needed)} recommended)",
         )
     )
     archives = _archives_finding(ctx)
@@ -793,11 +794,10 @@ def _archives_finding(ctx: MigrationContext) -> Optional[Finding]:
         return None
     if not count:
         return None
-    amount = f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
     return Finding(
         "info",
         "instance",
-        f"{count} export archive(s) in {exports} use {amount}; delete those you no longer "
+        f"{count} export archive(s) in {exports} use {size_text(size)}; delete those you no longer "
         f"need to reclaim the space ({_KEEP_EXPORTS[ctx.cfg.global_config.keep_exports]})",
     )
 

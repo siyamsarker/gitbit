@@ -91,6 +91,22 @@ class TestInstance:
         mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=free))
         assert any("work_dir free space" in m for m in messages(run(world), level))
 
+    def test_sizes_in_decimal_units(self, world: World, mocker: Any) -> None:
+        mocker.patch(
+            "gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=1_234_000_000)
+        )
+        world.sp["statistics"] = {"storage_size": 2_500_000}
+        world.dst.settings["max_import_size"] = 1  # MiB, as GitLab stores it
+        found = run(world)
+        assert (
+            "work_dir free space 1.23 GB; projects total 2.5 MB (about 5.0 MB recommended)"
+            in messages(found, "info")
+        )
+        assert any(
+            m.startswith("project storage is 2.5 MB and the destination max_import_size is 1.0 MB")
+            for m in messages(found, "warning")
+        )
+
     def test_archives_in_exports_are_reported(self, world: World, tmp_path: Path) -> None:
         """A directory scan: how much the export archives in <work_dir>/exports
         use, so the space can be reclaimed. Other files are not counted."""
@@ -116,7 +132,7 @@ class TestInstance:
             fh.truncate(2_340_000_000)  # sparse: no real disk space used
         found = [m for m in messages(run(world), "info") if "export archive" in m]
         assert found == [
-            f"1 export archive(s) in {exports} use 2.3 GB; delete those you no longer need to "
+            f"1 export archive(s) in {exports} use 2.34 GB; delete those you no longer need to "
             'reclaim the space (keep_exports = "last" keeps only the archive a project '
             "imported, once it migrated successfully)"
         ]

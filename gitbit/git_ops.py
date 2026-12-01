@@ -243,13 +243,14 @@ from .exceptions import (
     UnsafeLfsConfigError,
     UnsafePathError,
 )
-from .fsutil import secure_mkdir
+from .fsutil import secure_mkdir, size_text
 from .redact import clean, truncate
 
 logger = logging.getLogger(__name__)
 
 # Minimum free disk space required before starting a git clone --mirror.
-# 1 GB is a conservative lower bound; real repositories vary widely in size.
+# 1 GB (10**9 bytes) is a conservative lower bound; real repositories vary widely
+# in size.
 MIN_FREE_GB = 1.0
 
 # GIT_CONFIG_COUNT (used to pass the credential helper without touching any
@@ -743,7 +744,8 @@ def check_disk_space(path: str, min_gb: float = MIN_FREE_GB) -> None:
 
     Args:
         path:   The target path for the clone. Does not need to exist.
-        min_gb: Minimum required free space in gigabytes. Defaults to MIN_FREE_GB.
+        min_gb: Minimum required free space in decimal gigabytes (10**9 bytes,
+                as fsutil.size_text shows them). Defaults to MIN_FREE_GB.
 
     Raises:
         DiskSpaceError: If the filesystem that would contain path has less than
@@ -754,10 +756,11 @@ def check_disk_space(path: str, min_gb: float = MIN_FREE_GB) -> None:
     while not parent.exists():
         parent = parent.parent
     usage = shutil.disk_usage(str(parent))
-    free_gb = usage.free / (1024**3)
-    if free_gb < min_gb:
+    needed = min_gb * 10**9
+    if usage.free < needed:
         raise DiskSpaceError(
-            f"Insufficient disk space at {parent}: {free_gb:.2f} GB free, need {min_gb} GB"
+            f"Insufficient disk space at {parent}: {size_text(usage.free)} free, "
+            f"need {size_text(needed)}"
         )
 
 

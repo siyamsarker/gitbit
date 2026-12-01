@@ -101,7 +101,7 @@ from urllib3.util import parse_url
 
 from . import cancel
 from .exceptions import DiskSpaceError, GitLabAPIError, UnsafePathError
-from .fsutil import open_nofollow, remove_stale_file
+from .fsutil import open_nofollow, remove_stale_file, size_text
 from .redact import clean, register_secret, truncate
 
 logger = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ _MAX_ATTEMPTS = 6
 _MAX_RETRY_AFTER = 300
 _DOWNLOAD_CHUNK = 4 * 1024 * 1024
 # Free space required beyond an export archive's size before it is downloaded.
-_DOWNLOAD_MARGIN = 64 * 1024 * 1024
+_DOWNLOAD_MARGIN = 64 * 10**6  # 64 MB (decimal, as fsutil.size_text)
 # Largest size in bytes gitbit accepts from a server (statistics) or a caller:
 # a signed 64-bit integer, as GitLab stores sizes. A bigger number is no real
 # size, and float arithmetic on e.g. 10**400 overflows.
@@ -1128,7 +1128,7 @@ def _check_free_space(dest: str, size: int, source: str) -> None:
     """Raise DiskSpaceError unless `dest`'s folder has `size` + _DOWNLOAD_MARGIN bytes free.
 
     `source` says where `size` came from, for the message. Sizes are shown
-    in GB of 1024**3 bytes, as git_ops.check_disk_space shows them.
+    with fsutil.size_text (decimal MB and GB), as everywhere in gitbit.
 
     Raises:
         DiskSpaceError: Too little free space.
@@ -1137,13 +1137,12 @@ def _check_free_space(dest: str, size: int, source: str) -> None:
     if size < 0:
         raise ValueError(f"archive size must not be negative, not {size}")
     folder = os.path.dirname(dest) or "."
-    free, needed, gb = shutil.disk_usage(folder).free, size + _DOWNLOAD_MARGIN, 1024**3
+    free, needed = shutil.disk_usage(folder).free, size + _DOWNLOAD_MARGIN
     if free < needed:
         raise DiskSpaceError(
-            f"Insufficient disk space at {folder} for the export archive: {free / gb:.2f} GB "
-            f"free, need {needed / gb:.2f} GB ({source}, plus {_DOWNLOAD_MARGIN / gb:.2f} GB "
-            "to spare). Free space there, or set work_dir to a folder on a larger disk, then "
-            "re-run"
+            f"Insufficient disk space at {folder} for the export archive: {size_text(free)} "
+            f"free, need {size_text(needed)} ({source}, plus {size_text(_DOWNLOAD_MARGIN)} to "
+            "spare). Free space there, or set work_dir to a folder on a larger disk, then re-run"
         )
 
 

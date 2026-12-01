@@ -97,7 +97,7 @@ from .exceptions import (
     RemoteNotFoundError,
     UnsafePathError,
 )
-from .fsutil import remove_stale_file, restrict_file, secure_mkdir
+from .fsutil import remove_stale_file, restrict_file, secure_mkdir, size_text
 from .gitlab_api import MAX_SIZE, GitLabClient, Version
 from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
 from .redact import clean, truncate
@@ -618,7 +618,7 @@ def export_project(
                 raise
             logger.warning("[%s] Export download failed (%s); retrying", project.name, e)
             ctx.sleep(10.0 * attempt)
-    logger.info("[%s] Export downloaded: %s (%.1f MB)", project.name, archive, size / 1e6)
+    logger.info("[%s] Export downloaded: %s (%s)", project.name, archive, size_text(size))
     return archive, scheduled_at
 
 
@@ -1110,12 +1110,12 @@ _MIRRORED_SIZES = ("repository_size", "wiki_size", "lfs_objects_size")
 
 
 def _parity_space_gb(source: dict[str, Any]) -> float:
-    """Free space (GB of 1024**3 bytes) the parity step needs before it clones:
+    """Free space (decimal GB, 10**9 bytes) the parity step needs before it clones:
     max(git_ops.MIN_FREE_GB, 1.1 x the mirrored sizes from the source project's
     statistics), rounded up to 0.01 GB. Invalid sizes are skipped
     (statistics_size); with no valid one, MIN_FREE_GB applies."""
     size = statistics_size(source, _MIRRORED_SIZES) or 0
-    return max(git_ops.MIN_FREE_GB, math.ceil(size * 1.1 / 1024**3 * 100) / 100)
+    return max(git_ops.MIN_FREE_GB, math.ceil(size * 1.1 / 10**9 * 100) / 100)
 
 
 def parity_sync(
@@ -1505,16 +1505,16 @@ def _delete_archives(
             logger.warning("[%s] Could not delete old export archive %s: %s", project.name, path, e)
             continue
         freed, deleted = freed + size, deleted + 1
-        logger.info("[%s] Deleted old export archive %s (%.1f MB)", project.name, path, size / 1e6)
+        logger.info("[%s] Deleted old export archive %s (%s)", project.name, path, size_text(size))
         if journal.archive == path:
             journal.archive = journal.archive_sha256 = None
             journal.archive_time = None
             forgot = True
     if deleted:
         logger.info(
-            '[%s] Freed %.1f MB in %s (keep_exports = "%s")',
+            '[%s] Freed %s in %s (keep_exports = "%s")',
             project.name,
-            freed / 1e6,
+            size_text(freed),
             exports,
             mode,
         )
