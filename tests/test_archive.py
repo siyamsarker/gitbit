@@ -266,7 +266,7 @@ class TestBundleHeader:
 
         monkeypatch.setattr(module, "_HEADER_MAX", 200)
         lines = b"".join(b"a" * 40 + b" refs/heads/b%d\n" % n for n in range(10))
-        with pytest.raises(MigrationError, match="header is larger than 200 bytes"):
+        with pytest.raises(MigrationError, match=r"more refs than gitbit reads \(header over"):
             check_archive(str(_archive_with(tmp_path, b"# v2 git bundle\n" + lines + b"\n")))
         long_line = b"a" * 40 + b" refs/heads/" + b"x" * 300 + b"\n"
         monkeypatch.setattr(module, "_HEADER_MAX", 10**6)
@@ -274,13 +274,20 @@ class TestBundleHeader:
         with pytest.raises(MigrationError, match="line longer than 100 bytes"):
             check_archive(str(_archive_with(tmp_path, b"# v2 git bundle\n" + long_line + b"\n")))
 
-    def test_header_limit_is_64_mib_and_exact(self, tmp_path: Path) -> None:
-        """64 MiB: about 800,000 refs of GitLab's length, far beyond real
-        repositories, and a bounded amount of memory per parallel migration.
-        A header of exactly the limit is read; one byte more is refused."""
+    def test_header_limit_is_128_mib_and_exact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """128 MiB: about 1.3 million refs/keep-around/<sha> lines (99 bytes
+        each), far beyond real repositories, with a bounded amount of memory
+        per parallel migration. A header of exactly the limit is read; one
+        byte more is refused with a message that says what it means. The
+        limit is lowered to 1 MiB here to keep the test fast; the arithmetic
+        is the same."""
         from gitbit import archive as module
 
-        assert module._HEADER_MAX == 64 * 1024 * 1024
+        assert module._HEADER_MAX == 128 * 1024 * 1024
+        assert len(b"a" * 40 + b" refs/keep-around/" + b"a" * 40 + b"\n") == 99
+        monkeypatch.setattr(module, "_HEADER_MAX", 1024 * 1024)
         ref = b"a" * 40 + b" refs/merge-requests/%07d/head\n"
         head = b"# v2 git bundle\n"
         count = (module._HEADER_MAX - len(head) - 1 - 200) // len(ref % 0)  # room for `last`
@@ -294,7 +301,11 @@ class TestBundleHeader:
         over = head + lines + last[:-1] + b"x\n\n"  # one byte more: a longer last ref
         with pytest.raises(MigrationError) as e:
             check_archive(str(_archive_with(tmp_path, over)))
-        assert "header is larger than 67108864 bytes (64 MiB), gitbit's limit" in str(e.value)
+        assert str(e.value) == (
+            f"project.bundle in export archive {tmp_path / 'e.tar.gz'}: the repository's "
+            "bundle lists more refs than gitbit reads (header over 1 MiB); this project is too "
+            "large for gitbit's archive check"
+        )
 
     def test_needs_no_temporary_folder_and_no_git(
         self, tmp_path: Path, bundle: tuple[Path, str], mocker: Any

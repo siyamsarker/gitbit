@@ -59,13 +59,14 @@ _HEX = frozenset(b"0123456789abcdefABCDEF")
 # git's isspace() (git-compat-util.h, GIT_SPACE in ctype.c): \t \n \r and space only.
 _GIT_SPACE = b" \t\n\r"
 # Longest header line, and largest header, read. GitLab bundles every ref of
-# the repository (merge request and keep-around refs included), about 80
-# bytes each: 64 MiB is about 800,000 refs, far beyond real repositories.
-# The refs read are kept in memory (several times the header's size in
-# Python objects), once per project migrated in parallel, so the cap keeps
-# a hostile header from using unbounded memory.
+# the repository, merge request and keep-around refs included. A
+# 'refs/keep-around/<sha>' line is 99 bytes, so 128 MiB is about 1.3 million
+# such refs, far beyond real repositories. The refs read are kept in memory
+# (a review measured about 570 MB peak for a full 128 MiB header), once per
+# project migrated in parallel, so the cap keeps a hostile header from using
+# unbounded memory. A larger header is refused as too large to check.
 _LINE_MAX = 64 * 1024
-_HEADER_MAX = 64 * 1024 * 1024
+_HEADER_MAX = 128 * 1024 * 1024
 
 
 @dataclass
@@ -98,7 +99,8 @@ def _bundle_refs(fh: IO[bytes], where: str) -> dict[str, str]:
     Raises:
         MigrationError: If the signature is unknown, a header line or
                         capability is not valid, the header ends before its
-                        empty line, or it exceeds _LINE_MAX / _HEADER_MAX.
+                        empty line or has a line over _LINE_MAX (not a valid
+                        bundle), or it is over _HEADER_MAX (too large to check).
     """
 
     def invalid(reason: str) -> MigrationError:
@@ -113,9 +115,10 @@ def _bundle_refs(fh: IO[bytes], where: str) -> dict[str, str]:
         if len(data) > _LINE_MAX:
             raise invalid(f"header line longer than {_LINE_MAX} bytes")
         if total > _HEADER_MAX:
-            raise invalid(
-                f"header is larger than {_HEADER_MAX} bytes ({_HEADER_MAX // 2**20} MiB), "
-                "gitbit's limit for a bundle header"
+            raise MigrationError(
+                f"{where}: the repository's bundle lists more refs than gitbit reads (header "
+                f"over {_HEADER_MAX // 2**20} MiB); this project is too large for gitbit's "
+                "archive check"
             )
         return data
 
