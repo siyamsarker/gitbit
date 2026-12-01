@@ -1448,18 +1448,18 @@ class TestDownloadRetry:
         attempts = {"n": 0}
         original = world.src.download_export
 
-        def flaky(project_id: int, dest: str) -> int:
+        def flaky(project_id: int, dest: str, **kw: Any) -> int:
             attempts["n"] += 1
             if attempts["n"] < 3:
                 raise GitLabAPIError("Export download failed: connection reset")
-            return original(project_id, dest)
+            return original(project_id, dest, **kw)
 
         world.src.download_export = flaky  # type: ignore[method-assign]
         assert world.run().success
         assert attempts["n"] == 3
 
     def test_download_gives_up(self, world: World) -> None:
-        def broken(project_id: int, dest: str) -> int:
+        def broken(project_id: int, dest: str, **kw: Any) -> int:
             raise GitLabAPIError("Export download failed: connection reset")
 
         world.src.download_export = broken  # type: ignore[method-assign]
@@ -1472,7 +1472,7 @@ class TestDownloadRetry:
 
         attempts = {"n": 0}
 
-        def full(project_id: int, dest: str) -> int:
+        def full(project_id: int, dest: str, **kw: Any) -> int:
             attempts["n"] += 1
             raise DiskSpaceError("No space left on device writing the export archive")
 
@@ -1480,6 +1480,32 @@ class TestDownloadRetry:
         result = world.run()
         assert not result.success and "No space left on device" in result.message
         assert attempts["n"] == 1
+
+    def test_download_gets_the_export_size_estimate(self, world: World) -> None:
+        """Without a Content-Length, the free-space check before the download
+        uses what the export carries, from the project statistics (GET
+        /projects/:id?statistics=true, sizes in bytes)."""
+        world.sp["statistics"] = {
+            "storage_size": 10**12,  # job artifacts, packages, ...: not exported
+            "repository_size": 3000,
+            "wiki_size": 200,
+            "lfs_objects_size": 40000,
+            "uploads_size": 500000,
+            "snippets_size": 6,
+            "job_artifacts_size": 10**11,
+        }
+        world.project.lfs = True
+        assert world.run().success
+        assert world.src.download_estimates == [543206]
+
+    @pytest.mark.parametrize("statistics", [{}, None, "absent"])
+    def test_no_statistics_no_estimate(self, world: World, statistics: Any) -> None:
+        if statistics == "absent":
+            world.sp.pop("statistics")
+        else:
+            world.sp["statistics"] = statistics
+        assert world.run().success
+        assert world.src.download_estimates == [None]
 
 
 class TestWikiSnapshot:

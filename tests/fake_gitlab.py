@@ -71,6 +71,7 @@ class FakeGitLab:
         self.async_deletion = False
         self.deleted: list[int] = []
         self.updates: list[tuple[int, dict[str, Any]]] = []
+        self.download_estimates: list[Optional[int]] = []  # download_export(estimate=)
         self._next_id = 100
 
     # -- helpers for tests ---------------------------------------------------
@@ -200,8 +201,9 @@ class FakeGitLab:
         self.calls.append("schedule")
         return self.schedule_time
 
-    def download_export(self, project_id: int, dest: str) -> int:
+    def download_export(self, project_id: int, dest: str, *, estimate: Optional[int] = None) -> int:
         self.calls.append("download")
+        self.download_estimates.append(estimate)
         with open(dest, "wb") as fh:
             fh.write(b"archive")
         return 7

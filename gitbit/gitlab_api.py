@@ -84,6 +84,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import socket
 import time
 from dataclasses import dataclass
@@ -108,6 +109,8 @@ _MAX_ATTEMPTS = 6
 # Longest server-requested Retry-After wait gitbit honours, in seconds.
 _MAX_RETRY_AFTER = 300
 _DOWNLOAD_CHUNK = 4 * 1024 * 1024
+# Free space required beyond an export archive's size before it is downloaded.
+_DOWNLOAD_MARGIN = 64 * 1024 * 1024
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
@@ -880,11 +883,15 @@ class GitLabClient:
         """
         return str(self.get(f"/projects/{project_id}/export")["export_status"])
 
-    def download_export(self, project_id: int, dest: str) -> int:
+    def download_export(self, project_id: int, dest: str, *, estimate: Optional[int] = None) -> int:
         """Stream the finished export archive to `dest`; return its size in bytes.
 
         The download is written to '<dest>.part' and renamed only when the
-        byte count matches Content-Length (when the server sends it). The
+        byte count matches Content-Length (when the server sends it). Before
+        the first byte is written, the free space in `dest`'s folder must be
+        at least the archive's size plus _DOWNLOAD_MARGIN: the size is the
+        response's Content-Length, or else `estimate` (the caller's guess
+        from the project statistics); with neither, nothing is checked. The
         archive holds a whole project, so before any request is sent:
 
           - `dest` must not be a symbolic link,
@@ -899,7 +906,8 @@ class GitLabClient:
 
         Raises:
             GitLabAPIError:  On HTTP errors or a truncated download.
-            DiskSpaceError:  If the disk is full (not retried by migrate).
+            DiskSpaceError:  If the disk is full, or has too little free space
+                             for the archive (not retried by migrate).
             UnsafePathError: If `dest` or '<dest>.part' is not safe to write.
         """
         part = dest + ".part"
@@ -922,6 +930,10 @@ class GitLabClient:
             resp = _required(resp, f"GET /projects/{project_id}/export/download")
             expected = resp.headers.get("Content-Length", "")
             try:
+                if expected.isascii() and expected.isdigit():
+                    _check_free_space(dest, int(expected), "the size the server sent")
+                elif estimate:
+                    _check_free_space(dest, estimate, "estimated from the project's size")
                 with fh:
                     for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK):
                         cancel.check("during the export download")
@@ -1024,6 +1036,23 @@ class GitLabClient:
         resp = self._request("PUT", f"/projects/{project_id}", data=attributes)
         resp = _required(resp, f"PUT /projects/{project_id}")
         return dict(resp.json())
+
+
+def _check_free_space(dest: str, size: int, source: str) -> None:
+    """Raise DiskSpaceError unless `dest`'s folder has `size` + _DOWNLOAD_MARGIN bytes free.
+
+    `source` says where `size` came from, for the message. Sizes are shown
+    in GB of 1024**3 bytes, as git_ops.check_disk_space shows them.
+    """
+    folder = os.path.dirname(dest) or "."
+    free, needed, gb = shutil.disk_usage(folder).free, size + _DOWNLOAD_MARGIN, 1024**3
+    if free < needed:
+        raise DiskSpaceError(
+            f"Insufficient disk space at {folder} for the export archive: {free / gb:.2f} GB "
+            f"free, need {needed / gb:.2f} GB ({source}, plus {_DOWNLOAD_MARGIN / gb:.2f} GB "
+            "to spare). Free space there, or set work_dir to a folder on a larger disk, then "
+            "re-run"
+        )
 
 
 def client_for(

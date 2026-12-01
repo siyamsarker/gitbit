@@ -487,10 +487,41 @@ def _schedule_export(
         ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else g.poll_interval)
 
 
+# Project statistics (GET /projects/:id?statistics=true, sizes in bytes; see
+# https://docs.gitlab.com/api/projects/) of what GitLab's export carries. Job
+# artifacts, packages and the container registry are not exported, so
+# storage_size, which counts them, would overstate the archive.
+_EXPORTED_SIZES = (
+    "repository_size",
+    "wiki_size",
+    "lfs_objects_size",
+    "uploads_size",
+    "snippets_size",
+)
+
+
+def export_estimate(source: dict[str, Any]) -> Optional[int]:
+    """The export archive's expected size in bytes from the source project's
+    statistics, or None when the server sent none of _EXPORTED_SIZES.
+
+    An estimate: the archive is compressed, but bundles and LFS objects
+    hardly compress, so the sum is close to (and usually above) its size.
+    """
+    stats = source.get("statistics") or {}
+    sizes = [stats[key] for key in _EXPORTED_SIZES if isinstance(stats.get(key), int)]
+    return sum(sizes) if sizes else None
+
+
 def export_project(
-    ctx: MigrationContext, project: MigrationProject, source_id: int
+    ctx: MigrationContext,
+    project: MigrationProject,
+    source_id: int,
+    estimate: Optional[int] = None,
 ) -> tuple[str, Optional[float]]:
     """Export a source project and download the archive.
+
+    `estimate` (export_estimate) is used for the free-space check before the
+    download when the server sends no Content-Length.
 
     Returns:
         (archive path, server time when the export was scheduled or None).
@@ -541,7 +572,7 @@ def export_project(
         restrict_file(os.path.join(exports, entry))
     for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
         try:
-            size = ctx.src.download_export(source_id, archive)
+            size = ctx.src.download_export(source_id, archive, estimate=estimate)
             break
         except GitLabAPIError as e:
             # The finished export stays on the server, so downloading again is safe.
@@ -1501,7 +1532,9 @@ def migrate_project(
             stage = "export"
             cancel.check("before the export")
             logger.info("[%s] Exporting from source", name)
-            archive, scheduled_at = export_project(ctx, project, int(plan.source["id"]))
+            archive, scheduled_at = export_project(
+                ctx, project, int(plan.source["id"]), export_estimate(plan.source)
+            )
             check_export(archive, before, scheduled_at)
             journal.archive, journal.archive_sha256 = archive, _sha256(archive)
             journal.archive_time = time.time()

@@ -52,7 +52,7 @@ For each project, `gitbit preflight` counts what it can of the right-hand column
 - **Settings.** On the source, project export must be enabled. On the destination, **GitLab export** must be an enabled import source: *Admin > Settings > General > Import and export settings*. Also look at the destination's *Maximum import size* there; `preflight` warns about projects that may be too large.
 - **Groups.** Every destination group must already exist. Gitbit creates projects, not groups.
 - **Certificates.** If a server's certificate comes from a private or self-signed CA, set `ca_bundle` for that server to a PEM file with that CA. Without it the connection fails at once, with a message naming the server.
-- **Disk space.** `work_dir` holds each project's export archive and a mirror of its repository. `preflight` compares the free space with the projects' size and recommends about twice that.
+- **Disk space.** `work_dir` holds each project's export archive and a mirror of its repository. `preflight` compares the free space with the projects' size and recommends about twice that. Before each download, Gitbit checks that `<work_dir>/exports` has room for the archive plus 64 MB. It takes the size the server sends with the download; if the server sends none, it adds up the project's repository, wiki, LFS, uploads and snippets sizes from GitLab's project statistics. If there is not enough room, the project fails with `Insufficient disk space at ...` before anything is written.
 - **Object storage.** If the source sends export downloads to another host (such as S3 or MinIO), list that host in `allowed_redirect_hosts`.
 
 ## User mapping
@@ -195,6 +195,7 @@ It prints one line per project and writes a JSON report, by default `<work_dir>/
 | `GitLab is still importing ...` | Wait, then run `--retry-failed`. |
 | `import finished with N failed relation(s)` | GitLab could not import part of the data. Check the destination server's logs, then run `--retry-failed`. |
 | `Another gitbit run is using ...` | Another `migrate` is running with the same `work_dir`. Wait for it to finish. |
+| `Insufficient disk space at ... for the export archive` | The exports folder has less free space than the archive needs. Free some space, or set `work_dir` to a folder on a larger disk, then run `--retry-failed`. |
 | `No space left on device ...` | The disk holding `work_dir` is full. Free some space, then run `--retry-failed`. |
 
 ## Tested with

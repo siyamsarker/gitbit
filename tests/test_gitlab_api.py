@@ -1000,6 +1000,63 @@ class TestExport:
         assert not (tmp_path / "a.tar.gz.part").exists()
 
     @responses.activate
+    @pytest.mark.parametrize(
+        "length, estimate, needed",
+        [
+            # The server's Content-Length decides, plus the 64 MiB margin...
+            ("3000000000", None, 3_000_000_000 + 64 * 1024**2),
+            ("3000000000", 10, 3_000_000_000 + 64 * 1024**2),
+            # ...and without one, the caller's estimate (project statistics).
+            (None, 2_000_000_000, 2_000_000_000 + 64 * 1024**2),
+        ],
+    )
+    def test_too_little_space_is_refused_before_writing(
+        self,
+        client: GitLabClient,
+        tmp_path: Path,
+        mocker: Any,
+        length: Any,
+        estimate: Any,
+        needed: int,
+    ) -> None:
+        from gitbit.exceptions import DiskSpaceError
+
+        headers = {"Content-Length": length} if length else {}
+        responses.get(f"{API}/projects/7/export/download", body=b"", headers=headers)
+        usage = mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=1_000_000_000)
+        )
+        with pytest.raises(DiskSpaceError) as e:
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        usage.assert_called_once_with(str(tmp_path))
+        gb = 1024**3  # as git_ops.check_disk_space
+        assert str(e.value) == (
+            f"Insufficient disk space at {tmp_path} for the export archive: "
+            f"{1_000_000_000 / gb:.2f} GB free, need {needed / gb:.2f} GB ("
+            + ("the size the server sent" if length else "estimated from the project's size")
+            + ", plus 0.06 GB to spare). Free space there, or set work_dir to a folder on a "
+            "larger disk, then re-run"
+        )
+        assert os.listdir(tmp_path) == []  # no archive, no '.part' left behind
+
+    @responses.activate
+    def test_enough_space_or_no_size_downloads(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        usage = mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=10**12)
+        )
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", headers={"Content-Length": "3"}
+        )
+        assert client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=10**15) == 3
+        assert usage.call_count == 1
+        # No Content-Length and no estimate: nothing to compare, no check.
+        responses.replace(responses.GET, f"{API}/projects/7/export/download", body=b"abcd")
+        mocker.patch("gitbit.gitlab_api.shutil.disk_usage", side_effect=AssertionError)
+        assert client.download_export(7, str(tmp_path / "b.tar.gz")) == 4
+
+    @responses.activate
     def test_truncated_download_rejected(self, client: GitLabClient, tmp_path: Path) -> None:
         responses.get(
             f"{API}/projects/7/export/download",
