@@ -1040,6 +1040,39 @@ class TestExport:
         assert os.listdir(tmp_path) == []  # no archive, no '.part' left behind
 
     @responses.activate
+    @pytest.mark.parametrize("length", ["-5", "+5", "1e9", " 5", "0x10", "1" * 19, "\u0663"])
+    def test_an_invalid_content_length_is_not_a_size(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any, length: str
+    ) -> None:
+        """A negative, signed, non-decimal or absurd (over 18 digits)
+        Content-Length is not used as the size: the estimate is used instead."""
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"", headers={"Content-Length": length}
+        )
+        mocker.patch("gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=1000))
+        with pytest.raises(DiskSpaceError, match="estimated from the project's size"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=10**6)
+        assert os.listdir(tmp_path) == []
+
+    @pytest.mark.parametrize("estimate", [-1, True, "5"])
+    def test_an_invalid_estimate_is_refused(
+        self, client: GitLabClient, tmp_path: Path, estimate: Any
+    ) -> None:
+        """The callers pass a validated estimate; anything else is a bug, never
+        a smaller (or skipped) space check."""
+        with pytest.raises(ValueError, match="estimate"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        assert os.listdir(tmp_path) == []
+
+    def test_free_space_helper_refuses_a_negative_size(self, tmp_path: Path) -> None:
+        from gitbit.gitlab_api import _check_free_space
+
+        with pytest.raises(ValueError, match="negative"):
+            _check_free_space(str(tmp_path / "a"), -1, "test")
+
+    @responses.activate
     def test_enough_space_or_no_size_downloads(
         self, client: GitLabClient, tmp_path: Path, mocker: Any
     ) -> None:

@@ -111,6 +111,9 @@ _MAX_RETRY_AFTER = 300
 _DOWNLOAD_CHUNK = 4 * 1024 * 1024
 # Free space required beyond an export archive's size before it is downloaded.
 _DOWNLOAD_MARGIN = 64 * 1024 * 1024
+# Most digits of a Content-Length used as an archive's size (10**18 bytes is
+# an exabyte); a longer, signed or non-decimal value is not a size.
+_LENGTH_DIGITS = 18
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
@@ -891,8 +894,10 @@ class GitLabClient:
         the first byte is written, the free space in `dest`'s folder must be
         at least the archive's size plus _DOWNLOAD_MARGIN: the size is the
         response's Content-Length, or else `estimate` (the caller's guess
-        from the project statistics); with neither, nothing is checked. The
-        archive holds a whole project, so before any request is sent:
+        from the project statistics); with neither, nothing is checked. A
+        Content-Length that is not 1 to _LENGTH_DIGITS decimal digits is not
+        a size (the estimate is used). The archive holds a whole project, so
+        before any request is sent:
 
           - `dest` must not be a symbolic link,
           - a stale '.part' from an interrupted run is removed only if it is
@@ -909,7 +914,13 @@ class GitLabClient:
             DiskSpaceError:  If the disk is full, or has too little free space
                              for the archive (not retried by migrate).
             UnsafePathError: If `dest` or '<dest>.part' is not safe to write.
+            ValueError:      If `estimate` is not None or an int >= 0 (a bug in
+                             the caller: it validates server data first).
         """
+        if estimate is not None and (
+            isinstance(estimate, bool) or not isinstance(estimate, int) or estimate < 0
+        ):
+            raise ValueError(f"export size estimate must be an int >= 0 or None, not {estimate!r}")
         part = dest + ".part"
         if os.path.islink(dest):
             raise UnsafePathError(
@@ -930,7 +941,7 @@ class GitLabClient:
             resp = _required(resp, f"GET /projects/{project_id}/export/download")
             expected = resp.headers.get("Content-Length", "")
             try:
-                if expected.isascii() and expected.isdigit():
+                if expected.isascii() and expected.isdigit() and len(expected) <= _LENGTH_DIGITS:
                     _check_free_space(dest, int(expected), "the size the server sent")
                 elif estimate:
                     _check_free_space(dest, estimate, "estimated from the project's size")
@@ -1043,7 +1054,13 @@ def _check_free_space(dest: str, size: int, source: str) -> None:
 
     `source` says where `size` came from, for the message. Sizes are shown
     in GB of 1024**3 bytes, as git_ops.check_disk_space shows them.
+
+    Raises:
+        DiskSpaceError: Too little free space.
+        ValueError:     If `size` is negative (never a smaller check).
     """
+    if size < 0:
+        raise ValueError(f"archive size must not be negative, not {size}")
     folder = os.path.dirname(dest) or "."
     free, needed, gb = shutil.disk_usage(folder).free, size + _DOWNLOAD_MARGIN, 1024**3
     if free < needed:
