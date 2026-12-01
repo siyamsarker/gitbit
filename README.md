@@ -7,7 +7,7 @@
 **Exact copies of your Git repositories, kept in sync. Safe moves between GitLab servers.**<br>
 One small command-line tool for backups, mirrors and GitLab server moves.
 
-[![Version](https://img.shields.io/badge/version-0.5.0-0f766e?style=flat-square)](#versions-and-upgrading)
+[![Version](https://img.shields.io/badge/version-0.6.0-0f766e?style=flat-square)](#versions-and-upgrading)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
 [![Git](https://img.shields.io/badge/Git-2.31%2B-F05032?style=flat-square&logo=git&logoColor=white)](#requirements)
 [![Platforms](https://img.shields.io/badge/runs%20on-Linux%20%7C%20macOS-4C566A?style=flat-square)](#requirements)
@@ -28,7 +28,7 @@ Gitbit does two jobs:
 
 <sub>A real run against two local demo servers. The source of `payments-api` was replaced by mistake with an almost empty repository, so Gitbit stopped that repository and kept its mirror and its destination as they were. The other three were mirrored as usual.</sub>
 
-> **Status:** the newest release is **0.5.0**. Mirroring and GitLab migration are tested end to end, including against real GitLab Community Edition servers. Gitbit is not on PyPI yet. The install commands below install the current `main` branch, which adds the mass-deletion safety net and `--allow-deletions` to 0.5.0.
+> **Status:** the newest release is **0.6.0**. Mirroring and GitLab migration are tested end to end, including against real GitLab Community Edition servers. Gitbit is not on PyPI yet. The install commands below install the current `main` branch.
 
 **Contents:** [Why Gitbit](#why-gitbit) · [Principles](#principles) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Features](#features) · [Screenshots](#screenshots) · [How it compares](#how-it-compares) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation) · [Versions and upgrading](#versions-and-upgrading) · [Security](#security) · [Contributing](#contributing) · [Licence and author](#licence-and-author)
 
@@ -205,7 +205,7 @@ Freeze the old server (no pushes or edits) while `migrate` runs; it asks for con
 
 | Guide | What you find there | For whom |
 | :--- | :--- | :--- |
-| [Mirroring guide](docs/mirroring.md) | Every mirroring command and option, a typical day, running on a schedule, files, exit codes, common messages, upgrading from 0.3.x. | Everyone who mirrors repositories |
+| [Mirroring guide](docs/mirroring.md) | Every mirroring command and option, a typical day, running on a schedule, files, exit codes, common messages, upgrading from 0.5.0 and 0.3.x. | Everyone who mirrors repositories |
 | [GitLab migration guide](docs/gitlab-migration.md) | What is migrated, what the servers need, user mapping, the runbook, retries and verification. | GitLab administrators |
 | [Configuration](docs/configuration.md) | Every option in `repos.json` and `migrate.json`, with defaults and examples. | Everyone |
 | [Security](docs/security.md) | How Gitbit protects your tokens and data, the safety net, and the known limits. | Operators, security reviewers |
@@ -213,7 +213,7 @@ Freeze the old server (no pushes or edits) while `migrate` runs; it asks for con
 
 ## Versions and upgrading
 
-The newest release is **0.5.0**, tagged `v0.5.0`. The install commands above install the current `main` branch, which adds the mass-deletion safety net and `--allow-deletions`. Coming from 0.3.x? A few things changed on purpose (Python 3.11, no tokens in URLs, stricter checks): read [Upgrading from 0.3.x](docs/mirroring.md#upgrading-from-03x) before you update.
+The newest release is **0.6.0**. The install commands above install the current `main` branch. Coming from 0.5.0? Read [Upgrading from 0.5.0](docs/mirroring.md#upgrading-from-050): results are now kept per folder, the default `timeout` is longer, and `migrate` deletes older export archives by default. Coming from 0.3.x? A few things changed on purpose (Python 3.11, no tokens in URLs, stricter checks): read [Upgrading from 0.3.x](docs/mirroring.md#upgrading-from-03x) before you update.
 
 ## Security
 

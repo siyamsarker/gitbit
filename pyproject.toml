@@ -1,6 +1,6 @@
 [project]
 name = "gitbit"
-version = "0.5.0"
+version = "0.6.0"
 description = "Mirror Git repositories with full ref fidelity and migrate GitLab projects between servers."
 readme = "README.md"
 # PEP 639 license expression (the `{ file = ... }` table and License :: classifiers
