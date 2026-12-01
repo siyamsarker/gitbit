@@ -1137,40 +1137,37 @@ class TestExport:
         )
         assert os.listdir(tmp_path) == []  # no archive, no '.part' left behind
 
-    INVALID_LENGTHS = ["-5", "+5", "1e9", " 5", "5 ", "5 5", "0x10", "", "\u00b2", "\u0663"]
+    MALFORMED_LENGTHS = ["-5", "+5", "1e9", " 5", "5 ", "5 5", "0x10", "", "\u00b2", "\u0663"]
 
     @responses.activate
-    @pytest.mark.parametrize("length", INVALID_LENGTHS)
-    def test_an_invalid_content_length_is_not_a_size(
-        self, client: GitLabClient, tmp_path: Path, mocker: Any, length: str
+    @pytest.mark.parametrize("length", MALFORMED_LENGTHS)
+    @pytest.mark.parametrize("estimate", [None, 10])
+    def test_a_malformed_content_length_is_refused_before_writing(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any, length: str, estimate: Any
     ) -> None:
-        """A Content-Length that is not 1 to 18 ASCII digits (a sign, spaces,
-        hex, non-ASCII digits such as '\u00b2', which str.isdigit() accepts)
-        counts as absent: the estimate is used for the space check..."""
-        from gitbit.exceptions import DiskSpaceError
-
-        responses.get(
-            f"{API}/projects/7/export/download",
-            body=b"",
-            headers={"Content-Length": length},
-            auto_calculate_content_length=False,
-        )
-        mocker.patch("gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=1000))
-        with pytest.raises(DiskSpaceError, match="estimated from the project's size"):
-            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=10**6)
-        assert os.listdir(tmp_path) == []
-
-    @responses.activate
-    @pytest.mark.parametrize("length", INVALID_LENGTHS)
-    def test_an_invalid_content_length_is_absent_for_the_length_check_too(
-        self, client: GitLabClient, tmp_path: Path, mocker: Any, length: str
-    ) -> None:
-        """...and for the truncation check: the header is parsed once."""
+        """A Content-Length that is present but not 1 to 18 ASCII digits (a
+        sign, spaces, hex, empty, non-ASCII digits such as '\u00b2', which
+        str.isdigit() accepts) is an error, never an absent size."""
         responses.get(
             f"{API}/projects/7/export/download",
             body=b"abc",
             headers={"Content-Length": length},
             auto_calculate_content_length=False,
+        )
+        write = mocker.patch.object(requests.Response, "iter_content", return_value=iter([b"ab"]))
+        with pytest.raises(GitLabAPIError, match="invalid Content-Length from the server"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        write.assert_not_called()
+        assert os.listdir(tmp_path) == []  # no archive, no '.part'
+
+    @responses.activate
+    def test_an_absent_content_length_is_allowed(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Without the header (e.g. a chunked answer) nothing is compared;
+        check_archive's gzip CRC and length check still guards the archive."""
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", auto_calculate_content_length=False
         )
         mocker.patch.object(requests.Response, "iter_content", return_value=iter([b"ab"]))
         mocker.patch("gitbit.gitlab_api.shutil.disk_usage", side_effect=AssertionError)

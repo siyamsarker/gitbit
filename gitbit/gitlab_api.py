@@ -931,10 +931,9 @@ class GitLabClient:
         from the project statistics); with neither, nothing is checked (a
         full disk is still caught while writing: ENOSPC, below). The header
         is parsed once (_content_length) for this check and the length
-        check: a value that is not 1 to _LENGTH_DIGITS ASCII digits counts as
-        absent for both, except a longer all-digit one, which is larger than
-        any disk (DiskSpaceError). The archive holds a whole project, so
-        before any request is sent:
+        check; a header that is present but malformed is refused before
+        anything is written. The archive holds a whole project, so before
+        any request is sent:
 
           - `dest` must not be a symbolic link,
           - a stale '.part' from an interrupted run is removed only if it is
@@ -947,7 +946,8 @@ class GitLabClient:
         its '.part' file.
 
         Raises:
-            GitLabAPIError:  On HTTP errors or a truncated download.
+            GitLabAPIError:  On HTTP errors, a malformed Content-Length or a
+                             truncated download.
             DiskSpaceError:  If the disk is full, or has too little free space
                              for the archive (not retried by migrate).
             UnsafePathError: If `dest` or '<dest>.part' is not safe to write.
@@ -977,7 +977,7 @@ class GitLabClient:
             resp = self._request("GET", f"/projects/{project_id}/export/download", stream=True)
             resp = _required(resp, f"GET /projects/{project_id}/export/download")
             try:
-                expected = _content_length(resp.headers.get("Content-Length", ""), dest)
+                expected = _content_length(resp.headers.get("Content-Length"), dest)
                 if expected is not None:
                     _check_free_space(dest, expected, "the size the server sent")
                 elif estimate:
@@ -1086,19 +1086,29 @@ class GitLabClient:
         return dict(resp.json())
 
 
-def _content_length(value: str, dest: str) -> Optional[int]:
-    """The archive size a Content-Length header gives, or None (absent or invalid).
+def _content_length(value: Optional[str], dest: str) -> Optional[int]:
+    """The archive size a Content-Length header gives; None if there is none.
 
-    Valid: 1 to _LENGTH_DIGITS ASCII digits (str.isdigit() alone also accepts
-    e.g. '\u00b2' and Arabic-Indic digits). A sign, spaces, any other
-    character, or an empty value: None. More ASCII digits than that is more
-    bytes than any disk holds.
+    Absent (None, e.g. a chunked answer) is allowed: nothing can be compared
+    then, and check_archive's gzip CRC32 and length check still catches a
+    truncated or corrupt archive. Valid: 1 to _LENGTH_DIGITS ASCII digits
+    (str.isdigit() alone also accepts e.g. '\u00b2' and Arabic-Indic digits).
+    Anything else that is present is refused: a server or proxy sending a
+    malformed length is not trusted with the archive.
 
     Raises:
-        DiskSpaceError: For an all-ASCII-digit value longer than _LENGTH_DIGITS.
+        GitLabAPIError: For a present but malformed value (a sign, spaces,
+                        other characters, or empty); the message never quotes it.
+        DiskSpaceError: For an all-ASCII-digit value longer than _LENGTH_DIGITS:
+                        more bytes than any disk holds.
     """
-    if not (value.isascii() and value.isdigit()):
+    if value is None:
         return None
+    if not (value.isascii() and value.isdigit()):
+        raise GitLabAPIError(
+            "Export download refused: invalid Content-Length from the server (not a plain "
+            "number of bytes)"
+        )
     if len(value) > _LENGTH_DIGITS:
         raise DiskSpaceError(
             f"Insufficient disk space at {os.path.dirname(dest) or '.'} for the export "

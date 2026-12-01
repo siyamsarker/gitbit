@@ -1530,6 +1530,23 @@ class TestDownloadRetry:
         result = world.run()
         assert not result.success and "connection reset" in result.message
 
+    def test_a_malformed_content_length_is_retried(self, world: World) -> None:
+        """GitLabClient refuses a malformed Content-Length with a GitLabAPIError;
+        like any download failure it is retried (_DOWNLOAD_ATTEMPTS), then fails."""
+        from gitbit.gitlab_api import _content_length
+
+        attempts = {"n": 0}
+
+        def malformed(project_id: int, dest: str, **kw: Any) -> int:
+            attempts["n"] += 1
+            _content_length("+5", dest)
+            raise AssertionError("not refused")  # pragma: no cover
+
+        world.src.download_export = malformed  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "invalid Content-Length from the server" in result.message
+        assert attempts["n"] == migrate._DOWNLOAD_ATTEMPTS == 3
+
     def test_full_disk_is_not_retried(self, world: World) -> None:
         """Audit M4: downloading again cannot help when the disk is full."""
         from gitbit.exceptions import DiskSpaceError
