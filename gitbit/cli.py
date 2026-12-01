@@ -487,6 +487,14 @@ _migrate_parallel_option = click.option(
     help=f"Number of projects to migrate concurrently (1-{MAX_MIGRATE_PARALLEL}). "
     "Overrides the config value.",
 )
+_preflight_parallel_option = click.option(
+    "--parallel",
+    default=None,
+    type=click.IntRange(1, MAX_MIGRATE_PARALLEL),
+    metavar="N",
+    help=f"Number of projects to check concurrently (1-{MAX_MIGRATE_PARALLEL}). "
+    "Overrides the config value parallel.",
+)
 _timeout_option = click.option(
     "--timeout",
     default=None,
@@ -1156,10 +1164,15 @@ def _print_findings(findings: list[Finding]) -> int:
     return errors
 
 
-def _preflight_or_exit(ctx: MigrationContext, projects: list[MigrationProject]) -> None:
-    """Run preflight, print the findings, and exit 1 if any error was found."""
+def _preflight_or_exit(
+    ctx: MigrationContext, projects: list[MigrationProject], parallel: int | None
+) -> None:
+    """Run preflight, print the findings, and exit 1 if any error was found.
+
+    `parallel`: projects checked at once (--parallel); None: the config's parallel.
+    """
     try:
-        findings = run_preflight(ctx, projects)
+        findings = run_preflight(ctx, projects, parallel=parallel)
     except GitMirrorError as e:
         _echo(f"Error: pre-flight could not complete: {e}", err=True)
         sys.exit(1)
@@ -1170,12 +1183,14 @@ def _preflight_or_exit(ctx: MigrationContext, projects: list[MigrationProject]) 
 
 @main.command("preflight")
 @_config_option
+@_preflight_parallel_option
 @_verbose_option
 @_only_option
 @_exclude_option
 @_force_overwrite_option
 def preflight_cmd(
     config_path: str,
+    parallel: int | None,
     verbose: bool,
     only: tuple[str, ...],
     exclude: tuple[str, ...],
@@ -1188,7 +1203,8 @@ def preflight_cmd(
     export/import settings, local git and git-lfs, disk space, each source
     project and destination path, LFS usage, data GitLab does not export,
     and members whose contributions will not map to the same user.
-    Exits 1 if anything would block 'gitbit migrate'.
+    Projects are checked concurrently (--parallel, default: the config's
+    parallel). Exits 1 if anything would block 'gitbit migrate'.
     """
     _setup_logging(verbose, "preflight")
     cfg, ctx = _load_migration(config_path, force_overwrite)
@@ -1197,7 +1213,7 @@ def preflight_cmd(
         sys.exit(1)
     _echo(f"Pre-flight for {len(selected)} project(s) from {config_path}")
     with _interruptible(f"gitbit preflight -c {shlex.quote(config_path)}"):
-        _preflight_or_exit(ctx, selected)
+        _preflight_or_exit(ctx, selected, parallel)
     _echo("Pre-flight passed.")
 
 
@@ -1253,7 +1269,7 @@ def migrate_cmd(
                     sys.exit(1)
                 if not selected:
                     sys.exit(0)
-                _preflight_or_exit(ctx, selected)
+                _preflight_or_exit(ctx, selected, parallel)
                 if not dry_run and not yes:
                     with cancel.default_sigint():  # Ctrl-C at the prompt aborts
                         click.confirm(

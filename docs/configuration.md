@@ -184,7 +184,7 @@ The `gitlab` block is required. `global` is optional.
 
 | Option | Default | What it does |
 | :--- | :--- | :--- |
-| `parallel` | `2` | Projects migrated at once. 1 to 8. Exports and imports run on the servers' background workers, so keep it low. |
+| `parallel` | `2` | Projects migrated at once, and projects `preflight` checks at once. 1 to 8. Exports and imports run on the servers' background workers, so keep it low. |
 | `timeout` | `3600` | Time limit in seconds for each git command, as in `repos.json`. At least 10. |
 | `stage_timeout` | `21600` | Seconds to wait for one export or one import to finish (6 hours). At least 60. |
 | `poll_interval` | `10` | Seconds between status checks while an export or import runs. At least 1. |

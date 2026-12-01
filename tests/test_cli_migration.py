@@ -69,6 +69,34 @@ class TestPreflightCommand:
         result = invoke("preflight", "-c", config)
         assert result.exit_code == 1 and "could not complete" in result.output
 
+    @pytest.mark.parametrize("args, workers", [((), None), (("--parallel", "6"), 6)])
+    def test_parallel_option(
+        self, config: str, mocker: Any, args: tuple[str, ...], workers: Any
+    ) -> None:
+        run = mocker.patch("gitbit.cli.run_preflight", return_value=[])
+        result = invoke("preflight", "-c", config, *args)
+        assert result.exit_code == 0, result.output
+        assert run.call_args.kwargs["parallel"] == workers  # None: the config's parallel
+
+    @pytest.mark.parametrize("value", ["0", "9", "-1", "x"])
+    def test_parallel_is_bounded_like_migrate(self, config: str, value: str) -> None:
+        result = invoke("preflight", "-c", config, "--parallel", value)
+        assert result.exit_code == 2
+        assert "--parallel" in result.output
+
+    def test_parallel_in_help(self) -> None:
+        result = invoke("preflight", "--help")
+        assert "--parallel N" in result.output
+        assert "Number of projects to check concurrently (1-8)" in result.output
+
+    def test_migrate_runs_preflight_with_its_parallel(
+        self, world: World, config: str, mocker: Any
+    ) -> None:
+        run = mocker.patch("gitbit.cli.run_preflight", return_value=[])
+        mocker.patch("gitbit.cli.run_parallel", return_value=[])
+        invoke("migrate", "-c", config, "--yes", "--parallel", "5")
+        assert run.call_args.kwargs["parallel"] == 5
+
 
 class TestMigrateCommand:
     def test_success_with_yes_records_state(self, world: World, config: str) -> None:

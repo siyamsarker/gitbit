@@ -581,3 +581,200 @@ class TestContributorScanSafety:
         # Issue 2 stopped at the budget; issue 3 and the merge request were not read.
         assert "comments of 3 item(s) not (fully) read: preflight_notes_limit = 3" in capped
         assert "comments cut at" not in capped
+
+
+class _Counting:
+    """Counts every API call a FakeGitLab gets (thread-safe), by method and path."""
+
+    def __init__(self, fake: Any) -> None:
+        import threading
+        from collections import Counter
+
+        self.calls: Counter[str] = Counter()
+        lock = threading.Lock()
+        for name in ("get", "get_or_none", "paginate", "count", "project", "namespace"):
+            original = getattr(fake, name)
+
+            def counted(*args: Any, _original: Any = original, _name: str = name, **kw: Any) -> Any:
+                with lock:
+                    self.calls[f"{_name} {args[0] if args else ''}"] += 1
+                return _original(*args, **kw)
+
+            setattr(fake, name, counted)
+
+
+def _many_projects(world: World, count: int = 12) -> None:
+    """Projects with different findings: issues with comments and links,
+    merge requests, members who do or do not map, existing destinations."""
+    from gitbit.config import MigrationProject
+
+    world.cfg.projects.clear()
+    world.src.users_list = [
+        {"id": 1, "username": "alice", "public_email": "alice@x"},
+        {"id": 2, "username": "bob", "public_email": ""},
+    ]
+    world.dst.users_list = [{"email": "alice@x"}]
+    for n in range(count):
+        path = f"g/p{n:02d}"
+        world.cfg.projects.append(MigrationProject(source_path=path))
+        project = world.src.add_project(path, statistics={"storage_size": 1000 * n})
+        issues = [
+            {"iid": i, "author": {"id": 1 + (i + n) % 3, "username": f"u{(i + n) % 3}"}}
+            for i in range(1, n % 4 + 2)
+        ]
+        world.src.set(project, "issues", issues)
+        world.src.set(project, "merge_requests", [{"iid": 1, "author": {"id": 2}}] * (n % 2))
+        world.src.set(project, "members/all", [{"id": 1 + n % 2, "username": "m"}])
+        world.src.set(project, "hooks", [{}] * (n % 3))
+        for issue in issues:
+            world.src.set(project, f"issues/{issue['iid']}/notes", [{"author": {"id": 3}}])
+            world.src.set(project, f"issues/{issue['iid']}/links", [{}] * (n % 2))
+        if n % 5 == 0:
+            world.dst.add_project(path, empty_repo=True)
+
+
+def _as_tuples(findings: list) -> list[tuple[str, str, str]]:
+    return [(f.level, f.scope, f.message) for f in findings]
+
+
+class TestParallel:
+    """Projects are checked concurrently (MigrationGlobal.parallel or
+    --parallel); the findings are exactly the serial ones, in project order."""
+
+    def test_same_findings_and_requests_as_serial(self, world: World) -> None:
+        _many_projects(world)
+        counters = (_Counting(world.src), _Counting(world.dst))
+        serial = run_preflight(world.ctx, world.cfg.projects, parallel=1)
+        serial_calls = [dict(c.calls) for c in counters]
+        for c in counters:
+            c.calls.clear()
+        for workers in (2, 5, 8):
+            assert _as_tuples(run_preflight(world.ctx, world.cfg.projects, parallel=workers)) == (
+                _as_tuples(serial)
+            )
+            assert [dict(c.calls) for c in counters] == serial_calls  # not one more request
+            for c in counters:
+                c.calls.clear()
+        scopes = [f.scope for f in serial if f.scope != "instance"]
+        assert scopes == sorted(scopes)  # project order as configured
+        assert len(set(scopes)) == 12
+
+    def test_projects_really_run_at_once(self, world: World) -> None:
+        """Four projects wait for each other: only a parallel run gets through."""
+        import threading
+
+        _many_projects(world, 4)
+        barrier = threading.Barrier(4, timeout=10)
+        original = world.src.project
+
+        def project(path_or_id: Any, **kw: Any) -> Any:
+            if isinstance(path_or_id, str):
+                barrier.wait()
+            return original(path_or_id, **kw)
+
+        world.src.project = project  # type: ignore[method-assign]
+        findings = run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        assert {f.scope for f in findings} >= {"g__p00", "g__p01", "g__p02", "g__p03"}
+
+    def test_workers_default_to_the_parallel_setting(self, world: World, mocker: Any) -> None:
+        from gitbit import preflight
+
+        _many_projects(world, 6)
+        pool = mocker.spy(preflight, "ThreadPoolExecutor")
+        world.cfg.global_config.parallel = 3
+        run_preflight(world.ctx, world.cfg.projects)
+        assert pool.call_args.kwargs["max_workers"] == 3
+        run_preflight(world.ctx, world.cfg.projects, parallel=8)
+        assert pool.call_args.kwargs["max_workers"] == 6  # never more than projects
+
+    def test_progress_line_per_project(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+        import re
+
+        _many_projects(world, 5)
+        caplog.set_level(logging.INFO, logger="gitbit.preflight")
+        run_preflight(world.ctx, world.cfg.projects, parallel=3)
+        lines = [r.getMessage() for r in caplog.records if r.name == "gitbit.preflight"]
+        progress = [line for line in lines if re.fullmatch(r"\[\d/5\] g/p\d\d checked", line)]
+        assert [line.split("]")[0] for line in progress] == [f"[{n}/5" for n in range(1, 6)]
+        assert sorted(line.split()[1] for line in progress) == [f"g/p{n:02d}" for n in range(5)]
+
+    def test_first_error_in_project_order_is_raised_and_no_thread_is_left(
+        self, world: World
+    ) -> None:
+        import threading
+
+        from gitbit.exceptions import GitLabAPIError
+
+        _many_projects(world, 8)
+        started: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/members/all"):
+                pid = int(path.split("/")[2])
+                name = world.src.projects[pid]["path_with_namespace"]
+                started.append(name)
+                if name in ("g/p01", "g/p02"):
+                    raise GitLabAPIError(f"GET {path} returned HTTP 500 ({name})")
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(GitLabAPIError, match=r"\(g/p01\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=2)
+        assert len(started) < 8  # no project starts after an error
+        assert not [t for t in threading.enumerate() if t.name.startswith("preflight")]
+
+    @pytest.mark.parametrize("signum", ["SIGINT", "SIGTERM"])
+    def test_interruption_stops_promptly_and_leaves_no_thread(
+        self, world: World, signum: str
+    ) -> None:
+        """Ctrl-C / SIGTERM (cancel.request) during a parallel preflight: the
+        running projects stop at their next check, none starts, and no
+        worker thread is left."""
+        import signal
+        import threading
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 12)
+        notes: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/notes"):
+                notes.append(path)
+                cancel.request(getattr(signal, signum))
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match=f"interrupted \\({signum}\\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        assert len(notes) <= 4  # each running project stopped at its next item
+        assert not [t for t in threading.enumerate() if t.name.startswith("preflight")]
+
+    def test_interruption_between_projects(self, world: World, mocker: Any) -> None:
+        """A request that comes while projects finish (no check fails) still
+        stops the run: the projects not started are never checked."""
+        import signal
+
+        from gitbit import cancel, preflight
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 6)
+        original = preflight._project_checks
+        checked: list[str] = []
+
+        def checks(ctx: Any, project: Any, *a: Any) -> Any:
+            checked.append(project.source_path)
+            result = original(ctx, project, *a)
+            cancel.request(signal.SIGTERM)
+            return result
+
+        mocker.patch.object(preflight, "_project_checks", side_effect=checks)
+        with pytest.raises(OperationCancelled, match="before every project was checked"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=1)
+        assert checked == ["g/p00"]

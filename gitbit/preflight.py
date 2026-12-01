@@ -18,6 +18,13 @@ members, and authors / assignees / commenters of issues and merge requests,
 who will not be mapped to the same user on the destination (see
 _contributor_findings for GitLab's rule; preflight_author_scan_limit caps
 the scan per project).
+
+Projects are checked concurrently (_check_projects), by MigrationGlobal.parallel
+worker threads or the --parallel option, each thread with its own HTTP
+session (GitLabClient._session). The findings are the same, in the same
+order (instance first, then each project in the configured order), as a
+serial run, with the same requests: each project's checks are independent
+and read-only, and the contributor scan's budgets are per project.
 """
 
 from __future__ import annotations
@@ -26,13 +33,14 @@ import logging
 import os
 import re
 import shutil
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import cancel, git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
-from .exceptions import GitMirrorError
+from .exceptions import GitMirrorError, OperationCancelled
 from .journal import load_journal
 from .migrate import (
     ARCHIVE_SUFFIX,
@@ -634,8 +642,78 @@ def _project_checks(
     return out, size
 
 
-def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> list[Finding]:
-    """Run every read-only check; return all findings (errors block migration)."""
+def _check_projects(
+    ctx: MigrationContext,
+    projects: list[MigrationProject],
+    workers: int,
+    check: Any,
+) -> list[tuple[list[Finding], int]]:
+    """check(project) for every project, `workers` at a time; results in project order.
+
+    Projects are started lazily, at most `workers` at once, like
+    sync.run_parallel. After Ctrl-C / SIGTERM (cancel.requested()) or an
+    error no project starts; the running ones end at their next
+    cancel.check() (the contributor scan checks before every item) or
+    finish, and the pool is shut down before this returns or raises, so no
+    worker thread is left. One INFO line is logged per finished project:
+    '[3/40] group/app checked'.
+
+    Raises:
+        Exception: The error of the first project, in the configured order,
+                   whose checks raised one.
+        OperationCancelled: Interrupted before every project was checked.
+    """
+    results: dict[int, tuple[list[Finding], int]] = {}
+    errors: dict[int, Exception] = {}
+    queue = iter(enumerate(projects))
+    running: dict[Future[tuple[list[Finding], int]], int] = {}
+
+    def one(project: MigrationProject) -> tuple[list[Finding], int]:
+        cancel.check(f"before the checks of {project.source_path}")
+        result: tuple[list[Finding], int] = check(project)
+        return result
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="preflight") as pool:
+
+        def start_next() -> None:
+            if errors or cancel.requested():
+                return
+            item = next(queue, None)
+            if item is not None:
+                running[pool.submit(one, item[1])] = item[0]
+
+        for _ in range(workers):
+            start_next()
+        while running:
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                index = running.pop(future)
+                try:
+                    results[index] = future.result()
+                except Exception as e:  # raised below, in project order
+                    errors[index] = e
+                    continue
+                logger.info(
+                    "[%d/%d] %s checked", len(results), len(projects), projects[index].source_path
+                )
+                start_next()
+    if errors:
+        raise errors[min(errors)]
+    if len(results) < len(projects):
+        raise OperationCancelled(
+            f"interrupted ({cancel.signal_name()}) before every project was checked"
+        )
+    return [results[index] for index in range(len(projects))]
+
+
+def run_preflight(
+    ctx: MigrationContext, projects: list[MigrationProject], parallel: Optional[int] = None
+) -> list[Finding]:
+    """Run every read-only check; return all findings (errors block migration).
+
+    `parallel`: projects checked at once (the --parallel option); default
+    MigrationGlobal.parallel. Never more threads than projects.
+    """
     findings, max_import_bytes = _instance_checks(
         ctx, (ctx.src.raw_version(), ctx.dst.raw_version())
     )
@@ -649,11 +727,14 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
     src_users = {u["id"]: u for u in ctx.src.users()}
     dst_emails = {str(u.get("email") or "").lower() for u in ctx.dst.users()} - {""}
 
+    workers = max(1, min(parallel or ctx.cfg.global_config.parallel, len(projects)))
     total = 0
-    for project in projects:
-        project_findings, size = _project_checks(
-            ctx, project, src_users, dst_emails, max_import_bytes
-        )
+    for project_findings, size in _check_projects(
+        ctx,
+        projects,
+        workers,
+        lambda project: _project_checks(ctx, project, src_users, dst_emails, max_import_bytes),
+    ):
         findings.extend(project_findings)
         total += size
 
