@@ -28,7 +28,7 @@ Gitbit does two jobs:
 
 <sub>A real run against two local demo servers. The source of `payments-api` was replaced by mistake with an almost empty repository, so Gitbit stopped that repository and kept its mirror and its destination as they were. The other three were mirrored as usual.</sub>
 
-> **Status:** the newest release is **0.6.0**. Mirroring and GitLab migration are tested end to end, including against real GitLab Community Edition servers. Gitbit is not on PyPI yet. The install commands below install the current `main` branch.
+> **Status:** the newest release is **0.6.0**. Mirroring and GitLab migration are tested end to end, including against real GitLab Community Edition servers. Gitbit is not on PyPI yet. The install commands below install the current `main` branch. New in 0.6.0: a safety net that stops a run from deleting most of a repository's branches and tags (override it with `--allow-deletions`), and disk-space checks for migrations.
 
 **Contents:** [Why Gitbit](#why-gitbit) · [Principles](#principles) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Features](#features) · [Screenshots](#screenshots) · [How it compares](#how-it-compares) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation) · [Versions and upgrading](#versions-and-upgrading) · [Security](#security) · [Contributing](#contributing) · [Licence and author](#licence-and-author)
 
@@ -213,7 +213,7 @@ Freeze the old server (no pushes or edits) while `migrate` runs; it asks for con
 
 ## Versions and upgrading
 
-The newest release is **0.6.0**. The install commands above install the current `main` branch. Coming from 0.5.0? Read [Upgrading from 0.5.0](docs/mirroring.md#upgrading-from-050): results are now kept per folder, the default `timeout` is longer, and `migrate` deletes older export archives by default. Coming from 0.3.x? A few things changed on purpose (Python 3.11, no tokens in URLs, stricter checks): read [Upgrading from 0.3.x](docs/mirroring.md#upgrading-from-03x) before you update.
+The newest release is **0.6.0**. The install commands above install the current `main` branch. Coming from 0.5.0? Read [Upgrading from 0.5.0](docs/mirroring.md#upgrading-from-050) first: among other things, the new safety net can stop a run that 0.5.0 let through, unknown config keys are refused, results are kept per folder, the default `timeout` is longer, and `migrate` deletes older export archives by default. Coming from 0.3.x? A few things changed on purpose (Python 3.11, no tokens in URLs, stricter checks): read [Upgrading from 0.3.x](docs/mirroring.md#upgrading-from-03x) before you update.
 
 ## Security
 

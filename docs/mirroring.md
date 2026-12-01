@@ -207,9 +207,28 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 
 These changes came in 0.6.0. They apply when you move from 0.5.0 to 0.6.0.
 
+Mirroring:
+
+- **A safety net stops mass deletions.** A fetch or push that would delete more than half of a repository's refs (at least 10 of them, or all of them) now stops that repository. So does a push that would move a branch or tag to unrelated history, or overwrite a destination commit the local mirror does not have. If the change is intended, run the same command again with `--allow-deletions`. See [Protection against mass deletion](security.md#protection-against-mass-deletion).
+- **Unknown config keys are refused.** A misspelled or old key in `repos.json` or `migrate.json` stops the command with `unknown setting` and the key's place in the file. Fix or remove the key; `gitbit validate -c repos.json` and `gitbit preflight -c migrate.json` find them.
 - **Results are now kept per folder.** `sync-all`, `import-all` and `export-all` save their results in `<mirrors_dir>/.gitbit-state.json`, and `migrate` in `<work_dir>/.gitbit-state.json`. The old `~/.gitbit/state.json` is no longer read or moved. So `status` and `--retry-failed` know only the results of runs made after the upgrade. You can delete `~/.gitbit/state.json` and `~/.gitbit/state.lock`.
+- **Each result is saved as soon as that repository or project finishes**, so a crash loses only the ones still running.
+- **A dry run saves no results.** `--dry-run` no longer changes what `status` and `--retry-failed` see.
 - **The default `timeout` is now 3600 seconds** (it was 300), the same as for `migrate`. It applies to `sync-all`, `import-all`, `export-all` and `sync`. A config file that sets `timeout` keeps its own value.
+- **`--parallel` and `--timeout` are checked like the config values.** `--parallel` must be 1 to 32 for the mirroring commands and 1 to 8 for `migrate` and `preflight`; `--timeout` must be at least 10. Other values are a usage error (exit code 2).
+- **A git command that times out is tried again only if it was the first try,** and a full disk on your machine (`No space left on device`) is not retried at all. Free space, then run `--retry-failed`.
+- **A folder in `mirrors_dir` that is not a Gitbit mirror is refused** (`exists but is not a gitbit mirror`). Move it away and run again; Gitbit clones a fresh mirror.
+- **git ignores repository variables from your shell.** `GIT_DIR`, `GIT_WORK_TREE` and the other variables that point git at a repository are not passed to the git commands Gitbit runs in a mirror.
+- **`export-all` refuses a mirror that tracks LFS files while `lfs` is false,** as `import-all` already did. Set `"lfs": true` for that repository.
+- **`gitbit logs --command` also accepts `preflight`, `migrate` and `verify`.**
+- **Sizes are shown in decimal units,** in `status` and in every message: 1 MB is 1,000,000 bytes and 1 GB is 1,000,000,000 bytes. The 1 GB of free space needed before a clone is now exactly 1,000,000,000 bytes.
+
+GitLab migration:
+
 - **`migrate` now deletes older export archives.** The new `keep_exports` setting defaults to `"last"`: once a project has migrated successfully, Gitbit keeps only the archive it imported and deletes the project's other archives in `<work_dir>/exports`. To keep every archive as before, set `"keep_exports": "all"` in the `global` section of `migrate.json`. See [Export archives](gitlab-migration.md#export-archives).
+- **New disk checks.** Before each export download, Gitbit checks that there is room for the archive, and before the git sync clones a mirror, that there is room for the project. A project that does not fit fails with `Insufficient disk space at ...` before anything is written. The archive check no longer uses the system temp folder.
+- **`preflight` checks several projects at once** (`parallel`, or the new `--parallel N`) and logs a line as each project finishes. `migrate --parallel N` sets this for its pre-flight too.
+- **An export download with a malformed size header fails** (`invalid Content-Length from the server`) and is tried again, up to 3 times in all.
 
 ## Upgrading from 0.3.x
 
