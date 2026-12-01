@@ -510,24 +510,30 @@ _EXPORTED_SIZES = (
 def statistics_size(source: dict[str, Any], keys: Iterable[str]) -> Optional[int]:
     """The sum of the `keys` of a project's statistics, in bytes; None if unknown.
 
-    The values are server data. Unknown means: no statistics object, none of
-    the keys sent (null counts as not sent), or ANY sent value that is not
-    an int >= 0 (a bool, a negative number, a string, a float). Skipping
-    only the bad value would understate the size and weaken the disk check;
-    unknown makes the caller use its documented fallback instead, as an
-    invalid Content-Length does in GitLabClient.download_export.
+    The values are server data. Only ints >= 0 count; any other sent value (a
+    bool, a negative number, a string, a float) is skipped with a warning
+    naming its key. The sum is then a lower bound of the real size, still
+    better than no disk check at all. null counts as not sent. None only
+    when there is no statistics object or no valid value at all.
     """
     stats = source.get("statistics")
     if not isinstance(stats, dict):
         return None
-    total, found = 0, False
+    total, found, invalid = 0, False, []
     for key in keys:
         value = stats.get(key)
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            return None
+            invalid.append(key)
+            continue
         total, found = total + value, True
+    if invalid:
+        logger.warning(
+            "invalid project statistics ignored: %s (sizes must be whole numbers of 0 or more); "
+            "the size estimate is a lower bound",
+            ", ".join(invalid),
+        )
     return total if found else None
 
 
@@ -1103,8 +1109,8 @@ _MIRRORED_SIZES = ("repository_size", "wiki_size", "lfs_objects_size")
 def _parity_space_gb(source: dict[str, Any]) -> float:
     """Free space (GB of 1024**3 bytes) the parity step needs before it clones:
     max(git_ops.MIN_FREE_GB, 1.1 x the mirrored sizes from the source project's
-    statistics), rounded up to 0.01 GB. Unknown sizes (statistics_size: missing
-    or invalid statistics) count as 0, so MIN_FREE_GB applies."""
+    statistics), rounded up to 0.01 GB. Invalid sizes are skipped
+    (statistics_size); with no valid one, MIN_FREE_GB applies."""
     size = statistics_size(source, _MIRRORED_SIZES) or 0
     return max(git_ops.MIN_FREE_GB, math.ceil(size * 1.1 / 1024**3 * 100) / 100)
 

@@ -1170,13 +1170,13 @@ class TestParityDiskSpace:
         assert not result.success and "need 1.0 GB" in result.message
 
     @pytest.mark.parametrize("bad", [True, -(10**12), "3000000000", 2.5e9])
-    def test_an_invalid_statistic_falls_back_to_1_gb(self, world: World, bad: Any) -> None:
-        """An invalid size (a bool, negative, string or float) makes the
-        project's size unknown: the usual 1 GB applies, as without statistics."""
+    def test_an_invalid_statistic_is_skipped(self, world: World, bad: Any) -> None:
+        """An invalid size (a bool, negative, string or float) is skipped; the
+        valid ones still count. Nothing valid: the usual 1 GB applies."""
         stats = {"repository_size": 5 * self.GB, "wiki_size": bad, "lfs_objects_size": 0}
-        assert migrate._parity_space_gb({"statistics": stats}) == 1.0
+        assert migrate._parity_space_gb({"statistics": stats}) == 5.5
+        assert migrate._parity_space_gb({"statistics": {"wiki_size": bad}}) == 1.0
         assert migrate._parity_space_gb({"statistics": bad}) == 1.0
-        assert migrate._parity_space_gb({"statistics": {"repository_size": 5 * self.GB}}) == 5.5
 
     def test_existing_mirror_is_not_checked(self, world: World, mocker: Any) -> None:
         """A fetch into an existing mirror only adds what changed."""
@@ -1566,14 +1566,19 @@ class TestDownloadRetry:
         "bad",
         [True, False, -1, -(10**12), "3000", 3.5, [1], {"a": 1}],
     )
-    def test_an_invalid_statistic_makes_the_estimate_unknown(self, world: World, bad: Any) -> None:
+    def test_an_invalid_statistic_is_skipped(
+        self, world: World, bad: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Server data: a bool (an int in Python), a negative number, a string
-        or a float would lower or fake the estimate, so the whole estimate is
-        unknown (None: the check then relies on Content-Length alone)."""
+        or a float is skipped, with a warning; the valid sizes still make an
+        estimate (a lower bound), so the check is not skipped."""
         world.sp["statistics"] = {"repository_size": 3000, "wiki_size": bad, "snippets_size": 6}
-        assert migrate.export_estimate(world.sp) is None
+        assert migrate.export_estimate(world.sp) == 3006
+        assert "invalid project statistics ignored: wiki_size" in caplog.text
         world.sp["statistics"] = {"repository_size": 3000, "uploads_size": None}
         assert migrate.export_estimate(world.sp) == 3000  # null: not sent
+        world.sp["statistics"] = {"repository_size": bad, "wiki_size": bad}
+        assert migrate.export_estimate(world.sp) is None  # no valid value at all
         world.sp["statistics"] = bad
         assert migrate.export_estimate(world.sp) is None
 

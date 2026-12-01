@@ -1039,22 +1039,90 @@ class TestExport:
         )
         assert os.listdir(tmp_path) == []  # no archive, no '.part' left behind
 
+    INVALID_LENGTHS = ["-5", "+5", "1e9", " 5", "5 ", "5 5", "0x10", "", "\u00b2", "\u0663"]
+
     @responses.activate
-    @pytest.mark.parametrize("length", ["-5", "+5", "1e9", " 5", "0x10", "1" * 19, "\u0663"])
+    @pytest.mark.parametrize("length", INVALID_LENGTHS)
     def test_an_invalid_content_length_is_not_a_size(
         self, client: GitLabClient, tmp_path: Path, mocker: Any, length: str
     ) -> None:
-        """A negative, signed, non-decimal or absurd (over 18 digits)
-        Content-Length is not used as the size: the estimate is used instead."""
+        """A Content-Length that is not 1 to 18 ASCII digits (a sign, spaces,
+        hex, non-ASCII digits such as '\u00b2', which str.isdigit() accepts)
+        counts as absent: the estimate is used for the space check..."""
         from gitbit.exceptions import DiskSpaceError
 
         responses.get(
-            f"{API}/projects/7/export/download", body=b"", headers={"Content-Length": length}
+            f"{API}/projects/7/export/download",
+            body=b"",
+            headers={"Content-Length": length},
+            auto_calculate_content_length=False,
         )
         mocker.patch("gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=1000))
         with pytest.raises(DiskSpaceError, match="estimated from the project's size"):
             client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=10**6)
         assert os.listdir(tmp_path) == []
+
+    @responses.activate
+    @pytest.mark.parametrize("length", INVALID_LENGTHS)
+    def test_an_invalid_content_length_is_absent_for_the_length_check_too(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any, length: str
+    ) -> None:
+        """...and for the truncation check: the header is parsed once."""
+        responses.get(
+            f"{API}/projects/7/export/download",
+            body=b"abc",
+            headers={"Content-Length": length},
+            auto_calculate_content_length=False,
+        )
+        mocker.patch.object(requests.Response, "iter_content", return_value=iter([b"ab"]))
+        mocker.patch("gitbit.gitlab_api.shutil.disk_usage", side_effect=AssertionError)
+        assert client.download_export(7, str(tmp_path / "a.tar.gz")) == 2
+
+    @responses.activate
+    @pytest.mark.parametrize("estimate", [None, 10])
+    def test_an_over_long_content_length_is_larger_than_any_disk(
+        self, client: GitLabClient, tmp_path: Path, estimate: Any
+    ) -> None:
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(
+            f"{API}/projects/7/export/download",
+            body=b"",
+            headers={"Content-Length": "1" * 19},
+            auto_calculate_content_length=False,
+        )
+        with pytest.raises(DiskSpaceError) as e:
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        assert str(e.value) == (
+            f"Insufficient disk space at {tmp_path} for the export archive: the server sent a "
+            "size of 19 digits (Content-Length), larger than any disk. Check the source "
+            "server's export, then re-run"
+        )
+        assert os.listdir(tmp_path) == []
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "chunks, error", [([b"abc"], None), ([b"ab"], "truncated: got 2 of 3")]
+    )
+    def test_one_parsed_length_for_the_space_and_the_length_check(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any, chunks: list, error: Any
+    ) -> None:
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", headers={"Content-Length": "3"}
+        )
+        mocker.patch.object(requests.Response, "iter_content", return_value=iter(chunks))
+        usage = mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=10**12)
+        )
+        dest = tmp_path / "a.tar.gz"
+        if error:
+            with pytest.raises(GitLabAPIError, match=error):
+                client.download_export(7, str(dest))
+            assert os.listdir(tmp_path) == []
+        else:
+            assert client.download_export(7, str(dest)) == 3
+            assert dest.read_bytes() == b"abc"
+        usage.assert_called_once_with(str(tmp_path))
 
     @pytest.mark.parametrize("estimate", [-1, True, "5"])
     def test_an_invalid_estimate_is_refused(

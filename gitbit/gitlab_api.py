@@ -894,9 +894,12 @@ class GitLabClient:
         the first byte is written, the free space in `dest`'s folder must be
         at least the archive's size plus _DOWNLOAD_MARGIN: the size is the
         response's Content-Length, or else `estimate` (the caller's guess
-        from the project statistics); with neither, nothing is checked. A
-        Content-Length that is not 1 to _LENGTH_DIGITS decimal digits is not
-        a size (the estimate is used). The archive holds a whole project, so
+        from the project statistics); with neither, nothing is checked (a
+        full disk is still caught while writing: ENOSPC, below). The header
+        is parsed once (_content_length) for this check and the length
+        check: a value that is not 1 to _LENGTH_DIGITS ASCII digits counts as
+        absent for both, except a longer all-digit one, which is larger than
+        any disk (DiskSpaceError). The archive holds a whole project, so
         before any request is sent:
 
           - `dest` must not be a symbolic link,
@@ -939,10 +942,10 @@ class GitLabClient:
         try:
             resp = self._request("GET", f"/projects/{project_id}/export/download", stream=True)
             resp = _required(resp, f"GET /projects/{project_id}/export/download")
-            expected = resp.headers.get("Content-Length", "")
             try:
-                if expected.isascii() and expected.isdigit() and len(expected) <= _LENGTH_DIGITS:
-                    _check_free_space(dest, int(expected), "the size the server sent")
+                expected = _content_length(resp.headers.get("Content-Length", ""), dest)
+                if expected is not None:
+                    _check_free_space(dest, expected, "the size the server sent")
                 elif estimate:
                     _check_free_space(dest, estimate, "estimated from the project's size")
                 with fh:
@@ -963,7 +966,7 @@ class GitLabClient:
                 ) from e
             finally:
                 resp.close()
-            if expected.isdigit() and int(expected) != written:
+            if expected is not None and expected != written:
                 raise GitLabAPIError(
                     f"Export download truncated: got {written} of {expected} bytes"
                 )
@@ -1047,6 +1050,28 @@ class GitLabClient:
         resp = self._request("PUT", f"/projects/{project_id}", data=attributes)
         resp = _required(resp, f"PUT /projects/{project_id}")
         return dict(resp.json())
+
+
+def _content_length(value: str, dest: str) -> Optional[int]:
+    """The archive size a Content-Length header gives, or None (absent or invalid).
+
+    Valid: 1 to _LENGTH_DIGITS ASCII digits (str.isdigit() alone also accepts
+    e.g. '\u00b2' and Arabic-Indic digits). A sign, spaces, any other
+    character, or an empty value: None. More ASCII digits than that is more
+    bytes than any disk holds.
+
+    Raises:
+        DiskSpaceError: For an all-ASCII-digit value longer than _LENGTH_DIGITS.
+    """
+    if not (value.isascii() and value.isdigit()):
+        return None
+    if len(value) > _LENGTH_DIGITS:
+        raise DiskSpaceError(
+            f"Insufficient disk space at {os.path.dirname(dest) or '.'} for the export "
+            f"archive: the server sent a size of {len(value)} digits (Content-Length), larger "
+            "than any disk. Check the source server's export, then re-run"
+        )
+    return int(value)
 
 
 def _check_free_space(dest: str, size: int, source: str) -> None:
