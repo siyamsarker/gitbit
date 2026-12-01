@@ -505,6 +505,104 @@ def storage_client(sleeps: list) -> GitLabClient:
     )
 
 
+def _in_thread(func: Callable[[], Any]) -> Any:
+    """func()'s result, run in a new thread (an exception is re-raised here)."""
+    import threading
+
+    out: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            out["value"] = func()
+        except BaseException as e:  # pragma: no cover - re-raised below
+            out["error"] = e
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(10)
+    if "error" in out:  # pragma: no cover
+        raise out["error"]
+    return out["value"]
+
+
+class TestThreads:
+    """requests.Session is not documented as thread-safe, and migrate and
+    preflight share one GitLabClient per server across worker threads: each
+    thread gets its own Session, configured exactly like the first."""
+
+    def test_each_thread_has_its_own_identically_configured_session(self) -> None:
+        c = GitLabClient(BASE, "glpat-thread-token", ca_bundle="/ca.pem")
+        main = c._session
+        assert c._session is main  # one per thread, kept
+        other = _in_thread(lambda: c._session)
+        assert other is not main
+        for session in (main, other):
+            assert session.headers["PRIVATE-TOKEN"] == "glpat-thread-token"
+            assert session.verify == "/ca.pem"
+            assert session.trust_env is True  # proxy variables keep working
+            assert session.max_redirects == requests.Session().max_redirects
+        assert dict(other.headers) == dict(main.headers)
+
+    def test_an_injected_session_serves_every_thread(self) -> None:
+        injected = requests.Session()
+        c = GitLabClient(BASE, "glpat-thread-token", session=injected)
+        assert c._session is injected
+        assert _in_thread(lambda: c._session) is injected
+        assert injected.headers["PRIVATE-TOKEN"] == "glpat-thread-token"
+
+    def test_a_finished_threads_session_is_closed(self, mocker: Any) -> None:
+        import gc
+
+        c = GitLabClient(BASE, "glpat-thread-token")
+        close = mocker.spy(requests.Session, "close")
+        session_id = _in_thread(lambda: id(c._session))
+        gc.collect()
+        assert [id(call.args[0]) for call in close.call_args_list] == [session_id]
+
+    @responses.activate
+    def test_concurrent_requests_and_redirects(self, storage_client: GitLabClient) -> None:
+        """Many threads at once: every answer reaches its own caller, each
+        thread uses only its own session, and the token never leaves the
+        server's origin on a redirect followed in a worker thread."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        foreign = "https://objects.example.net/bucket/x"
+        for n in range(40):
+            responses.get(f"{API}/projects/{n}", json={"id": n})
+        responses.get(f"{API}/user", status=302, headers={"Location": foreign})
+        responses.get(foreign, json={"username": "u"})
+        used: dict[int, set[int]] = {}
+        original = requests.Session.request
+
+        def request(session: requests.Session, *a: Any, **k: Any) -> Any:
+            import threading
+
+            used.setdefault(threading.get_ident(), set()).add(id(session))
+            return original(session, *a, **k)
+
+        with mock_request(request):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                found = list(pool.map(lambda n: storage_client.project(n), range(40)))
+                users = list(pool.map(lambda _: storage_client.current_user(), range(8)))
+        assert [p["id"] for p in found if p] == list(range(40))
+        assert users == [{"username": "u"}] * 8
+        assert all(len(ids) == 1 for ids in used.values())  # one session per thread
+        assert len({i for ids in used.values() for i in ids}) == len(used)  # never shared
+        for call in responses.calls:
+            sent = call.request.headers.get("PRIVATE-TOKEN")
+            assert sent == ("glpat-api-token-xyz" if call.request.url.startswith(API) else None)
+
+
+@contextmanager
+def mock_request(replacement: Callable[..., Any]) -> Iterator[None]:
+    original = requests.Session.request
+    requests.Session.request = replacement  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        requests.Session.request = original  # type: ignore[method-assign]
+
+
 class TestRedirects:
     """Redirects are followed by gitbit itself so PRIVATE-TOKEN never leaves the server."""
 

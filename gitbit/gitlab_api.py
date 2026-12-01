@@ -86,7 +86,9 @@ import os
 import re
 import shutil
 import socket
+import threading
 import time
+import weakref
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -353,7 +355,9 @@ class GitLabClient:
         token:     Personal access token (admin, 'api' scope).
         ca_bundle: Optional PEM CA bundle path for TLS verification.
         timeout:   Seconds allowed for connecting and for each read.
-        session:   Optional requests.Session (tests inject one).
+        session:   Optional requests.Session (tests inject one); it then serves
+                   every thread. Without one, each thread gets its own (see
+                   _session).
         sleep:     Sleep function used between retries (tests inject a no-op).
         clock:     Current Unix time; used to turn an HTTP-date Retry-After
                    into a delay (tests inject a fixed clock).
@@ -391,11 +395,41 @@ class GitLabClient:
         self.timeout = timeout
         self._sleep = sleep
         self._clock = clock
-        self._session = session or requests.Session()
-        self._session.headers["PRIVATE-TOKEN"] = token
+        self._token = token
         # Passed as verify= on every request; see the module docstring.
         self._verify: str | bool = ca_bundle if ca_bundle else True
-        self._session.verify = self._verify
+        self._local = threading.local()
+        self._injected = self._configure(session) if session is not None else None
+
+    def _configure(self, session: requests.Session) -> requests.Session:
+        """Give a Session the token header and TLS setting; everything else
+        (trust_env, adapters, redirect limit) stays requests' default. Redirects
+        are never left to the Session: _send passes allow_redirects=False."""
+        session.headers["PRIVATE-TOKEN"] = self._token
+        session.verify = self._verify
+        return session
+
+    @property
+    def _session(self) -> requests.Session:
+        """The calling thread's Session (the injected one, if any, for all threads).
+
+        requests does not document Session as thread-safe (its cookie jar and
+        connection pools are shared state), and migrate and preflight share
+        one client per server across worker threads. So each thread gets its
+        own Session, configured by _configure exactly like every other; all
+        security behaviour (token only to the configured origin, verify= on
+        every request, the redirect rules) is per request in _request/_send,
+        not in the Session. A thread's Session is closed when the thread
+        object goes away (weakref.finalize), releasing its connections.
+        """
+        if self._injected is not None:
+            return self._injected
+        session: Optional[requests.Session] = getattr(self._local, "session", None)
+        if session is None:
+            session = self._configure(requests.Session())
+            self._local.session = session
+            weakref.finalize(threading.current_thread(), session.close)
+        return session
 
     # ------------------------------------------------------------------
     # Transport
