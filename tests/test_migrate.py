@@ -1124,6 +1124,69 @@ class TestGitFollowRedirects:
         assert values["http.followRedirects"] == "initial"
 
 
+class TestParityDiskSpace:
+    """Before the parity sync clones the mirrors, free space must cover the
+    project: max(1 GB, (repository_size + wiki_size + lfs_objects_size) x 1.1),
+    sizes from the source project's statistics (bytes)."""
+
+    GB = 10**9  # decimal, as every size gitbit shows
+
+    def _sized(self, world: World) -> None:
+        world.project.lfs = True
+        world.sp["statistics"] = {
+            "storage_size": 50 * self.GB,  # not what a mirror holds
+            "repository_size": 2 * self.GB,
+            "wiki_size": self.GB // 2,
+            "lfs_objects_size": self.GB // 2,
+        }
+
+    def test_too_little_space_fails_before_the_clone(self, world: World, mocker: Any) -> None:
+        self._sized(world)
+        usage = mocker.patch(
+            "gitbit.git_ops.shutil.disk_usage", return_value=mocker.Mock(free=3 * self.GB)
+        )
+        result = world.run()
+        assert not result.success
+        mirrors = world.cfg.global_config.mirrors_dir
+        assert result.message.startswith(
+            f"Insufficient disk space at {mirrors}: 3.00 GB free, need 3.30 GB"
+        )
+        usage.assert_called_once_with(mirrors)
+        world.sync.assert_not_called()
+        saved = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert saved is not None and saved.failed_stage == "parity"
+
+    def test_enough_space_clones(self, world: World, mocker: Any) -> None:
+        self._sized(world)
+        mocker.patch(
+            "gitbit.git_ops.shutil.disk_usage", return_value=mocker.Mock(free=int(3.31 * self.GB))
+        )
+        assert world.run().success
+        world.sync.assert_called()
+
+    def test_small_project_needs_the_usual_1_gb(self, world: World, mocker: Any) -> None:
+        mocker.patch("gitbit.git_ops.shutil.disk_usage", return_value=mocker.Mock(free=self.GB - 1))
+        result = world.run()
+        assert not result.success and "999.9 MB free, need 1.00 GB" in result.message
+
+    @pytest.mark.parametrize("bad", [True, -(10**12), "3000000000", 2.5e9, 2**63, 10**400])
+    def test_an_invalid_statistic_is_skipped(self, world: World, bad: Any) -> None:
+        """An invalid size (a bool, negative, string or float) is skipped; the
+        valid ones still count. Nothing valid: the usual 1 GB applies."""
+        stats = {"repository_size": 5 * self.GB, "wiki_size": bad, "lfs_objects_size": 0}
+        assert migrate._parity_space_gb({"statistics": stats}) == 5.5
+        assert migrate._parity_space_gb({"statistics": {"wiki_size": bad}}) == 1.0
+        assert migrate._parity_space_gb({"statistics": bad}) == 1.0
+
+    def test_existing_mirror_is_not_checked(self, world: World, mocker: Any) -> None:
+        """A fetch into an existing mirror only adds what changed."""
+        self._sized(world)
+        os.makedirs(os.path.join(world.cfg.global_config.mirrors_dir, "g__app"))
+        mocker.patch("gitbit.git_ops.shutil.disk_usage", side_effect=AssertionError("checked"))
+        mocker.patch("gitbit.migrate.fsck_check", return_value=None)  # not a real mirror
+        assert world.run().success
+
+
 class TestParitySyncConfig:
     """Internal RepoConfig objects inherit allow_insecure_http and never raise raw errors."""
 
@@ -1310,6 +1373,7 @@ class TestOwnedWorkDirectories:
         old.write_bytes(b"old archive")
         old.chmod(0o644)
         world.cfg.global_config.work_dir = str(work)
+        world.cfg.global_config.keep_exports = "all"  # keep the old archive to look at
         assert world.run().success
         for d in (work, work / "exports", work / "reports", work / "mirrors"):
             assert stat.S_IMODE(d.stat().st_mode) == 0o700, d
@@ -1448,23 +1512,40 @@ class TestDownloadRetry:
         attempts = {"n": 0}
         original = world.src.download_export
 
-        def flaky(project_id: int, dest: str) -> int:
+        def flaky(project_id: int, dest: str, **kw: Any) -> int:
             attempts["n"] += 1
             if attempts["n"] < 3:
                 raise GitLabAPIError("Export download failed: connection reset")
-            return original(project_id, dest)
+            return original(project_id, dest, **kw)
 
         world.src.download_export = flaky  # type: ignore[method-assign]
         assert world.run().success
         assert attempts["n"] == 3
 
     def test_download_gives_up(self, world: World) -> None:
-        def broken(project_id: int, dest: str) -> int:
+        def broken(project_id: int, dest: str, **kw: Any) -> int:
             raise GitLabAPIError("Export download failed: connection reset")
 
         world.src.download_export = broken  # type: ignore[method-assign]
         result = world.run()
         assert not result.success and "connection reset" in result.message
+
+    def test_a_malformed_content_length_is_retried(self, world: World) -> None:
+        """GitLabClient refuses a malformed Content-Length with a GitLabAPIError;
+        like any download failure it is retried (_DOWNLOAD_ATTEMPTS), then fails."""
+        from gitbit.gitlab_api import _content_length
+
+        attempts = {"n": 0}
+
+        def malformed(project_id: int, dest: str, **kw: Any) -> int:
+            attempts["n"] += 1
+            _content_length("+5", dest)
+            raise AssertionError("not refused")  # pragma: no cover
+
+        world.src.download_export = malformed  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "invalid Content-Length from the server" in result.message
+        assert attempts["n"] == migrate._DOWNLOAD_ATTEMPTS == 3
 
     def test_full_disk_is_not_retried(self, world: World) -> None:
         """Audit M4: downloading again cannot help when the disk is full."""
@@ -1472,7 +1553,7 @@ class TestDownloadRetry:
 
         attempts = {"n": 0}
 
-        def full(project_id: int, dest: str) -> int:
+        def full(project_id: int, dest: str, **kw: Any) -> int:
             attempts["n"] += 1
             raise DiskSpaceError("No space left on device writing the export archive")
 
@@ -1480,6 +1561,64 @@ class TestDownloadRetry:
         result = world.run()
         assert not result.success and "No space left on device" in result.message
         assert attempts["n"] == 1
+
+    def test_download_gets_the_export_size_estimate(self, world: World) -> None:
+        """Without a Content-Length, the free-space check before the download
+        uses what the export carries, from the project statistics (GET
+        /projects/:id?statistics=true, sizes in bytes)."""
+        world.sp["statistics"] = {
+            "storage_size": 10**12,  # job artifacts, packages, ...: not exported
+            "repository_size": 3000,
+            "wiki_size": 200,
+            "lfs_objects_size": 40000,
+            "uploads_size": 500000,
+            "snippets_size": 6,
+            "job_artifacts_size": 10**11,
+        }
+        world.project.lfs = True
+        assert world.run().success
+        assert world.src.download_estimates == [543206]
+
+    @pytest.mark.parametrize(
+        "bad",
+        [True, False, -1, -(10**12), "3000", 3.5, [1], {"a": 1}, 2**63, 10**400],
+    )
+    def test_an_invalid_statistic_is_skipped(
+        self, world: World, bad: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Server data: a bool (an int in Python), a negative number, a string
+        or a float is skipped, with a warning; the valid sizes still make an
+        estimate (a lower bound), so the check is not skipped."""
+        world.sp["statistics"] = {"repository_size": 3000, "wiki_size": bad, "snippets_size": 6}
+        assert migrate.export_estimate(world.sp) == 3006
+        assert "invalid project statistics ignored: wiki_size" in caplog.text
+        world.sp["statistics"] = {"repository_size": 3000, "uploads_size": None}
+        assert migrate.export_estimate(world.sp) == 3000  # null: not sent
+        world.sp["statistics"] = {"repository_size": bad, "wiki_size": bad}
+        assert migrate.export_estimate(world.sp) is None  # no valid value at all
+        world.sp["statistics"] = bad
+        assert migrate.export_estimate(world.sp) is None
+
+    def test_a_huge_statistic_never_breaks_the_run(self, world: World) -> None:
+        """10**400 is an int >= 0, but no disk holds it and float arithmetic on
+        it overflows: above 2**63 - 1 a size is invalid, like a negative one."""
+        world.sp["statistics"] = {"repository_size": 10**400, "wiki_size": 2**63 - 1}
+        assert migrate.export_estimate(world.sp) == 2**63 - 1
+        world.sp["statistics"] = {"repository_size": 2**63 - 1, "wiki_size": 2**63 - 1}
+        assert migrate.export_estimate(world.sp) == 2**63 - 1  # the sum is capped too
+        assert migrate._parity_space_gb(world.sp) > 1.0  # and no float overflow
+        result = world.run()  # a clean refusal, never an unexpected OverflowError
+        assert not result.success
+        assert result.message.startswith("Insufficient disk space at ")
+
+    @pytest.mark.parametrize("statistics", [{}, None, "absent"])
+    def test_no_statistics_no_estimate(self, world: World, statistics: Any) -> None:
+        if statistics == "absent":
+            world.sp.pop("statistics")
+        else:
+            world.sp["statistics"] = statistics
+        assert world.run().success
+        assert world.src.download_estimates == [None]
 
 
 class TestWikiSnapshot:
@@ -2624,3 +2763,235 @@ class TestSettleFollowUps:
         assert "gitbit did not import (no matching journal)" in result.message
         assert world.dst.calls == ["import"] and world.sync.call_count == 0
         assert self._journal(world)["uploads"] == []
+
+
+class TestKeepExports:
+    """keep_exports: after a project succeeded, 'last' keeps only the archive
+    it imported, 'none' deletes all of its archives, 'all' keeps everything.
+    Only regular files named exactly '<name>-<YYYYmmddTHHMMSS>.tar.gz' are
+    ever deleted."""
+
+    OLD = ("g__app-20260101T000000.tar.gz", "g__app-20260102T000000.tar.gz")
+    # Never this project's archives: another project's, partial or foreign files.
+    OTHERS = (
+        "g__app-2-20261201T101010.tar.gz",  # project 'g__app-2'
+        "g__app-20260103T000000.tar.gz.part",
+        "g__app-20260103T000000.tar",
+        "x-g__app-20260103T000000.tar.gz",
+        "G__APP-20260103T000000.tar.gz",
+        "g__app-2026010T000000.tar.gz",
+        "notes.txt",
+    )
+
+    def _exports(self, world: World) -> Path:
+        exports = Path(world.cfg.global_config.work_dir) / "exports"
+        exports.mkdir(parents=True, exist_ok=True)
+        for name in self.OLD + self.OTHERS:
+            (exports / name).write_bytes(b"x" * 1000)
+        return exports
+
+    def _imported(self, world: World) -> str:
+        data = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert data is not None and data.archive
+        return os.path.basename(data.archive)
+
+    def test_default_last_keeps_the_imported_archive(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        assert world.cfg.global_config.keep_exports == "last"
+        exports = self._exports(world)
+        caplog.set_level(logging.INFO)
+        assert world.run().success
+        imported = self._imported(world)
+        assert sorted(os.listdir(exports)) == sorted({imported, *self.OTHERS})
+        for name in self.OLD:
+            assert f"[g__app] Deleted old export archive {exports / name}" in caplog.text
+        assert f'[g__app] Freed 0.0 MB in {exports} (keep_exports = "last")' in caplog.text
+
+    def test_none_deletes_every_archive_of_the_project(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        assert world.run().success
+        assert sorted(os.listdir(exports)) == sorted(self.OTHERS)
+        data = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert data is not None and data.archive is None and data.archive_sha256 is None
+
+    def test_all_keeps_everything(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "all"
+        exports = self._exports(world)
+        assert world.run().success
+        assert sorted(os.listdir(exports)) == sorted(
+            {self._imported(world), *self.OLD, *self.OTHERS}
+        )
+
+    def test_failed_project_keeps_everything(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        assert sorted(os.listdir(exports)) == sorted(
+            {self._imported(world), *self.OLD, *self.OTHERS}
+        )
+
+    def test_dry_run_deletes_nothing(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        assert world.run(dry_run=True).success
+        assert sorted(os.listdir(exports)) == sorted(self.OLD + self.OTHERS)
+
+    def test_never_through_a_link_or_a_folder(self, world: World, tmp_path: Path) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        outside = tmp_path / "precious.tar.gz"
+        outside.write_bytes(b"keep")
+        (exports / "g__app-20260104T000000.tar.gz").symlink_to(outside)
+        (exports / "g__app-20260105T000000.tar.gz").mkdir()
+        assert world.run().success
+        assert outside.read_bytes() == b"keep"
+        assert (exports / "g__app-20260104T000000.tar.gz").is_symlink()
+        assert (exports / "g__app-20260105T000000.tar.gz").is_dir()
+
+    def test_a_deletion_error_does_not_fail_the_project(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from gitbit.exceptions import UnsafePathError
+
+        exports = self._exports(world)
+        mocker.patch(
+            "gitbit.migrate.remove_stale_file", side_effect=UnsafePathError("owned by another")
+        )
+        result = world.run()
+        assert result.success, result.message
+        assert "Could not delete old export archive" in caplog.text
+        assert all((exports / name).exists() for name in self.OLD)
+
+    def test_freeze_failure_deletes_nothing(self, world: World) -> None:
+        """Pruning comes after the freeze check: a project that fails it keeps
+        every archive, whatever keep_exports says."""
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        original = world.dst.import_project
+
+        def push_during_import(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.src_refs["refs/heads/main"] = "e" * 40
+            world.dst_refs["refs/heads/main"] = "e" * 40
+            return created
+
+        world.dst.import_project = push_during_import  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "source modified during migration" in result.message
+        assert sorted(os.listdir(exports)) == sorted(
+            {self._imported(world), *self.OLD, *self.OTHERS}
+        )
+
+    def test_deletes_only_once_succeeded_is_saved(self, world: World, mocker: Any) -> None:
+        """Every deletion happens after the journal says 'succeeded' on disk."""
+        self._exports(world)
+        statuses: list[Any] = []
+        real = migrate.remove_stale_file
+
+        def remove(path: str) -> None:
+            saved = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+            statuses.append(saved.status if saved else None)
+            real(path)
+
+        mocker.patch("gitbit.migrate.remove_stale_file", side_effect=remove)
+        assert world.run().success
+        assert statuses == ["succeeded", "succeeded"]
+
+    def test_last_keeps_the_imported_archive_not_the_newest_name(self, world: World) -> None:
+        """A newer-named archive (e.g. one downloaded later and rejected) is not
+        the backup of what was imported: the imported one is kept."""
+        exports = self._exports(world)
+        newer = "g__app-29991231T235959.tar.gz"
+        (exports / newer).write_bytes(b"rejected download")
+        assert world.run().success
+        imported = self._imported(world)
+        assert imported != newer and (exports / imported).exists()
+        assert not (exports / newer).exists()
+
+    def test_links_and_folders_are_never_listed(self, tmp_path: Path) -> None:
+        """project_archives itself leaves out anything that is not a regular
+        file (defence in depth: remove_stale_file refuses them too)."""
+        target = tmp_path / "elsewhere.tar.gz"
+        target.write_bytes(b"x")
+        (tmp_path / "app-20261201T101010.tar.gz").symlink_to(target)
+        (tmp_path / "app-20261201T101011.tar.gz").mkdir()
+        (tmp_path / "app-20261201T101012.tar.gz").write_bytes(b"x")
+        assert migrate.project_archives(str(tmp_path), "app") == ["app-20261201T101012.tar.gz"]
+
+    def test_an_unsafe_exports_folder_only_warns(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An error outside the per-file deletions (the exports folder check)
+        never turns a succeeded project into a failed one."""
+        from gitbit.exceptions import UnsafePathError
+
+        exports = self._exports(world)
+        original = world.ctx.subdir
+        work = world.cfg.global_config.work_dir
+
+        def subdir(*parts: str) -> str:
+            saved = journal.load_journal(work, "g__app")
+            if parts == ("exports",) and saved is not None and saved.status == "succeeded":
+                raise UnsafePathError(f"Refusing {parts[0]}: it is a symbolic link")
+            return original(*parts)
+
+        world.ctx.subdir = subdir  # type: ignore[method-assign]
+        result = world.run()
+        assert result.success, result.message
+        assert "keep_exports: could not delete old export archives" in caplog.text
+        assert "symbolic link" in caplog.text
+        saved = journal.load_journal(work, "g__app")
+        assert saved is not None and saved.status == "succeeded"
+        assert all((exports / name).exists() for name in self.OLD)
+
+    def test_an_unreadable_exports_folder_only_warns(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._exports(world)
+        mocker.patch("gitbit.migrate.os.scandir", side_effect=PermissionError(13, "denied"))
+        result = world.run()
+        assert result.success, result.message
+        assert "keep_exports: could not delete old export archives" in caplog.text
+        saved = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert saved is not None and saved.status == "succeeded"
+
+    def test_a_failed_journal_save_after_pruning_only_warns(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from gitbit.exceptions import UnsafePathError
+
+        world.cfg.global_config.keep_exports = "none"
+        self._exports(world)
+        real = migrate._save
+        calls = {"n": 0}
+
+        def save(ctx: Any, data: Any) -> None:
+            if data.status == "succeeded" and data.archive is None:
+                calls["n"] += 1
+                raise UnsafePathError("cannot write the journal")
+            real(ctx, data)
+
+        mocker.patch("gitbit.migrate._save", side_effect=save)
+        result = world.run()
+        assert result.success, result.message
+        assert calls["n"] == 1
+        assert "cannot write the journal" in caplog.text
+
+    @pytest.mark.parametrize(
+        "name, files, mine",
+        [
+            ("app", ["app-2-20261201T101010.tar.gz", "app-20261201T101010.tar.gz"], [1]),
+            ("app-2", ["app-20261201T101010.tar.gz", "app-2-20261201T101010.tar.gz"], [1]),
+            ("a.p", ["axp-20261201T101010.tar.gz", "a.p-20261201T101010.tar.gz"], [1]),
+            ("app", ["app-20261201T101010.tar.gz\n", "app-20261201T101011.tar.gz"], [1]),
+        ],
+    )
+    def test_only_exact_names_are_the_projects_archives(
+        self, tmp_path: Path, name: str, files: list[str], mine: list[int]
+    ) -> None:
+        for file in files:
+            (tmp_path / file).write_bytes(b"x")
+        assert migrate.project_archives(str(tmp_path), name) == [files[i] for i in mine]

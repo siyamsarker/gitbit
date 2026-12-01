@@ -5,7 +5,8 @@
     "stage_timeout": 21600,
     "poll_interval": 10,
     "api_timeout": 600,
-    "work_dir": "~/.gitbit/migration"
+    "work_dir": "~/.gitbit/migration",
+    "keep_exports": "last"
   },
   "gitlab": {
     "source": {"url": "https://old-gitlab.example.com", "token_env": "OLD_GITLAB_TOKEN"},

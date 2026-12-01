@@ -505,6 +505,104 @@ def storage_client(sleeps: list) -> GitLabClient:
     )
 
 
+def _in_thread(func: Callable[[], Any]) -> Any:
+    """func()'s result, run in a new thread (an exception is re-raised here)."""
+    import threading
+
+    out: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            out["value"] = func()
+        except BaseException as e:  # pragma: no cover - re-raised below
+            out["error"] = e
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(10)
+    if "error" in out:  # pragma: no cover
+        raise out["error"]
+    return out["value"]
+
+
+class TestThreads:
+    """requests.Session is not documented as thread-safe, and migrate and
+    preflight share one GitLabClient per server across worker threads: each
+    thread gets its own Session, configured exactly like the first."""
+
+    def test_each_thread_has_its_own_identically_configured_session(self) -> None:
+        c = GitLabClient(BASE, "glpat-thread-token", ca_bundle="/ca.pem")
+        main = c._session
+        assert c._session is main  # one per thread, kept
+        other = _in_thread(lambda: c._session)
+        assert other is not main
+        for session in (main, other):
+            assert session.headers["PRIVATE-TOKEN"] == "glpat-thread-token"
+            assert session.verify == "/ca.pem"
+            assert session.trust_env is True  # proxy variables keep working
+            assert session.max_redirects == requests.Session().max_redirects
+        assert dict(other.headers) == dict(main.headers)
+
+    def test_an_injected_session_serves_every_thread(self) -> None:
+        injected = requests.Session()
+        c = GitLabClient(BASE, "glpat-thread-token", session=injected)
+        assert c._session is injected
+        assert _in_thread(lambda: c._session) is injected
+        assert injected.headers["PRIVATE-TOKEN"] == "glpat-thread-token"
+
+    def test_a_finished_threads_session_is_closed(self, mocker: Any) -> None:
+        import gc
+
+        c = GitLabClient(BASE, "glpat-thread-token")
+        close = mocker.spy(requests.Session, "close")
+        session_id = _in_thread(lambda: id(c._session))
+        gc.collect()
+        assert [id(call.args[0]) for call in close.call_args_list] == [session_id]
+
+    @responses.activate
+    def test_concurrent_requests_and_redirects(self, storage_client: GitLabClient) -> None:
+        """Many threads at once: every answer reaches its own caller, each
+        thread uses only its own session, and the token never leaves the
+        server's origin on a redirect followed in a worker thread."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        foreign = "https://objects.example.net/bucket/x"
+        for n in range(40):
+            responses.get(f"{API}/projects/{n}", json={"id": n})
+        responses.get(f"{API}/user", status=302, headers={"Location": foreign})
+        responses.get(foreign, json={"username": "u"})
+        used: dict[int, set[int]] = {}
+        original = requests.Session.request
+
+        def request(session: requests.Session, *a: Any, **k: Any) -> Any:
+            import threading
+
+            used.setdefault(threading.get_ident(), set()).add(id(session))
+            return original(session, *a, **k)
+
+        with mock_request(request):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                found = list(pool.map(lambda n: storage_client.project(n), range(40)))
+                users = list(pool.map(lambda _: storage_client.current_user(), range(8)))
+        assert [p["id"] for p in found if p] == list(range(40))
+        assert users == [{"username": "u"}] * 8
+        assert all(len(ids) == 1 for ids in used.values())  # one session per thread
+        assert len({i for ids in used.values() for i in ids}) == len(used)  # never shared
+        for call in responses.calls:
+            sent = call.request.headers.get("PRIVATE-TOKEN")
+            assert sent == ("glpat-api-token-xyz" if call.request.url.startswith(API) else None)
+
+
+@contextmanager
+def mock_request(replacement: Callable[..., Any]) -> Iterator[None]:
+    original = requests.Session.request
+    requests.Session.request = replacement  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        requests.Session.request = original  # type: ignore[method-assign]
+
+
 class TestRedirects:
     """Redirects are followed by gitbit itself so PRIVATE-TOKEN never leaves the server."""
 
@@ -998,6 +1096,200 @@ class TestExport:
             client.download_export(7, str(tmp_path / "a.tar.gz"))
         assert str(tmp_path) in str(e.value)
         assert not (tmp_path / "a.tar.gz.part").exists()
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "length, estimate, needed",
+        [
+            # The server's Content-Length decides, plus the 64 MB margin...
+            ("3000000000", None, "3.07 GB"),  # 3,064,000,000 rounded up
+            ("3000000000", 10, "3.07 GB"),
+            # ...and without one, the caller's estimate (project statistics).
+            (None, 2_000_000_000, "2.07 GB"),
+        ],
+    )
+    def test_too_little_space_is_refused_before_writing(
+        self,
+        client: GitLabClient,
+        tmp_path: Path,
+        mocker: Any,
+        length: Any,
+        estimate: Any,
+        needed: str,
+    ) -> None:
+        from gitbit.exceptions import DiskSpaceError
+
+        headers = {"Content-Length": length} if length else {}
+        responses.get(f"{API}/projects/7/export/download", body=b"", headers=headers)
+        usage = mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=1_000_000_000)
+        )
+        with pytest.raises(DiskSpaceError) as e:
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        usage.assert_called_once_with(str(tmp_path))
+        assert str(e.value) == (
+            f"Insufficient disk space at {tmp_path} for the export archive: "
+            f"1.00 GB free, need {needed} ("
+            + ("the size the server sent" if length else "estimated from the project's size")
+            + ", plus 64.0 MB to spare). Free space there, or set work_dir to a folder on a "
+            "larger disk, then re-run"
+        )
+        assert os.listdir(tmp_path) == []  # no archive, no '.part' left behind
+
+    MALFORMED_LENGTHS = ["-5", "+5", "1e9", " 5", "5 ", "5 5", "0x10", "", "\u00b2", "\u0663"]
+
+    @responses.activate
+    @pytest.mark.parametrize("length", MALFORMED_LENGTHS)
+    @pytest.mark.parametrize("estimate", [None, 10])
+    def test_a_malformed_content_length_is_refused_before_writing(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any, length: str, estimate: Any
+    ) -> None:
+        """A Content-Length that is present but not 1 to 18 ASCII digits (a
+        sign, spaces, hex, empty, non-ASCII digits such as '\u00b2', which
+        str.isdigit() accepts) is an error, never an absent size."""
+        responses.get(
+            f"{API}/projects/7/export/download",
+            body=b"abc",
+            headers={"Content-Length": length},
+            auto_calculate_content_length=False,
+        )
+        write = mocker.patch.object(requests.Response, "iter_content", return_value=iter([b"ab"]))
+        with pytest.raises(GitLabAPIError, match="invalid Content-Length from the server"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        write.assert_not_called()
+        assert os.listdir(tmp_path) == []  # no archive, no '.part'
+
+    @responses.activate
+    def test_an_absent_content_length_is_allowed(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Without the header (e.g. a chunked answer) nothing is compared;
+        check_archive's gzip CRC and length check still guards the archive."""
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", auto_calculate_content_length=False
+        )
+        mocker.patch.object(requests.Response, "iter_content", return_value=iter([b"ab"]))
+        mocker.patch("gitbit.gitlab_api.shutil.disk_usage", side_effect=AssertionError)
+        assert client.download_export(7, str(tmp_path / "a.tar.gz")) == 2
+
+    @responses.activate
+    @pytest.mark.parametrize("estimate", [None, 10])
+    def test_an_over_long_content_length_is_larger_than_any_disk(
+        self, client: GitLabClient, tmp_path: Path, estimate: Any
+    ) -> None:
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(
+            f"{API}/projects/7/export/download",
+            body=b"",
+            headers={"Content-Length": "1" * 19},
+            auto_calculate_content_length=False,
+        )
+        with pytest.raises(DiskSpaceError) as e:
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        assert str(e.value) == (
+            f"Insufficient disk space at {tmp_path} for the export archive: the server sent a "
+            "size of 19 digits (Content-Length), larger than any disk. Check the source "
+            "server's export, then re-run"
+        )
+        assert os.listdir(tmp_path) == []
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "chunks, error", [([b"abc"], None), ([b"ab"], "truncated: got 2 of 3")]
+    )
+    def test_one_parsed_length_for_the_space_and_the_length_check(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any, chunks: list, error: Any
+    ) -> None:
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", headers={"Content-Length": "3"}
+        )
+        mocker.patch.object(requests.Response, "iter_content", return_value=iter(chunks))
+        usage = mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=10**12)
+        )
+        dest = tmp_path / "a.tar.gz"
+        if error:
+            with pytest.raises(GitLabAPIError, match=error):
+                client.download_export(7, str(dest))
+            assert os.listdir(tmp_path) == []
+        else:
+            assert client.download_export(7, str(dest)) == 3
+            assert dest.read_bytes() == b"abc"
+        usage.assert_called_once_with(str(tmp_path))
+
+    @pytest.mark.parametrize("estimate", [-1, True, "5", 2**63, 10**400])
+    def test_an_invalid_estimate_is_refused(
+        self, client: GitLabClient, tmp_path: Path, estimate: Any
+    ) -> None:
+        """The callers pass a validated estimate; anything else is a bug, never
+        a smaller (or skipped) space check."""
+        with pytest.raises(ValueError, match="estimate"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
+        assert os.listdir(tmp_path) == []
+
+    @responses.activate
+    def test_a_failed_free_space_query_is_a_local_error(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        """statvfs failing is a problem on this machine, not a download failure
+        that a retry could fix (GitLabAPIError would be retried by migrate)."""
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", headers={"Content-Length": "3"}
+        )
+        mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage",
+            side_effect=PermissionError(13, "Permission denied"),
+        )
+        with pytest.raises(DiskSpaceError) as e:
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert str(e.value) == (
+            f"Cannot check the free space at {tmp_path} for the export archive "
+            "(PermissionError: Permission denied); check that folder, then re-run"
+        )
+        assert os.listdir(tmp_path) == []
+
+    def test_free_space_helper_refuses_a_negative_size(self, tmp_path: Path) -> None:
+        from gitbit.gitlab_api import _check_free_space
+
+        with pytest.raises(ValueError, match="negative"):
+            _check_free_space(str(tmp_path / "a"), -1, "test")
+
+    @responses.activate
+    def test_free_and_needed_never_look_equal_when_refused(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Free is rounded down and needed up: 1,005,000,000 free against
+        945,000,000 + 64 MB needed once read '1.00 GB free, need 1.00 GB'."""
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"", headers={"Content-Length": "945000000"}
+        )
+        mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=1_005_000_000)
+        )
+        with pytest.raises(DiskSpaceError, match="1.00 GB free, need 1.01 GB"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+
+    @responses.activate
+    def test_enough_space_or_no_size_downloads(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        usage = mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=10**12)
+        )
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", headers={"Content-Length": "3"}
+        )
+        assert client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=10**15) == 3
+        assert usage.call_count == 1
+        # No Content-Length and no estimate: nothing to compare, no check.
+        responses.replace(responses.GET, f"{API}/projects/7/export/download", body=b"abcd")
+        mocker.patch("gitbit.gitlab_api.shutil.disk_usage", side_effect=AssertionError)
+        assert client.download_export(7, str(tmp_path / "b.tar.gz")) == 4
 
     @responses.activate
     def test_truncated_download_rejected(self, client: GitLabClient, tmp_path: Path) -> None:

@@ -323,6 +323,25 @@ class TestCheckDiskSpace:
         with pytest.raises(DiskSpaceError, match="Insufficient disk space"):
             check_disk_space(str(tmp_path), min_gb=1.0)
 
+    @pytest.mark.parametrize(
+        "free, min_gb, message",
+        [
+            (999_999_999, 1.0, "999.9 MB free, need 1.00 GB"),
+            (3_000_000_000, 3.3, "3.00 GB free, need 3.30 GB"),
+            (3_299_999_999, 3.3, "3.29 GB free, need 3.30 GB"),
+        ],
+    )
+    def test_decimal_units(
+        self, tmp_path: Path, mocker, free: int, min_gb: float, message: str
+    ) -> None:
+        """1 GB is 10**9 bytes, 1 MB 10**6, in every size gitbit shows."""
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=free))
+        with pytest.raises(DiskSpaceError) as e:
+            check_disk_space(str(tmp_path), min_gb=min_gb)
+        assert str(e.value) == f"Insufficient disk space at {tmp_path}: {message}"
+        mocker.patch("shutil.disk_usage", return_value=MagicMock(free=int(min_gb * 10**9)))
+        check_disk_space(str(tmp_path), min_gb=min_gb)  # exactly enough
+
     def test_walks_up_to_existing_parent(self, tmp_path: Path, mocker) -> None:
         nonexistent = str(tmp_path / "new" / "nested" / "dir")
         mock_usage = mocker.patch(

@@ -84,8 +84,11 @@ import logging
 import math
 import os
 import re
+import shutil
 import socket
+import threading
 import time
+import weakref
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -98,7 +101,7 @@ from urllib3.util import parse_url
 
 from . import cancel
 from .exceptions import DiskSpaceError, GitLabAPIError, UnsafePathError
-from .fsutil import open_nofollow, remove_stale_file
+from .fsutil import open_nofollow, remove_stale_file, size_text
 from .redact import clean, register_secret, truncate
 
 logger = logging.getLogger(__name__)
@@ -108,6 +111,15 @@ _MAX_ATTEMPTS = 6
 # Longest server-requested Retry-After wait gitbit honours, in seconds.
 _MAX_RETRY_AFTER = 300
 _DOWNLOAD_CHUNK = 4 * 1024 * 1024
+# Free space required beyond an export archive's size before it is downloaded.
+_DOWNLOAD_MARGIN = 64 * 10**6  # 64 MB (decimal, as fsutil.size_text)
+# Largest size in bytes gitbit accepts from a server (statistics) or a caller:
+# a signed 64-bit integer, as GitLab stores sizes. A bigger number is no real
+# size, and float arithmetic on e.g. 10**400 overflows.
+MAX_SIZE = 2**63 - 1
+# Most digits of a Content-Length used as an archive's size (10**18 bytes is
+# an exabyte); a longer, signed or non-decimal value is not a size.
+_LENGTH_DIGITS = 18
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
@@ -347,7 +359,9 @@ class GitLabClient:
         token:     Personal access token (admin, 'api' scope).
         ca_bundle: Optional PEM CA bundle path for TLS verification.
         timeout:   Seconds allowed for connecting and for each read.
-        session:   Optional requests.Session (tests inject one).
+        session:   Optional requests.Session (tests inject one); it then serves
+                   every thread. Without one, each thread gets its own (see
+                   _session).
         sleep:     Sleep function used between retries (tests inject a no-op).
         clock:     Current Unix time; used to turn an HTTP-date Retry-After
                    into a delay (tests inject a fixed clock).
@@ -385,11 +399,41 @@ class GitLabClient:
         self.timeout = timeout
         self._sleep = sleep
         self._clock = clock
-        self._session = session or requests.Session()
-        self._session.headers["PRIVATE-TOKEN"] = token
+        self._token = token
         # Passed as verify= on every request; see the module docstring.
         self._verify: str | bool = ca_bundle if ca_bundle else True
-        self._session.verify = self._verify
+        self._local = threading.local()
+        self._injected = self._configure(session) if session is not None else None
+
+    def _configure(self, session: requests.Session) -> requests.Session:
+        """Give a Session the token header and TLS setting; everything else
+        (trust_env, adapters, redirect limit) stays requests' default. Redirects
+        are never left to the Session: _send passes allow_redirects=False."""
+        session.headers["PRIVATE-TOKEN"] = self._token
+        session.verify = self._verify
+        return session
+
+    @property
+    def _session(self) -> requests.Session:
+        """The calling thread's Session (the injected one, if any, for all threads).
+
+        requests does not document Session as thread-safe (its cookie jar and
+        connection pools are shared state), and migrate and preflight share
+        one client per server across worker threads. So each thread gets its
+        own Session, configured by _configure exactly like every other; all
+        security behaviour (token only to the configured origin, verify= on
+        every request, the redirect rules) is per request in _request/_send,
+        not in the Session. A thread's Session is closed when the thread
+        object goes away (weakref.finalize), releasing its connections.
+        """
+        if self._injected is not None:
+            return self._injected
+        session: Optional[requests.Session] = getattr(self._local, "session", None)
+        if session is None:
+            session = self._configure(requests.Session())
+            self._local.session = session
+            weakref.finalize(threading.current_thread(), session.close)
+        return session
 
     # ------------------------------------------------------------------
     # Transport
@@ -880,12 +924,20 @@ class GitLabClient:
         """
         return str(self.get(f"/projects/{project_id}/export")["export_status"])
 
-    def download_export(self, project_id: int, dest: str) -> int:
+    def download_export(self, project_id: int, dest: str, *, estimate: Optional[int] = None) -> int:
         """Stream the finished export archive to `dest`; return its size in bytes.
 
         The download is written to '<dest>.part' and renamed only when the
-        byte count matches Content-Length (when the server sends it). The
-        archive holds a whole project, so before any request is sent:
+        byte count matches Content-Length (when the server sends it). Before
+        the first byte is written, the free space in `dest`'s folder must be
+        at least the archive's size plus _DOWNLOAD_MARGIN: the size is the
+        response's Content-Length, or else `estimate` (the caller's guess
+        from the project statistics); with neither, nothing is checked (a
+        full disk is still caught while writing: ENOSPC, below). The header
+        is parsed once (_content_length) for this check and the length
+        check; a header that is present but malformed is refused before
+        anything is written. The archive holds a whole project, so before
+        any request is sent:
 
           - `dest` must not be a symbolic link,
           - a stale '.part' from an interrupted run is removed only if it is
@@ -898,10 +950,20 @@ class GitLabClient:
         its '.part' file.
 
         Raises:
-            GitLabAPIError:  On HTTP errors or a truncated download.
-            DiskSpaceError:  If the disk is full (not retried by migrate).
+            GitLabAPIError:  On HTTP errors, a malformed Content-Length or a
+                             truncated download.
+            DiskSpaceError:  If the disk is full, or has too little free space
+                             for the archive (not retried by migrate).
             UnsafePathError: If `dest` or '<dest>.part' is not safe to write.
+            ValueError:      If `estimate` is not None or an int >= 0 (a bug in
+                             the caller: it validates server data first).
         """
+        if estimate is not None and (
+            isinstance(estimate, bool) or not isinstance(estimate, int) or not 0 <= estimate
+        ):
+            raise ValueError(f"export size estimate must be an int >= 0 or None, not {estimate!r}")
+        if estimate is not None and estimate > MAX_SIZE:
+            raise ValueError("export size estimate is larger than MAX_SIZE")
         part = dest + ".part"
         if os.path.islink(dest):
             raise UnsafePathError(
@@ -920,8 +982,12 @@ class GitLabClient:
         try:
             resp = self._request("GET", f"/projects/{project_id}/export/download", stream=True)
             resp = _required(resp, f"GET /projects/{project_id}/export/download")
-            expected = resp.headers.get("Content-Length", "")
             try:
+                expected = _content_length(resp.headers.get("Content-Length"), dest)
+                if expected is not None:
+                    _check_free_space(dest, expected, "the size the server sent")
+                elif estimate:
+                    _check_free_space(dest, estimate, "estimated from the project's size")
                 with fh:
                     for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK):
                         cancel.check("during the export download")
@@ -940,7 +1006,7 @@ class GitLabClient:
                 ) from e
             finally:
                 resp.close()
-            if expected.isdigit() and int(expected) != written:
+            if expected is not None and expected != written:
                 raise GitLabAPIError(
                     f"Export download truncated: got {written} of {expected} bytes"
                 )
@@ -1024,6 +1090,69 @@ class GitLabClient:
         resp = self._request("PUT", f"/projects/{project_id}", data=attributes)
         resp = _required(resp, f"PUT /projects/{project_id}")
         return dict(resp.json())
+
+
+def _content_length(value: Optional[str], dest: str) -> Optional[int]:
+    """The archive size a Content-Length header gives; None if there is none.
+
+    Absent (None, e.g. a chunked answer) is allowed: nothing can be compared
+    then, and check_archive's gzip CRC32 and length check still catches a
+    truncated or corrupt archive. Valid: 1 to _LENGTH_DIGITS ASCII digits
+    (str.isdigit() alone also accepts e.g. '\u00b2' and Arabic-Indic digits).
+    Anything else that is present is refused: a server or proxy sending a
+    malformed length is not trusted with the archive.
+
+    Raises:
+        GitLabAPIError: For a present but malformed value (a sign, spaces,
+                        other characters, or empty); the message never quotes it.
+        DiskSpaceError: For an all-ASCII-digit value longer than _LENGTH_DIGITS:
+                        more bytes than any disk holds.
+    """
+    if value is None:
+        return None
+    if not (value.isascii() and value.isdigit()):
+        raise GitLabAPIError(
+            "Export download refused: invalid Content-Length from the server (not a plain "
+            "number of bytes)"
+        )
+    if len(value) > _LENGTH_DIGITS:
+        raise DiskSpaceError(
+            f"Insufficient disk space at {os.path.dirname(dest) or '.'} for the export "
+            f"archive: the server sent a size of {len(value)} digits (Content-Length), larger "
+            "than any disk. Check the source server's export, then re-run"
+        )
+    return int(value)
+
+
+def _check_free_space(dest: str, size: int, source: str) -> None:
+    """Raise DiskSpaceError unless `dest`'s folder has `size` + _DOWNLOAD_MARGIN bytes free.
+
+    `source` says where `size` came from, for the message. Sizes are shown
+    with fsutil.size_text (decimal MB and GB), as everywhere in gitbit.
+
+    Raises:
+        DiskSpaceError: Too little free space, or the free space cannot be read.
+        ValueError:     If `size` is negative (never a smaller check).
+    """
+    if size < 0:
+        raise ValueError(f"archive size must not be negative, not {size}")
+    folder = os.path.dirname(dest) or "."
+    try:
+        free = shutil.disk_usage(folder).free
+    except OSError as e:
+        # A local problem: never reported (and retried) as a download failure.
+        raise DiskSpaceError(
+            f"Cannot check the free space at {folder} for the export archive "
+            f"({type(e).__name__}: {e.strerror or e}); check that folder, then re-run"
+        ) from e
+    needed = size + _DOWNLOAD_MARGIN
+    if free < needed:
+        raise DiskSpaceError(
+            f"Insufficient disk space at {folder} for the export archive: {size_text(free)} "
+            f"free, need {size_text(needed, up=True)} ({source}, plus "
+            f"{size_text(_DOWNLOAD_MARGIN)} to spare). Free space there, or set work_dir to a "
+            "folder on a larger disk, then re-run"
+        )
 
 
 def client_for(

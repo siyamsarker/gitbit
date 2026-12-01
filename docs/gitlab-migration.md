@@ -19,7 +19,7 @@ For each project, `migrate` runs these steps and stops at the first failure:
 1. **Resolve.** The source project exists, the destination group exists, and the project's `lfs` setting matches whether it really stores LFS files.
 2. **Snapshot.** Gitbit records every branch, tag and other ref (of the repository and the wiki) and the project's newest activity event.
 3. **Overwrite guard.** A project already at the destination path is replaced only if it is empty, or if it is Gitbit's own unfinished import. Anything else needs [`--force-overwrite`](#replacing-a-project-that-has-data---force-overwrite).
-4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (kept as a backup), checks that the file is intact and that its branches and tags match the snapshot.
+4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (see [Export archives](#export-archives)), checks that the file is intact and that its branches and tags match the snapshot. The check reads the archive where it is and writes nothing, so it needs no space in the system temp folder.
 5. **Import.** Gitbit uploads the archive to the destination and waits. If GitLab reports any part it could not import, the project fails.
 6. **Git sync.** Gitbit mirrors the repository and the wiki from source to destination with git, through a local mirror on the Gitbit machine, LFS files first. If the source did not change, this changes nothing; it is a safety net.
 7. **Verify.** The same checks as `gitbit verify`. The report is saved as `<work_dir>/reports/<project>.json`.
@@ -52,7 +52,7 @@ For each project, `gitbit preflight` counts what it can of the right-hand column
 - **Settings.** On the source, project export must be enabled. On the destination, **GitLab export** must be an enabled import source: *Admin > Settings > General > Import and export settings*. Also look at the destination's *Maximum import size* there; `preflight` warns about projects that may be too large.
 - **Groups.** Every destination group must already exist. Gitbit creates projects, not groups.
 - **Certificates.** If a server's certificate comes from a private or self-signed CA, set `ca_bundle` for that server to a PEM file with that CA. Without it the connection fails at once, with a message naming the server.
-- **Disk space.** `work_dir` holds each project's export archive and a mirror of its repository. `preflight` compares the free space with the projects' size and recommends about twice that.
+- **Disk space.** `work_dir` holds each project's export archive and a mirror of its repository. `preflight` compares the free space with the projects' size and recommends about twice that. Before each download, Gitbit checks that `<work_dir>/exports` has room for the archive plus 64 MB. It takes the size the server sends with the download (a size that is not a plain number fails the download, which is tried up to 3 times); if the server sends none, it adds up the project's repository, wiki, LFS, uploads and snippets sizes from GitLab's project statistics. A statistics value that is not a whole number of zero or more, or that is impossibly large, is skipped, with a warning in the log. If there is not enough room, the project fails with `Insufficient disk space at ...` before anything is written. If neither size is known, nothing is checked before the download; a disk that fills up during it still stops the project with `No space left on device ...`. Before the git sync clones the project's mirrors, Gitbit checks that `<work_dir>/mirrors` has at least 1 GB free, or 1.1 times the project's repository, wiki and LFS sizes if that is more. Gitbit shows and compares sizes in decimal units: 1 MB is 1,000,000 bytes and 1 GB is 1,000,000,000 bytes. Only the `preflight` warning about the destination's maximum import size uses MiB (1,048,576 bytes), the unit of GitLab's own setting. These checks are made for each project on its own: with `parallel` above 1, several downloads or clones can each pass their check and together still fill the disk. A full disk then stops the affected projects with `No space left on device ...`, and `--retry-failed` picks them up once you have freed space.
 - **Object storage.** If the source sends export downloads to another host (such as S3 or MinIO), list that host in `allowed_redirect_hosts`.
 
 ## User mapping
@@ -98,9 +98,11 @@ gitbit verify  -c migrate.json --report final-verification.json
 gitbit migrate -c migrate.json --retry-failed
 ```
 
-`migrate` runs `preflight` first and stops if it finds an error. It then asks for confirmation before it changes anything; `--yes` (or `-y`) skips the question, for scripts. `--dry-run` runs the checks and prints what would happen to each project, without exporting or importing anything.
+`preflight` checks several projects at once: as many as `parallel` in `migrate.json` (2 by default), or `--parallel N`. It logs a line such as `[3/40] group/app checked` as each project finishes, and prints the findings in the order of your project list. The contributor scan reads issues, merge requests and their comments one request at a time, so for large projects most of the time goes there; more parallel projects shorten the whole run but put more load on the source server. `Ctrl-C` stops `preflight` once the requests in progress have been answered. If the checks of a project fail with an error, the projects after it in your list stop too.
 
-**Command options.** All three commands take `-c FILE`, `--only PATH`, `--exclude PATH` and `--verbose`. `migrate` also takes `--retry-failed`, `--fail-fast`, `--parallel N` (1 to 8, overrides `parallel`), `--dry-run`, `--force-overwrite` and `--yes`. `preflight` also takes `--force-overwrite`, so it can check a run that will use it. `verify` also takes `--report FILE`.
+`migrate` runs the full `preflight` first, with the same `--parallel`, and stops if it finds an error. It then asks for confirmation before it changes anything; `--yes` (or `-y`) skips the question, for scripts. `--dry-run` runs the checks and prints what would happen to each project, without exporting or importing anything.
+
+**Command options.** All three commands take `-c FILE`, `--only PATH`, `--exclude PATH` and `--verbose`. `migrate` also takes `--retry-failed`, `--fail-fast`, `--parallel N` (1 to 8, overrides `parallel` for the migration and its pre-flight), `--dry-run`, `--force-overwrite` and `--yes`. `preflight` also takes `--parallel N` (1 to 8, overrides `parallel`) and `--force-overwrite`, so it can check a run that will use it. `verify` also takes `--report FILE`.
 
 ## Importing into a project you created first
 
@@ -133,6 +135,20 @@ gitbit migrate -c migrate.json --only group/app # or just one
 | The destination now holds a project Gitbit did not import | Refuses. |
 
 Once a project has a journal, its failure message says what a retry will do and names the exact command, with your config path filled in. At the end of a run with failures, `migrate` also prints the `--retry-failed` command. A journal belongs to one migration: if its paths or server URLs differ from the config, the project fails and the message says what differs. Move the journal file away to start that project from scratch.
+
+## Export archives
+
+Each export is saved as `<work_dir>/exports/<project>-<YYYYmmddTHHMMSS>.tar.gz`, where `<project>` is the source path with `/` replaced by `__`. The `keep_exports` setting in the `global` section decides what happens to a project's archives once the project has migrated successfully, that is, imported, synced, verified and freeze-checked:
+
+| `keep_exports` | After a successful migration |
+| :--- | :--- |
+| `"last"` (default) | Keeps the archive that was imported, as a backup, and deletes the project's other archives. |
+| `"all"` | Keeps every archive. |
+| `"none"` | Deletes all of the project's archives. |
+
+A project that failed or was interrupted keeps all its archives, because a retry may import one of them again. A dry run deletes nothing. Gitbit deletes only regular files whose name is exactly the project's name followed by `-<YYYYmmddTHHMMSS>.tar.gz`. It never touches another project's archives (project `app` never deletes `app-2-...`), a partly downloaded `.part` file, a symbolic link or any other file in the folder. Each deletion and the space freed are logged.
+
+`preflight` reports how much space the archives in `<work_dir>/exports` use, so you know what you can reclaim.
 
 ## Interrupting a migration
 
@@ -195,6 +211,10 @@ It prints one line per project and writes a JSON report, by default `<work_dir>/
 | `GitLab is still importing ...` | Wait, then run `--retry-failed`. |
 | `import finished with N failed relation(s)` | GitLab could not import part of the data. Check the destination server's logs, then run `--retry-failed`. |
 | `Another gitbit run is using ...` | Another `migrate` is running with the same `work_dir`. Wait for it to finish. |
+| `Insufficient disk space at ...` | The folder named has less free space than the export archive or the project's mirror needs. Free some space, or set `work_dir` to a folder on a larger disk, then run `--retry-failed`. |
+| `Cannot check the free space at ... for the export archive` | Gitbit could not read the free space of that folder (for example, no permission). Check the folder, then run `--retry-failed`. |
+| `... lists more refs than gitbit reads (header over 128 MiB)` | The project's repository has more refs than Gitbit reads from an export (about 1.3 million). Gitbit cannot check this project's archive, so it cannot migrate it. |
+| `invalid Content-Length from the server` | The source server, or a proxy between it and Gitbit, sent a malformed download size. Check the proxy, then run `--retry-failed`. |
 | `No space left on device ...` | The disk holding `work_dir` is full. Free some space, then run `--retry-failed`. |
 
 ## Tested with

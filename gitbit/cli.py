@@ -104,7 +104,7 @@ from .config import (
     validate_config,
 )
 from .exceptions import GitMirrorError, OperationCancelled
-from .fsutil import resolve_trusted, restrict_file, secure_mkdir
+from .fsutil import resolve_trusted, restrict_file, secure_mkdir, size_text
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
@@ -484,8 +484,16 @@ _migrate_parallel_option = click.option(
     default=None,
     type=click.IntRange(1, MAX_MIGRATE_PARALLEL),
     metavar="N",
-    help=f"Number of projects to migrate concurrently (1-{MAX_MIGRATE_PARALLEL}). "
-    "Overrides the config value.",
+    help=f"Number of projects to migrate concurrently (1-{MAX_MIGRATE_PARALLEL}), and to "
+    "check in the pre-flight that runs first. Overrides the config value parallel.",
+)
+_preflight_parallel_option = click.option(
+    "--parallel",
+    default=None,
+    type=click.IntRange(1, MAX_MIGRATE_PARALLEL),
+    metavar="N",
+    help=f"Number of projects to check concurrently (1-{MAX_MIGRATE_PARALLEL}). "
+    "Overrides the config value parallel.",
 )
 _timeout_option = click.option(
     "--timeout",
@@ -1156,10 +1164,15 @@ def _print_findings(findings: list[Finding]) -> int:
     return errors
 
 
-def _preflight_or_exit(ctx: MigrationContext, projects: list[MigrationProject]) -> None:
-    """Run preflight, print the findings, and exit 1 if any error was found."""
+def _preflight_or_exit(
+    ctx: MigrationContext, projects: list[MigrationProject], parallel: int | None
+) -> None:
+    """Run preflight, print the findings, and exit 1 if any error was found.
+
+    `parallel`: projects checked at once (--parallel); None: the config's parallel.
+    """
     try:
-        findings = run_preflight(ctx, projects)
+        findings = run_preflight(ctx, projects, parallel=parallel)
     except GitMirrorError as e:
         _echo(f"Error: pre-flight could not complete: {e}", err=True)
         sys.exit(1)
@@ -1170,12 +1183,14 @@ def _preflight_or_exit(ctx: MigrationContext, projects: list[MigrationProject]) 
 
 @main.command("preflight")
 @_config_option
+@_preflight_parallel_option
 @_verbose_option
 @_only_option
 @_exclude_option
 @_force_overwrite_option
 def preflight_cmd(
     config_path: str,
+    parallel: int | None,
     verbose: bool,
     only: tuple[str, ...],
     exclude: tuple[str, ...],
@@ -1188,7 +1203,8 @@ def preflight_cmd(
     export/import settings, local git and git-lfs, disk space, each source
     project and destination path, LFS usage, data GitLab does not export,
     and members whose contributions will not map to the same user.
-    Exits 1 if anything would block 'gitbit migrate'.
+    Projects are checked concurrently (--parallel, default: the config's
+    parallel). Exits 1 if anything would block 'gitbit migrate'.
     """
     _setup_logging(verbose, "preflight")
     cfg, ctx = _load_migration(config_path, force_overwrite)
@@ -1197,7 +1213,7 @@ def preflight_cmd(
         sys.exit(1)
     _echo(f"Pre-flight for {len(selected)} project(s) from {config_path}")
     with _interruptible(f"gitbit preflight -c {shlex.quote(config_path)}"):
-        _preflight_or_exit(ctx, selected)
+        _preflight_or_exit(ctx, selected, parallel)
     _echo("Pre-flight passed.")
 
 
@@ -1253,7 +1269,7 @@ def migrate_cmd(
                     sys.exit(1)
                 if not selected:
                     sys.exit(0)
-                _preflight_or_exit(ctx, selected)
+                _preflight_or_exit(ctx, selected, parallel)
                 if not dry_run and not yes:
                     with cancel.default_sigint():  # Ctrl-C at the prompt aborts
                         click.confirm(
@@ -1506,7 +1522,7 @@ def status_cmd(config_path: str, verbose: bool) -> None:
         sync_status = entry.get("last_sync_status", "—") if entry else "—"
 
         if s.present:
-            size = f"{s.size_mb:.1f} MB"
+            size = size_text(s.size_mb * 10**6)
             # last_modified is None only for empty directories; normally it is set.
             modified = _format_age(s.last_modified) if s.last_modified else "—"
             _echo(

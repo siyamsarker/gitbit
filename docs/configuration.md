@@ -159,7 +159,8 @@ It exits with `0` when there are no errors. Warnings do not change the exit code
     "stage_timeout": 21600,
     "poll_interval": 10,
     "api_timeout": 600,
-    "work_dir": "~/.gitbit/migration"
+    "work_dir": "~/.gitbit/migration",
+    "keep_exports": "last"
   },
   "gitlab": {
     "source": {"url": "https://old-gitlab.example.com", "token_env": "OLD_GITLAB_TOKEN"},
@@ -183,12 +184,12 @@ The `gitlab` block is required. `global` is optional.
 
 | Option | Default | What it does |
 | :--- | :--- | :--- |
-| `parallel` | `2` | Projects migrated at once. 1 to 8. Exports and imports run on the servers' background workers, so keep it low. |
+| `parallel` | `2` | Projects migrated at once, and projects `preflight` checks at once. 1 to 8. Exports and imports run on the servers' background workers, so keep it low. |
 | `timeout` | `3600` | Time limit in seconds for each git command, as in `repos.json`. At least 10. |
 | `stage_timeout` | `21600` | Seconds to wait for one export or one import to finish (6 hours). At least 60. |
 | `poll_interval` | `10` | Seconds between status checks while an export or import runs. At least 1. |
 | `api_timeout` | `600` | Seconds to wait for an answer from the GitLab API, including after a large upload. At least 10. |
-| `work_dir` | `~/.gitbit/migration` | Gitbit's working folder for migrations: `exports/` (archives, kept as a backup), `reports/`, `journal/`, `mirrors/` and the results file `.gitbit-state.json`. Same rules as `mirrors_dir`. |
+| `work_dir` | `~/.gitbit/migration` | Gitbit's working folder for migrations: `exports/` (export archives, see `keep_exports`), `reports/`, `journal/`, `mirrors/` and the results file `.gitbit-state.json`. Same rules as `mirrors_dir`. |
 | `exclude_refs` | GitLab's internal refs | As in `repos.json`. |
 | `git_follow_redirects` | `false` | As in `repos.json`. |
 | `preflight_author_scan_limit` | `20000` | How many issues plus merge requests per project `preflight` reads to check who will not be mapped to the same user. `verify` uses the same limit to count links between issues. At least 2. |
@@ -196,6 +197,7 @@ The `gitlab` block is required. `global` is optional.
 | `preflight_notes_limit` | `100000` | How many comments per project `preflight` reads in all. At least 1. |
 | `api_max_pages` | `10000` | The most pages (of 100 items) one GitLab list may have. A longer or inconsistent list is an error, never a silently shorter one. At least 1. |
 | `max_archive_age` | `3600` | Seconds an export archive from an earlier run may be reused by a retry, if the source has not changed. Older archives are exported again. At least 0. |
+| `keep_exports` | `"last"` | Which export archives of a project stay in `<work_dir>/exports` once it has migrated successfully: `"last"` keeps only the archive that was imported, `"none"` deletes them all, `"all"` keeps every one. Failed and interrupted projects keep everything. See [Export archives](gitlab-migration.md#export-archives). |
 
 ### gitlab.source and gitlab.dest
 

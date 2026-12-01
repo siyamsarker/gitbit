@@ -91,6 +91,63 @@ class TestInstance:
         mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=free))
         assert any("work_dir free space" in m for m in messages(run(world), level))
 
+    def test_sizes_in_decimal_units(self, world: World, mocker: Any) -> None:
+        mocker.patch(
+            "gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=1_234_000_000)
+        )
+        world.sp["statistics"] = {"storage_size": 2_500_000}
+        world.dst.settings["max_import_size"] = 1  # MiB, as GitLab stores it
+        found = run(world)
+        assert (
+            "work_dir free space 1.23 GB; projects total 2.5 MB (about 5.0 MB recommended)"
+            in messages(found, "info")
+        )
+        # GitLab's max_import_size is in MiB: shown as the admin sets it, and the
+        # project size in the same unit, so the two compare.
+        assert any(
+            m.startswith(
+                "project storage is 2.4 MiB and the destination's max_import_size is 1 MiB; "
+            )
+            for m in messages(found, "warning")
+        )
+
+    def test_archives_in_exports_are_reported(self, world: World, tmp_path: Path) -> None:
+        """A directory scan: how much the export archives in <work_dir>/exports
+        use, so the space can be reclaimed. Other files are not counted."""
+        exports = tmp_path / "work" / "exports"
+        exports.mkdir(parents=True)
+        (exports / "g__app-20260101T000000.tar.gz").write_bytes(b"x" * 1_500_000)
+        (exports / "other-20260102T000000.tar.gz").write_bytes(b"x" * 1_000_000)
+        (exports / "g__app-20260103T000000.tar.gz.part").write_bytes(b"x" * 10**7)
+        (exports / "notes.txt").write_bytes(b"x" * 10**7)
+        (exports / "dir-20260104T000000.tar.gz").mkdir()
+        (exports / "link-20260105T000000.tar.gz").symlink_to(exports / "notes.txt")
+        world.cfg.global_config.keep_exports = "all"
+        found = [m for m in messages(run(world), "info") if "export archive" in m]
+        assert found == [
+            f"2 export archive(s) in {exports} use 2.5 MB; delete those you no longer need to "
+            'reclaim the space (keep_exports = "all" keeps every archive)'
+        ]
+
+    def test_large_archives_in_gb(self, world: World, tmp_path: Path) -> None:
+        exports = tmp_path / "work" / "exports"
+        exports.mkdir(parents=True)
+        with open(exports / "g__app-20260101T000000.tar.gz", "wb") as fh:
+            fh.truncate(2_340_000_000)  # sparse: no real disk space used
+        found = [m for m in messages(run(world), "info") if "export archive" in m]
+        assert found == [
+            f"1 export archive(s) in {exports} use 2.34 GB; delete those you no longer need to "
+            'reclaim the space (keep_exports = "last" keeps only the archive a project '
+            "imported, once it migrated successfully)"
+        ]
+
+    def test_no_exports_folder_no_finding(self, world: World, tmp_path: Path) -> None:
+        assert not any("export archive(s)" in m for m in messages(run(world), "info"))
+        assert not (tmp_path / "work" / "exports").exists()  # preflight creates nothing
+        (tmp_path / "work" / "exports").mkdir(parents=True)
+        (tmp_path / "work" / "exports" / "notes.txt").write_bytes(b"x")
+        assert not any("export archive(s)" in m for m in messages(run(world), "info"))
+
 
 class TestProject:
     def test_resolve_error_reported(self, world: World) -> None:
@@ -544,3 +601,329 @@ class TestContributorScanSafety:
         # Issue 2 stopped at the budget; issue 3 and the merge request were not read.
         assert "comments of 3 item(s) not (fully) read: preflight_notes_limit = 3" in capped
         assert "comments cut at" not in capped
+
+
+class _Counting:
+    """Counts every API call a FakeGitLab gets (thread-safe), by method and path."""
+
+    def __init__(self, fake: Any) -> None:
+        import threading
+        from collections import Counter
+
+        self.calls: Counter[str] = Counter()
+        lock = threading.Lock()
+        for name in ("get", "get_or_none", "paginate", "count", "project", "namespace"):
+            original = getattr(fake, name)
+
+            def counted(*args: Any, _original: Any = original, _name: str = name, **kw: Any) -> Any:
+                with lock:
+                    self.calls[f"{_name} {args[0] if args else ''}"] += 1
+                return _original(*args, **kw)
+
+            setattr(fake, name, counted)
+
+
+def _many_projects(world: World, count: int = 12) -> None:
+    """Projects with different findings: issues with comments and links,
+    merge requests, members who do or do not map, existing destinations."""
+    from gitbit.config import MigrationProject
+
+    world.cfg.projects.clear()
+    world.src.users_list = [
+        {"id": 1, "username": "alice", "public_email": "alice@x"},
+        {"id": 2, "username": "bob", "public_email": ""},
+    ]
+    world.dst.users_list = [{"email": "alice@x"}]
+    for n in range(count):
+        path = f"g/p{n:02d}"
+        world.cfg.projects.append(MigrationProject(source_path=path))
+        project = world.src.add_project(path, statistics={"storage_size": 1000 * n})
+        issues = [
+            {"iid": i, "author": {"id": 1 + (i + n) % 3, "username": f"u{(i + n) % 3}"}}
+            for i in range(1, n % 4 + 2)
+        ]
+        world.src.set(project, "issues", issues)
+        world.src.set(project, "merge_requests", [{"iid": 1, "author": {"id": 2}}] * (n % 2))
+        world.src.set(project, "members/all", [{"id": 1 + n % 2, "username": "m"}])
+        world.src.set(project, "hooks", [{}] * (n % 3))
+        for issue in issues:
+            world.src.set(project, f"issues/{issue['iid']}/notes", [{"author": {"id": 3}}])
+            world.src.set(project, f"issues/{issue['iid']}/links", [{}] * (n % 2))
+        if n % 5 == 0:
+            world.dst.add_project(path, empty_repo=True)
+
+
+def _as_tuples(findings: list) -> list[tuple[str, str, str]]:
+    return [(f.level, f.scope, f.message) for f in findings]
+
+
+class TestParallel:
+    """Projects are checked concurrently (MigrationGlobal.parallel or
+    --parallel); the findings are exactly the serial ones, in project order."""
+
+    def test_same_findings_and_requests_as_serial(self, world: World) -> None:
+        _many_projects(world)
+        counters = (_Counting(world.src), _Counting(world.dst))
+        serial = run_preflight(world.ctx, world.cfg.projects, parallel=1)
+        serial_calls = [dict(c.calls) for c in counters]
+        for c in counters:
+            c.calls.clear()
+        for workers in (2, 5, 8):
+            assert _as_tuples(run_preflight(world.ctx, world.cfg.projects, parallel=workers)) == (
+                _as_tuples(serial)
+            )
+            assert [dict(c.calls) for c in counters] == serial_calls  # not one more request
+            for c in counters:
+                c.calls.clear()
+        scopes = [f.scope for f in serial if f.scope != "instance"]
+        assert scopes == sorted(scopes)  # project order as configured
+        assert len(set(scopes)) == 12
+
+    def test_projects_really_run_at_once(self, world: World) -> None:
+        """Four projects wait for each other: only a parallel run gets through."""
+        import threading
+
+        _many_projects(world, 4)
+        barrier = threading.Barrier(4, timeout=10)
+        original = world.src.project
+
+        def project(path_or_id: Any, **kw: Any) -> Any:
+            if isinstance(path_or_id, str):
+                barrier.wait()
+            return original(path_or_id, **kw)
+
+        world.src.project = project  # type: ignore[method-assign]
+        findings = run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        assert {f.scope for f in findings} >= {"g__p00", "g__p01", "g__p02", "g__p03"}
+
+    def test_workers_default_to_the_parallel_setting(self, world: World, mocker: Any) -> None:
+        from gitbit import preflight
+
+        _many_projects(world, 6)
+        pool = mocker.spy(preflight, "ThreadPoolExecutor")
+        world.cfg.global_config.parallel = 3
+        run_preflight(world.ctx, world.cfg.projects)
+        assert pool.call_args.kwargs["max_workers"] == 3
+        run_preflight(world.ctx, world.cfg.projects, parallel=8)
+        assert pool.call_args.kwargs["max_workers"] == 6  # never more than projects
+
+    def test_progress_line_per_project(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+        import re
+
+        _many_projects(world, 5)
+        caplog.set_level(logging.INFO, logger="gitbit.preflight")
+        run_preflight(world.ctx, world.cfg.projects, parallel=3)
+        lines = [r.getMessage() for r in caplog.records if r.name == "gitbit.preflight"]
+        progress = [line for line in lines if re.fullmatch(r"\[\d/5\] g/p\d\d checked", line)]
+        assert [line.split("]")[0] for line in progress] == [f"[{n}/5" for n in range(1, 6)]
+        assert sorted(line.split()[1] for line in progress) == [f"g/p{n:02d}" for n in range(5)]
+
+    def test_first_error_in_project_order_is_raised_and_no_thread_is_left(
+        self, world: World
+    ) -> None:
+        import threading
+
+        from gitbit.exceptions import GitLabAPIError
+
+        _many_projects(world, 8)
+        started: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/members/all"):
+                pid = int(path.split("/")[2])
+                name = world.src.projects[pid]["path_with_namespace"]
+                started.append(name)
+                if name in ("g/p01", "g/p02"):
+                    raise GitLabAPIError(f"GET {path} returned HTTP 500 ({name})")
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(GitLabAPIError, match=r"\(g/p01\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=2)
+        assert len(started) < 8  # no project starts after an error
+        assert not [t for t in threading.enumerate() if t.name.startswith("preflight")]
+
+    @pytest.mark.parametrize("signum", ["SIGINT", "SIGTERM"])
+    def test_interruption_stops_promptly_and_leaves_no_thread(
+        self, world: World, signum: str
+    ) -> None:
+        """Ctrl-C / SIGTERM (cancel.request) during a parallel preflight: the
+        running projects stop at their next check, none starts, and no
+        worker thread is left."""
+        import signal
+        import threading
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 12)
+        notes: list[str] = []
+        original = world.src.paginate
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/notes"):
+                notes.append(path)
+                cancel.request(getattr(signal, signum))
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match=f"interrupted \\({signum}\\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        assert len(notes) <= 4  # each running project stopped at its next item
+        assert not [t for t in threading.enumerate() if t.name.startswith("preflight")]
+
+    def test_interruption_between_projects(self, world: World, mocker: Any) -> None:
+        """A request that comes while projects finish (no check fails) still
+        stops the run: the projects not started are never checked."""
+        import signal
+
+        from gitbit import cancel, preflight
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 6)
+        original = preflight._project_checks
+        checked: list[str] = []
+
+        def checks(ctx: Any, project: Any, *a: Any) -> Any:
+            checked.append(project.source_path)
+            result = original(ctx, project, *a)
+            cancel.request(signal.SIGTERM)
+            return result
+
+        mocker.patch.object(preflight, "_project_checks", side_effect=checks)
+        with pytest.raises(OperationCancelled, match="before every project was checked"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=1)
+        assert checked == ["g/p00"]
+
+
+def _slow_counts(world: World, seconds: float, skip: tuple[str, ...] = ()) -> list[str]:
+    """Make every count() of the source (the NOT_EXPORTED checks) take `seconds`,
+    except for the projects in `skip`; return the list of counted paths."""
+    import time
+
+    counted: list[str] = []
+    original = world.src.count
+
+    def count(path: str, params: Any = None) -> Any:
+        pid = int(path.split("/")[2])
+        if world.src.projects[pid]["path_with_namespace"] not in skip:
+            counted.append(path)
+            time.sleep(seconds)
+        return original(path, params)
+
+    world.src.count = count  # type: ignore[method-assign]
+    return counted
+
+
+class TestStopsPromptly:
+    """Between the steps of a project's checks (and between the NOT_EXPORTED
+    counts and member pages) preflight checks for Ctrl-C / SIGTERM and for
+    an error in an earlier project, so it stops within about one request."""
+
+    def test_interrupt_during_slow_counts(self, world: World) -> None:
+        import signal
+        import threading
+        import time
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 8)
+        counted = _slow_counts(world, 0.2)  # 9 counts: 1.8 s per project
+        timer = threading.Timer(0.3, cancel.request, args=(signal.SIGINT,))
+        start = time.monotonic()
+        timer.start()
+        with pytest.raises(OperationCancelled, match=r"interrupted \(SIGINT\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        elapsed = time.monotonic() - start
+        timer.join()
+        assert elapsed < 1.0, elapsed  # within a few request durations, not 1.8 s+
+        assert len(counted) <= 4 * 3  # each running project stopped after its current count
+
+    def test_interrupt_during_member_pages(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 1)
+        project = world.src.projects[max(world.src.projects)]
+        world.src.set(project, "members/all", [{"id": n, "username": f"m{n}"} for n in range(50)])
+        original = world.src.paginate
+        seen: list[int] = []
+
+        def paginate(path: str, params: Any = None) -> Any:
+            for item in original(path, params):
+                if path.endswith("/members/all"):
+                    seen.append(item["id"])
+                    if len(seen) == 3:
+                        cancel.request(signal.SIGINT)
+                yield item
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match="members"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=1)
+        assert len(seen) <= 4
+
+    def test_a_later_projects_error_stops_the_others_at_once(self, world: World) -> None:
+        import threading
+        import time
+
+        from gitbit.exceptions import GitLabAPIError
+
+        _many_projects(world, 4)
+        counted = _slow_counts(world, 0.2, skip=("g/p00",))
+        original = world.src.paginate
+        ready = threading.Event()
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/members/all"):
+                pid = int(path.split("/")[2])
+                if world.src.projects[pid]["path_with_namespace"] == "g/p00":
+                    ready.wait(5)  # the others are counting
+                    raise GitLabAPIError(f"GET {path} returned HTTP 500 (g/p00)")
+            return original(path, params)
+
+        def first_count(path: str, params: Any = None, _count: Any = world.src.count) -> Any:
+            ready.set()
+            return _count(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        world.src.count = first_count  # type: ignore[method-assign]
+        start = time.monotonic()
+        with pytest.raises(GitLabAPIError, match=r"\(g/p00\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        assert time.monotonic() - start < 1.0
+        assert len(counted) <= 3 * 3  # not the 27 counts of three full projects
+
+    def test_an_earlier_project_still_finishes_and_its_error_wins(self, world: World) -> None:
+        """Like the serial run: a project before the failed one in the list
+        runs to its end, and its own error is the one raised."""
+        import threading
+
+        from gitbit.exceptions import GitLabAPIError
+
+        _many_projects(world, 2)
+        counted = _slow_counts(world, 0.05, skip=("g/p01",))
+        original = world.src.paginate
+        failed = threading.Event()
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/members/all"):
+                pid = int(path.split("/")[2])
+                name = world.src.projects[pid]["path_with_namespace"]
+                if name == "g/p01":
+                    failed.set()
+                    raise GitLabAPIError(f"GET {path} returned HTTP 500 ({name})")
+                assert failed.wait(5)
+                raise GitLabAPIError(f"GET {path} returned HTTP 500 ({name})")
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(GitLabAPIError, match=r"\(g/p00\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=2)
+        assert len(counted) == 9  # g/p00 made every count

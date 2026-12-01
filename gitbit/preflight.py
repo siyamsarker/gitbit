@@ -18,22 +18,34 @@ members, and authors / assignees / commenters of issues and merge requests,
 who will not be mapped to the same user on the destination (see
 _contributor_findings for GitLab's rule; preflight_author_scan_limit caps
 the scan per project).
+
+Projects are checked concurrently (_check_projects), by MigrationGlobal.parallel
+worker threads or the --parallel option, each thread with its own HTTP
+session (GitLabClient._session). The findings are the same, in the same
+order (instance first, then each project in the configured order), as a
+serial run, with the same requests: each project's checks are independent
+and read-only, and the contributor scan's budgets are per project.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
+import threading
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import cancel, git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
-from .exceptions import GitMirrorError
+from .exceptions import GitMirrorError, OperationCancelled
+from .fsutil import size_text
 from .journal import load_journal
 from .migrate import (
+    ARCHIVE_SUFFIX,
     MigrationContext,
     ProjectPlan,
     force_overwrite_command,
@@ -67,6 +79,54 @@ NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
     ("links between issues and linked items", None),
     ("links to related merge requests", None),
 )
+
+
+class _Stopped(Exception):
+    """Raised by _checkpoint in a project whose checks are no longer needed:
+    a project earlier in the configured order already failed."""
+
+
+class _RunState:
+    """What the projects of one run share: the index of the earliest project
+    (in the configured order) whose checks raised an error, if any."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.first_error: Optional[int] = None
+
+    def failed(self, index: int) -> None:
+        with self.lock:
+            if self.first_error is None or index < self.first_error:
+                self.first_error = index
+
+
+# The current worker thread's project: (its index, the run's _RunState).
+_current = threading.local()
+
+
+def _checkpoint(where: str) -> None:
+    """Stop the current project's checks if they are no longer wanted.
+
+    Called between the steps of _project_checks, between the NOT_EXPORTED
+    counts, per member and per contributor scan item, so a project stops
+    within about one request:
+      - Ctrl-C / SIGTERM: OperationCancelled (cancel.check);
+      - a project EARLIER in the configured order failed: _Stopped. A
+        serial run would have stopped there and never checked this one.
+        A project before the failed one runs on, as it would serially, so
+        the error raised is still the first in project order.
+
+    Raises:
+        OperationCancelled: Interrupted.
+        _Stopped:           An earlier project failed.
+    """
+    cancel.check(where)
+    state: Optional[tuple[int, _RunState]] = getattr(_current, "project", None)
+    if state is not None:
+        index, run = state
+        first = run.first_error
+        if first is not None and first < index:
+            raise _Stopped()
 
 
 @dataclass
@@ -158,6 +218,7 @@ def _members_findings(
     unmapped: list[str] = []
     member_ids: set[Any] = set()
     for member in ctx.src.paginate(f"/projects/{source['id']}/members/all"):
+        _checkpoint(f"while reading the members of {project.source_path}")
         member_ids.add(member["id"])
         problem = _mapping_problem(member["id"], src_users, dst_emails)
         if problem:
@@ -313,7 +374,7 @@ def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
         while count < budget:
             # One or more requests per item (comments, issue links), up to
             # preflight_author_scan_limit items: stop at Ctrl-C / SIGTERM.
-            cancel.check("during the contributor scan")
+            _checkpoint("during the contributor scan")
             item = lister.take()
             if item is _END:
                 break
@@ -558,10 +619,12 @@ def _project_checks(
     max_import_bytes: int,
 ) -> tuple[list[Finding], int]:
     """Return findings for one project and its estimated storage size in bytes."""
+    where = f"during the pre-flight checks of {project.source_path}"
     try:
         plan = resolve(ctx, project)
     except GitMirrorError as e:
         return [Finding("error", project.name, str(e))], 0
+    _checkpoint(where)
     out: list[Finding] = []
     stats = plan.source.get("statistics") or {}
     size = int(stats.get("storage_size") or 0)
@@ -583,6 +646,7 @@ def _project_checks(
         )
     else:
         out.append(_existing_data_finding(ctx, project, plan))
+    _checkpoint(where)
     out.extend(_leftover_findings(ctx, project, plan))
 
     if max_import_bytes and size > max_import_bytes:
@@ -590,9 +654,11 @@ def _project_checks(
             Finding(
                 "warning",
                 project.name,
-                f"project storage is {size / 1e6:.0f} MB and the destination max_import_size is "
-                f"{max_import_bytes / 1e6:.0f} MB; the import may be rejected if the archive "
-                "exceeds it",
+                # GitLab's max_import_size is a number of MiB: shown as the admin
+                # sets it, with the project size in the same unit to compare.
+                f"project storage is {size / 2**20:.1f} MiB and the destination's "
+                f"max_import_size is {max_import_bytes // 2**20} MiB; the import may be "
+                "rejected if the archive exceeds it",
             )
         )
     if plan.source.get("archived"):
@@ -603,6 +669,7 @@ def _project_checks(
     for label, suffix in NOT_EXPORTED:
         if suffix is None:
             continue
+        _checkpoint(where)
         try:
             count = ctx.src.count(f"/projects/{pid}{suffix}")
         except GitMirrorError:
@@ -628,12 +695,94 @@ def _project_checks(
                 "by hand if needed): " + ", ".join(lost),
             )
         )
+    _checkpoint(where)
     out.extend(_members_findings(ctx, project, plan.source, src_users, dst_emails))
     return out, size
 
 
-def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> list[Finding]:
-    """Run every read-only check; return all findings (errors block migration)."""
+def _check_projects(
+    ctx: MigrationContext,
+    projects: list[MigrationProject],
+    workers: int,
+    check: Any,
+) -> list[tuple[list[Finding], int]]:
+    """check(project) for every project, `workers` at a time; results in project order.
+
+    Projects are started lazily, at most `workers` at once, like
+    sync.run_parallel. After Ctrl-C / SIGTERM (cancel.requested()) or an
+    error no project starts. The running ones stop at their next
+    _checkpoint (about one request later) when interrupted, or when a
+    project earlier in the configured order failed; one before the failed
+    project runs on, as it would in a serial run. The pool is shut down
+    before this returns or raises, so no worker thread is left. One INFO
+    line is logged per finished project: '[3/40] group/app checked'.
+
+    Raises:
+        Exception: The error of the first project, in the configured order,
+                   whose checks raised one.
+        OperationCancelled: Interrupted before every project was checked.
+    """
+    results: dict[int, tuple[list[Finding], int]] = {}
+    errors: dict[int, Exception] = {}
+    queue = iter(enumerate(projects))
+    running: dict[Future[tuple[list[Finding], int]], int] = {}
+    run = _RunState()
+
+    def one(index: int, project: MigrationProject) -> tuple[list[Finding], int]:
+        _current.project = (index, run)
+        try:
+            cancel.check(f"before the checks of {project.source_path}")
+            result: tuple[list[Finding], int] = check(project)
+            return result
+        except Exception:
+            run.failed(index)  # _Stopped too: only ever after an earlier failure
+            raise
+        finally:
+            _current.project = None
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="preflight") as pool:
+
+        def start_next() -> None:
+            if errors or cancel.requested():
+                return
+            item = next(queue, None)
+            if item is not None:
+                running[pool.submit(one, *item)] = item[0]
+
+        for _ in range(workers):
+            start_next()
+        while running:
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                index = running.pop(future)
+                try:
+                    results[index] = future.result()
+                except _Stopped:
+                    continue  # an earlier project failed; its error is raised
+                except Exception as e:  # raised below, in project order
+                    errors[index] = e
+                    continue
+                logger.info(
+                    "[%d/%d] %s checked", len(results), len(projects), projects[index].source_path
+                )
+                start_next()
+    if errors:
+        raise errors[min(errors)]
+    if len(results) < len(projects):
+        raise OperationCancelled(
+            f"interrupted ({cancel.signal_name()}) before every project was checked"
+        )
+    return [results[index] for index in range(len(projects))]
+
+
+def run_preflight(
+    ctx: MigrationContext, projects: list[MigrationProject], parallel: Optional[int] = None
+) -> list[Finding]:
+    """Run every read-only check; return all findings (errors block migration).
+
+    `parallel`: projects checked at once (the --parallel option); default
+    MigrationGlobal.parallel. Never more threads than projects.
+    """
     findings, max_import_bytes = _instance_checks(
         ctx, (ctx.src.raw_version(), ctx.dst.raw_version())
     )
@@ -647,11 +796,14 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
     src_users = {u["id"]: u for u in ctx.src.users()}
     dst_emails = {str(u.get("email") or "").lower() for u in ctx.dst.users()} - {""}
 
+    workers = max(1, min(parallel or ctx.cfg.global_config.parallel, len(projects)))
     total = 0
-    for project in projects:
-        project_findings, size = _project_checks(
-            ctx, project, src_users, dst_emails, max_import_bytes
-        )
+    for project_findings, size in _check_projects(
+        ctx,
+        projects,
+        workers,
+        lambda project: _project_checks(ctx, project, src_users, dst_emails, max_import_bytes),
+    ):
         findings.extend(project_findings)
         total += size
 
@@ -663,10 +815,13 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
         Finding(
             level,
             "instance",
-            f"work_dir free space {free / 1e9:.1f} GB; projects total {total / 1e9:.1f} GB "
-            f"(about {needed / 1e9:.1f} GB recommended)",
+            f"work_dir free space {size_text(free)}; projects total {size_text(total)} "
+            f"(about {size_text(needed)} recommended)",
         )
     )
+    archives = _archives_finding(ctx)
+    if archives is not None:
+        findings.append(archives)
     findings.append(
         Finding(
             "info",
@@ -676,6 +831,43 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
         )
     )
     return findings
+
+
+_ANY_ARCHIVE = re.compile(".+" + ARCHIVE_SUFFIX)
+
+_KEEP_EXPORTS = {
+    "last": 'keep_exports = "last" keeps only the archive a project imported, once it '
+    "migrated successfully",
+    "none": 'keep_exports = "none" deletes a project\'s archives once it migrated successfully',
+    "all": 'keep_exports = "all" keeps every archive',
+}
+
+
+def _archives_finding(ctx: MigrationContext) -> Optional[Finding]:
+    """An info finding with the space export archives use in <work_dir>/exports.
+
+    A single directory scan (nothing is created or opened): regular files
+    named '<name>-<YYYYmmddTHHMMSS>.tar.gz'. None when there are none, or the
+    folder does not exist or cannot be read.
+    """
+    exports = os.path.join(ctx.work_dir, "exports")
+    count = size = 0
+    try:
+        with os.scandir(exports) as entries:
+            for entry in entries:
+                if _ANY_ARCHIVE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                    count += 1
+                    size += entry.stat(follow_symlinks=False).st_size
+    except OSError:
+        return None
+    if not count:
+        return None
+    return Finding(
+        "info",
+        "instance",
+        f"{count} export archive(s) in {exports} use {size_text(size)}; delete those you no longer "
+        f"need to reclaim the space ({_KEEP_EXPORTS[ctx.cfg.global_config.keep_exports]})",
+    )
 
 
 def _existing_parent(path: str) -> str:

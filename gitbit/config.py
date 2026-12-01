@@ -1053,8 +1053,9 @@ class MigrationGlobal(BaseModel):
         poll_interval: Seconds between export/import status checks.
         api_timeout:   Seconds to wait for a GitLab API connection or response
                        (also bounds the wait after a large archive upload).
-        work_dir:      Directory for export archives (kept as a backup),
-                       local mirrors and verification reports.
+        work_dir:      Directory for export archives (which stay after a
+                       project's success is set by keep_exports), local
+                       mirrors, journals and verification reports.
         exclude_refs:  GitLab-internal ref namespaces never pushed or pruned.
         git_follow_redirects: As GlobalConfig.git_follow_redirects (default False).
         preflight_author_scan_limit: Issues plus merge requests read per project
@@ -1068,6 +1069,11 @@ class MigrationGlobal(BaseModel):
                        re-used (same source snapshot and SHA-256); older ones
                        are exported again.
                        preflight says which of these limits a project hit.
+        keep_exports:  Export archives of a project kept in <work_dir>/exports
+                       after it migrated successfully: "last" (default) only
+                       the archive it imported, "none" none, "all" every one
+                       (migrate._prune_exports). Failed or interrupted projects
+                       keep everything.
     """
 
     model_config = _STRICT_KEYS
@@ -1085,6 +1091,7 @@ class MigrationGlobal(BaseModel):
     preflight_notes_limit: int = Field(default=100000, ge=1)
     api_max_pages: int = Field(default=10000, ge=1)
     max_archive_age: int = Field(default=3600, ge=0)
+    keep_exports: Literal["last", "all", "none"] = "last"
 
     @field_validator("work_dir")
     @classmethod

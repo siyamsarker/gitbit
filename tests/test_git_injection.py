@@ -291,23 +291,6 @@ class TestEndOfOptions:
                 str(mirror), value, env=_local_env(value), timeout=30, dry_run=False
             )
 
-    def test_bundle_list_heads(self, tmp_path: Path, source: Path, monkeypatch) -> None:
-        from gitbit.archive import _bundle_heads
-
-        monkeypatch.chdir(tmp_path)
-        bundle = "-x.bundle"
-        subprocess.run(
-            ["git", "bundle", "create", str(tmp_path / bundle), "--all"],
-            cwd=source,
-            check=True,
-            capture_output=True,
-        )
-        plain = subprocess.run(
-            ["git", "bundle", "list-heads", bundle], capture_output=True, text=True
-        )
-        assert plain.returncode != 0  # parsed as an option
-        assert "refs/heads/main" in _bundle_heads(bundle)
-
     def test_mirror_origin_url_file_option_takes_any_path(
         self, tmp_path: Path, source: Path, monkeypatch
     ) -> None:

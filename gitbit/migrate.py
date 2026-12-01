@@ -49,7 +49,8 @@ poll; it is recorded as interrupted.
 
 Local layout (work_dir, every directory 0700 via fsutil.secure_mkdir):
 
-  exports/<name>-<time>.tar.gz   export archives (0600), kept as a backup
+  exports/<name>-<time>.tar.gz   export archives (0600); after a project's success
+                                 keep_exports decides which stay (_prune_exports)
   reports/<name>.json            verification reports (0600)
   journal/<name>.json            per-project journal (0600, journal.py)
   mirrors/<name>                 repository mirror used by the parity step
@@ -65,6 +66,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import re
 import secrets
@@ -93,9 +95,10 @@ from .exceptions import (
     MigrationError,
     OperationCancelled,
     RemoteNotFoundError,
+    UnsafePathError,
 )
-from .fsutil import restrict_file, secure_mkdir
-from .gitlab_api import GitLabClient, Version
+from .fsutil import remove_stale_file, restrict_file, secure_mkdir, size_text
+from .gitlab_api import MAX_SIZE, GitLabClient, Version
 from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
 from .redact import clean, truncate
 from .sync import RepoResult, sync_repo
@@ -141,6 +144,10 @@ _TEMPORARY_NAME_PREFIX = "gitbit-import-"
 _TEMPORARY_NAME_RE = re.compile(r"gitbit-import-[0-9a-f]{16}(?: |$)")
 # GitLab's limit on a project name (app/models/project.rb: length maximum 255).
 _PROJECT_NAME_MAX = 255
+
+# An export archive's name after the project's name: '-<YYYYmmddTHHMMSS>.tar.gz'
+# (export_project). ASCII digits only ([0-9], not \d, which matches any Unicode digit).
+ARCHIVE_SUFFIX = r"-[0-9]{8}T[0-9]{6}\.tar\.gz"
 
 # Where GitLab puts an overwrite import until it finishes: '<target path>-<32 hex>'.
 _UPLOAD_SUFFIX_RE = r"-[0-9a-f]{32}"
@@ -487,10 +494,72 @@ def _schedule_export(
         ctx.sleep(1.0 if elapsed < _EXPORT_SWITCH_WINDOW else g.poll_interval)
 
 
+# Project statistics (GET /projects/:id?statistics=true, sizes in bytes; see
+# https://docs.gitlab.com/api/projects/) of what GitLab's export carries. Job
+# artifacts, packages and the container registry are not exported, so
+# storage_size, which counts them, would overstate the archive.
+_EXPORTED_SIZES = (
+    "repository_size",
+    "wiki_size",
+    "lfs_objects_size",
+    "uploads_size",
+    "snippets_size",
+)
+
+
+def statistics_size(source: dict[str, Any], keys: Iterable[str]) -> Optional[int]:
+    """The sum of the `keys` of a project's statistics, in bytes; None if unknown.
+
+    The values are server data. Only ints from 0 to gitlab_api.MAX_SIZE count;
+    any other sent value (a bool, a negative or absurdly large number such as
+    10**400, a string, a float) is skipped with a warning
+    naming its key. The sum is then a lower bound of the real size, still
+    better than no disk check at all; a sum above MAX_SIZE is MAX_SIZE (no
+    disk holds it either way). null counts as not sent. None only
+    when there is no statistics object or no valid value at all.
+    """
+    stats = source.get("statistics")
+    if not isinstance(stats, dict):
+        return None
+    total, found, invalid = 0, False, []
+    for key in keys:
+        value = stats.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SIZE:
+            invalid.append(key)
+            continue
+        total, found = total + value, True
+    if invalid:
+        logger.warning(
+            "invalid project statistics ignored: %s (sizes must be whole numbers from 0 to "
+            "2**63 - 1); "
+            "the size estimate is a lower bound",
+            ", ".join(invalid),
+        )
+    return min(total, MAX_SIZE) if found else None
+
+
+def export_estimate(source: dict[str, Any]) -> Optional[int]:
+    """The export archive's expected size in bytes from the source project's
+    statistics (statistics_size of _EXPORTED_SIZES), or None if unknown.
+
+    An estimate: the archive is compressed, but bundles and LFS objects
+    hardly compress, so the sum is close to (and usually above) its size.
+    """
+    return statistics_size(source, _EXPORTED_SIZES)
+
+
 def export_project(
-    ctx: MigrationContext, project: MigrationProject, source_id: int
+    ctx: MigrationContext,
+    project: MigrationProject,
+    source_id: int,
+    estimate: Optional[int] = None,
 ) -> tuple[str, Optional[float]]:
     """Export a source project and download the archive.
+
+    `estimate` (export_estimate) is used for the free-space check before the
+    download when the server sends no Content-Length.
 
     Returns:
         (archive path, server time when the export was scheduled or None).
@@ -533,7 +602,7 @@ def export_project(
         done,
         failed,
     )
-    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")  # ARCHIVE_SUFFIX
     archive = ctx.path("exports", f"{project.name}-{stamp}.tar.gz")
     # Archives downloaded by older versions were created with the default umask.
     exports = os.path.dirname(archive)
@@ -541,7 +610,7 @@ def export_project(
         restrict_file(os.path.join(exports, entry))
     for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
         try:
-            size = ctx.src.download_export(source_id, archive)
+            size = ctx.src.download_export(source_id, archive, estimate=estimate)
             break
         except GitLabAPIError as e:
             # The finished export stays on the server, so downloading again is safe.
@@ -549,7 +618,7 @@ def export_project(
                 raise
             logger.warning("[%s] Export download failed (%s); retrying", project.name, e)
             ctx.sleep(10.0 * attempt)
-    logger.info("[%s] Export downloaded: %s (%.1f MB)", project.name, archive, size / 1e6)
+    logger.info("[%s] Export downloaded: %s (%s)", project.name, archive, size_text(size))
     return archive, scheduled_at
 
 
@@ -1036,12 +1105,38 @@ def _adopt_legacy_wiki(ctx: MigrationContext, project: MigrationProject) -> None
     logger.info("[%s] Moved legacy wiki mirror %s to %s", project.name, legacy, new)
 
 
-def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot) -> None:
+# Project statistics (bytes) of what the parity step's mirrors hold.
+_MIRRORED_SIZES = ("repository_size", "wiki_size", "lfs_objects_size")
+
+
+def _parity_space_gb(source: dict[str, Any]) -> float:
+    """Free space (decimal GB, 10**9 bytes) the parity step needs before it clones:
+    max(git_ops.MIN_FREE_GB, 1.1 x the mirrored sizes from the source project's
+    statistics), rounded up to 0.01 GB. Invalid sizes are skipped
+    (statistics_size); with no valid one, MIN_FREE_GB applies."""
+    size = statistics_size(source, _MIRRORED_SIZES) or 0
+    return max(git_ops.MIN_FREE_GB, math.ceil(size * 1.1 / 10**9 * 100) / 100)
+
+
+def parity_sync(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    snap: Snapshot,
+    source: Optional[dict[str, Any]] = None,
+) -> None:
     """Mirror repo (and wiki) from source to destination with the git engine.
 
     The repository mirror is '<mirrors>/<name>', the wiki mirror
     '<mirrors>/.wikis/<name>' (see the module docstring). A repository or
     wiki without any ref on the source is skipped (no git or LFS step).
+
+    When a mirror has to be cloned, the free space at the mirrors folder must
+    first be at least _parity_space_gb(source) (`source`: the source project
+    with its statistics, from resolve()); git_ops.clone_mirror's own check
+    only asks for MIN_FREE_GB. A fetch into an existing mirror is not checked.
+
+    Raises:
+        DiskSpaceError: Too little free space for the clone.
     """
     g = ctx.cfg.global_config
     src, dst = ctx.cfg.gitlab.source, ctx.cfg.gitlab.dest
@@ -1057,6 +1152,8 @@ def parity_sync(ctx: MigrationContext, project: MigrationProject, snap: Snapshot
     if snap.wiki_refs:
         _adopt_legacy_wiki(ctx, project)
         targets.append((f"{project.name} (wiki)", True, ctx.subdir("mirrors", WIKI_DIR)))
+    if any(not os.path.lexists(os.path.join(d, project.name)) for _, _, d in targets):
+        git_ops.check_disk_space(g.mirrors_dir, _parity_space_gb(source or {}))
     for label, wiki, mirrors_dir in targets:
         try:
             repo = RepoConfig(
@@ -1339,6 +1436,92 @@ def _resume_point(
     return "export", {}
 
 
+def project_archives(exports: str, name: str) -> list[str]:
+    """Names of the regular files in `exports` that are export archives of the
+    project `name`: exactly '<name>-<YYYYmmddTHHMMSS>.tar.gz' (re.fullmatch on
+    re.escape(name) + ARCHIVE_SUFFIX), oldest first. A project 'app' never
+    matches 'app-2-<time>.tar.gz' (nor 'app-2' 'app-<time>.tar.gz'). Symbolic
+    links and anything else that is not a regular file are left out."""
+    pattern = re.compile(re.escape(name) + ARCHIVE_SUFFIX)
+    with os.scandir(exports) as entries:
+        return sorted(
+            entry.name
+            for entry in entries
+            if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+        )
+
+
+def _prune_exports(ctx: MigrationContext, project: MigrationProject, journal: Journal) -> None:
+    """Delete a successfully migrated project's export archives (keep_exports).
+
+    "all": nothing. "last": every archive of the project (project_archives)
+    except the one this run imported (journal.archive; the newest if the
+    journal names none of them). "none": all of them, and the journal (saved
+    again) no longer names an archive. Called only once the journal says
+    "succeeded" on disk (imported, parity synced, verified, freeze
+    checked): a failed or interrupted project keeps everything, and a dry
+    run never gets here.
+
+    Each file is deleted with fsutil.remove_stale_file: only a regular file
+    owned by the user, never through a symbolic link. Each deletion and the
+    space freed are logged. Nothing here can change the project's result:
+    any error (the exports folder check, listing it, a deletion, saving the
+    journal) is logged as a warning and the project stays succeeded.
+    """
+    mode = ctx.cfg.global_config.keep_exports
+    if mode == "all":
+        return
+    try:
+        _delete_archives(ctx, project, journal, mode)
+    except (GitMirrorError, OSError) as e:
+        logger.warning(
+            "[%s] keep_exports: could not delete old export archives: %s (the migration "
+            "succeeded; delete them by hand if you need the space)",
+            project.name,
+            e,
+        )
+
+
+def _delete_archives(
+    ctx: MigrationContext, project: MigrationProject, journal: Journal, mode: str
+) -> None:
+    """The deletions of _prune_exports (mode "last" or "none"); errors propagate."""
+    exports = ctx.subdir("exports")
+    names = project_archives(exports, project.name)
+    keep: set[str] = set()
+    if mode == "last" and names:
+        current = journal.archive or ""
+        imported = os.path.dirname(current) == exports and os.path.basename(current) in names
+        keep.add(os.path.basename(current) if imported else names[-1])
+    freed, deleted, forgot = 0, 0, False
+    for name in names:
+        if name in keep:
+            continue
+        path = os.path.join(exports, name)
+        try:
+            size = os.lstat(path).st_size
+            remove_stale_file(path)
+        except (OSError, UnsafePathError) as e:
+            logger.warning("[%s] Could not delete old export archive %s: %s", project.name, path, e)
+            continue
+        freed, deleted = freed + size, deleted + 1
+        logger.info("[%s] Deleted old export archive %s (%s)", project.name, path, size_text(size))
+        if journal.archive == path:
+            journal.archive = journal.archive_sha256 = None
+            journal.archive_time = None
+            forgot = True
+    if deleted:
+        logger.info(
+            '[%s] Freed %s in %s (keep_exports = "%s")',
+            project.name,
+            size_text(freed),
+            exports,
+            mode,
+        )
+    if forgot:
+        _save(ctx, journal)
+
+
 def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force: bool) -> str:
     """What to run after a failure, and what that run will do.
 
@@ -1501,7 +1684,9 @@ def migrate_project(
             stage = "export"
             cancel.check("before the export")
             logger.info("[%s] Exporting from source", name)
-            archive, scheduled_at = export_project(ctx, project, int(plan.source["id"]))
+            archive, scheduled_at = export_project(
+                ctx, project, int(plan.source["id"]), export_estimate(plan.source)
+            )
             check_export(archive, before, scheduled_at)
             journal.archive, journal.archive_sha256 = archive, _sha256(archive)
             journal.archive_time = time.time()
@@ -1525,7 +1710,7 @@ def migrate_project(
         stage = "parity"
         cancel.check("before the git parity step")
         logger.info("[%s] Git parity sync", name)
-        parity_sync(ctx, project, before)
+        parity_sync(ctx, project, before, plan.source)
         journal.complete("parity")
         _save(ctx, journal)
 
@@ -1545,6 +1730,7 @@ def migrate_project(
         journal.complete("freeze")
         journal.status = "succeeded"
         _save(ctx, journal)
+        _prune_exports(ctx, project, journal)  # never fails the project
         return RepoResult(name, True, "; ".join([f"migrated; {report.summary()}", *notes]))
     except GitMirrorError as e:
         interrupted = isinstance(e, OperationCancelled)
