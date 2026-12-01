@@ -98,7 +98,7 @@ gitbit verify  -c migrate.json --report final-verification.json
 gitbit migrate -c migrate.json --retry-failed
 ```
 
-`preflight` checks several projects at once: as many as `parallel` in `migrate.json` (2 by default), or `--parallel N`. It logs a line such as `[3/40] group/app checked` as each project finishes, and prints the findings in the order of your project list. The contributor scan reads issues, merge requests and their comments one request at a time, so for large projects most of the time goes there; more parallel projects shorten the whole run but put more load on the source server.
+`preflight` checks several projects at once: as many as `parallel` in `migrate.json` (2 by default), or `--parallel N`. It logs a line such as `[3/40] group/app checked` as each project finishes, and prints the findings in the order of your project list. The contributor scan reads issues, merge requests and their comments one request at a time, so for large projects most of the time goes there; more parallel projects shorten the whole run but put more load on the source server. `Ctrl-C` stops `preflight` once the requests in progress have been answered. If the checks of a project fail with an error, the projects after it in your list stop too.
 
 `migrate` runs the full `preflight` first, with the same `--parallel`, and stops if it finds an error. It then asks for confirmation before it changes anything; `--yes` (or `-y`) skips the question, for scripts. `--dry-run` runs the checks and prints what would happen to each project, without exporting or importing anything.
 

@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -78,6 +79,54 @@ NOT_EXPORTED: tuple[tuple[str, Optional[str]], ...] = (
     ("links between issues and linked items", None),
     ("links to related merge requests", None),
 )
+
+
+class _Stopped(Exception):
+    """Raised by _checkpoint in a project whose checks are no longer needed:
+    a project earlier in the configured order already failed."""
+
+
+class _RunState:
+    """What the projects of one run share: the index of the earliest project
+    (in the configured order) whose checks raised an error, if any."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.first_error: Optional[int] = None
+
+    def failed(self, index: int) -> None:
+        with self.lock:
+            if self.first_error is None or index < self.first_error:
+                self.first_error = index
+
+
+# The current worker thread's project: (its index, the run's _RunState).
+_current = threading.local()
+
+
+def _checkpoint(where: str) -> None:
+    """Stop the current project's checks if they are no longer wanted.
+
+    Called between the steps of _project_checks, between the NOT_EXPORTED
+    counts, per member and per contributor scan item, so a project stops
+    within about one request:
+      - Ctrl-C / SIGTERM: OperationCancelled (cancel.check);
+      - a project EARLIER in the configured order failed: _Stopped. A
+        serial run would have stopped there and never checked this one.
+        A project before the failed one runs on, as it would serially, so
+        the error raised is still the first in project order.
+
+    Raises:
+        OperationCancelled: Interrupted.
+        _Stopped:           An earlier project failed.
+    """
+    cancel.check(where)
+    state: Optional[tuple[int, _RunState]] = getattr(_current, "project", None)
+    if state is not None:
+        index, run = state
+        first = run.first_error
+        if first is not None and first < index:
+            raise _Stopped()
 
 
 @dataclass
@@ -169,6 +218,7 @@ def _members_findings(
     unmapped: list[str] = []
     member_ids: set[Any] = set()
     for member in ctx.src.paginate(f"/projects/{source['id']}/members/all"):
+        _checkpoint(f"while reading the members of {project.source_path}")
         member_ids.add(member["id"])
         problem = _mapping_problem(member["id"], src_users, dst_emails)
         if problem:
@@ -324,7 +374,7 @@ def _contributors(ctx: MigrationContext, source_id: int) -> _Scan:
         while count < budget:
             # One or more requests per item (comments, issue links), up to
             # preflight_author_scan_limit items: stop at Ctrl-C / SIGTERM.
-            cancel.check("during the contributor scan")
+            _checkpoint("during the contributor scan")
             item = lister.take()
             if item is _END:
                 break
@@ -569,10 +619,12 @@ def _project_checks(
     max_import_bytes: int,
 ) -> tuple[list[Finding], int]:
     """Return findings for one project and its estimated storage size in bytes."""
+    where = f"during the pre-flight checks of {project.source_path}"
     try:
         plan = resolve(ctx, project)
     except GitMirrorError as e:
         return [Finding("error", project.name, str(e))], 0
+    _checkpoint(where)
     out: list[Finding] = []
     stats = plan.source.get("statistics") or {}
     size = int(stats.get("storage_size") or 0)
@@ -594,6 +646,7 @@ def _project_checks(
         )
     else:
         out.append(_existing_data_finding(ctx, project, plan))
+    _checkpoint(where)
     out.extend(_leftover_findings(ctx, project, plan))
 
     if max_import_bytes and size > max_import_bytes:
@@ -614,6 +667,7 @@ def _project_checks(
     for label, suffix in NOT_EXPORTED:
         if suffix is None:
             continue
+        _checkpoint(where)
         try:
             count = ctx.src.count(f"/projects/{pid}{suffix}")
         except GitMirrorError:
@@ -639,6 +693,7 @@ def _project_checks(
                 "by hand if needed): " + ", ".join(lost),
             )
         )
+    _checkpoint(where)
     out.extend(_members_findings(ctx, project, plan.source, src_users, dst_emails))
     return out, size
 
@@ -653,11 +708,12 @@ def _check_projects(
 
     Projects are started lazily, at most `workers` at once, like
     sync.run_parallel. After Ctrl-C / SIGTERM (cancel.requested()) or an
-    error no project starts; the running ones end at their next
-    cancel.check() (the contributor scan checks before every item) or
-    finish, and the pool is shut down before this returns or raises, so no
-    worker thread is left. One INFO line is logged per finished project:
-    '[3/40] group/app checked'.
+    error no project starts. The running ones stop at their next
+    _checkpoint (about one request later) when interrupted, or when a
+    project earlier in the configured order failed; one before the failed
+    project runs on, as it would in a serial run. The pool is shut down
+    before this returns or raises, so no worker thread is left. One INFO
+    line is logged per finished project: '[3/40] group/app checked'.
 
     Raises:
         Exception: The error of the first project, in the configured order,
@@ -668,11 +724,19 @@ def _check_projects(
     errors: dict[int, Exception] = {}
     queue = iter(enumerate(projects))
     running: dict[Future[tuple[list[Finding], int]], int] = {}
+    run = _RunState()
 
-    def one(project: MigrationProject) -> tuple[list[Finding], int]:
-        cancel.check(f"before the checks of {project.source_path}")
-        result: tuple[list[Finding], int] = check(project)
-        return result
+    def one(index: int, project: MigrationProject) -> tuple[list[Finding], int]:
+        _current.project = (index, run)
+        try:
+            cancel.check(f"before the checks of {project.source_path}")
+            result: tuple[list[Finding], int] = check(project)
+            return result
+        except Exception:
+            run.failed(index)  # _Stopped too: only ever after an earlier failure
+            raise
+        finally:
+            _current.project = None
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="preflight") as pool:
 
@@ -681,7 +745,7 @@ def _check_projects(
                 return
             item = next(queue, None)
             if item is not None:
-                running[pool.submit(one, item[1])] = item[0]
+                running[pool.submit(one, *item)] = item[0]
 
         for _ in range(workers):
             start_next()
@@ -691,6 +755,8 @@ def _check_projects(
                 index = running.pop(future)
                 try:
                     results[index] = future.result()
+                except _Stopped:
+                    continue  # an earlier project failed; its error is raised
                 except Exception as e:  # raised below, in project order
                     errors[index] = e
                     continue

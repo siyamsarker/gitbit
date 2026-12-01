@@ -794,3 +794,132 @@ class TestParallel:
         with pytest.raises(OperationCancelled, match="before every project was checked"):
             run_preflight(world.ctx, world.cfg.projects, parallel=1)
         assert checked == ["g/p00"]
+
+
+def _slow_counts(world: World, seconds: float, skip: tuple[str, ...] = ()) -> list[str]:
+    """Make every count() of the source (the NOT_EXPORTED checks) take `seconds`,
+    except for the projects in `skip`; return the list of counted paths."""
+    import time
+
+    counted: list[str] = []
+    original = world.src.count
+
+    def count(path: str, params: Any = None) -> Any:
+        pid = int(path.split("/")[2])
+        if world.src.projects[pid]["path_with_namespace"] not in skip:
+            counted.append(path)
+            time.sleep(seconds)
+        return original(path, params)
+
+    world.src.count = count  # type: ignore[method-assign]
+    return counted
+
+
+class TestStopsPromptly:
+    """Between the steps of a project's checks (and between the NOT_EXPORTED
+    counts and member pages) preflight checks for Ctrl-C / SIGTERM and for
+    an error in an earlier project, so it stops within about one request."""
+
+    def test_interrupt_during_slow_counts(self, world: World) -> None:
+        import signal
+        import threading
+        import time
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 8)
+        counted = _slow_counts(world, 0.2)  # 9 counts: 1.8 s per project
+        timer = threading.Timer(0.3, cancel.request, args=(signal.SIGINT,))
+        start = time.monotonic()
+        timer.start()
+        with pytest.raises(OperationCancelled, match=r"interrupted \(SIGINT\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        elapsed = time.monotonic() - start
+        timer.join()
+        assert elapsed < 1.0, elapsed  # within a few request durations, not 1.8 s+
+        assert len(counted) <= 4 * 3  # each running project stopped after its current count
+
+    def test_interrupt_during_member_pages(self, world: World) -> None:
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        _many_projects(world, 1)
+        project = world.src.projects[max(world.src.projects)]
+        world.src.set(project, "members/all", [{"id": n, "username": f"m{n}"} for n in range(50)])
+        original = world.src.paginate
+        seen: list[int] = []
+
+        def paginate(path: str, params: Any = None) -> Any:
+            for item in original(path, params):
+                if path.endswith("/members/all"):
+                    seen.append(item["id"])
+                    if len(seen) == 3:
+                        cancel.request(signal.SIGINT)
+                yield item
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match="members"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=1)
+        assert len(seen) <= 4
+
+    def test_a_later_projects_error_stops_the_others_at_once(self, world: World) -> None:
+        import threading
+        import time
+
+        from gitbit.exceptions import GitLabAPIError
+
+        _many_projects(world, 4)
+        counted = _slow_counts(world, 0.2, skip=("g/p00",))
+        original = world.src.paginate
+        ready = threading.Event()
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/members/all"):
+                pid = int(path.split("/")[2])
+                if world.src.projects[pid]["path_with_namespace"] == "g/p00":
+                    ready.wait(5)  # the others are counting
+                    raise GitLabAPIError(f"GET {path} returned HTTP 500 (g/p00)")
+            return original(path, params)
+
+        def first_count(path: str, params: Any = None, _count: Any = world.src.count) -> Any:
+            ready.set()
+            return _count(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        world.src.count = first_count  # type: ignore[method-assign]
+        start = time.monotonic()
+        with pytest.raises(GitLabAPIError, match=r"\(g/p00\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=4)
+        assert time.monotonic() - start < 1.0
+        assert len(counted) <= 3 * 3  # not the 27 counts of three full projects
+
+    def test_an_earlier_project_still_finishes_and_its_error_wins(self, world: World) -> None:
+        """Like the serial run: a project before the failed one in the list
+        runs to its end, and its own error is the one raised."""
+        import threading
+
+        from gitbit.exceptions import GitLabAPIError
+
+        _many_projects(world, 2)
+        counted = _slow_counts(world, 0.05, skip=("g/p01",))
+        original = world.src.paginate
+        failed = threading.Event()
+
+        def paginate(path: str, params: Any = None) -> Any:
+            if path.endswith("/members/all"):
+                pid = int(path.split("/")[2])
+                name = world.src.projects[pid]["path_with_namespace"]
+                if name == "g/p01":
+                    failed.set()
+                    raise GitLabAPIError(f"GET {path} returned HTTP 500 ({name})")
+                assert failed.wait(5)
+                raise GitLabAPIError(f"GET {path} returned HTTP 500 ({name})")
+            return original(path, params)
+
+        world.src.paginate = paginate  # type: ignore[method-assign]
+        with pytest.raises(GitLabAPIError, match=r"\(g/p00\)"):
+            run_preflight(world.ctx, world.cfg.projects, parallel=2)
+        assert len(counted) == 9  # g/p00 made every count
