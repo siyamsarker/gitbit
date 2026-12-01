@@ -1149,8 +1149,9 @@ def _check_free_space(dest: str, size: int, source: str) -> None:
     if free < needed:
         raise DiskSpaceError(
             f"Insufficient disk space at {folder} for the export archive: {size_text(free)} "
-            f"free, need {size_text(needed)} ({source}, plus {size_text(_DOWNLOAD_MARGIN)} to "
-            "spare). Free space there, or set work_dir to a folder on a larger disk, then re-run"
+            f"free, need {size_text(needed, up=True)} ({source}, plus "
+            f"{size_text(_DOWNLOAD_MARGIN)} to spare). Free space there, or set work_dir to a "
+            "folder on a larger disk, then re-run"
         )
 
 

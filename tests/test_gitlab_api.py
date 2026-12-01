@@ -1102,10 +1102,10 @@ class TestExport:
         "length, estimate, needed",
         [
             # The server's Content-Length decides, plus the 64 MB margin...
-            ("3000000000", None, "3.06 GB"),
-            ("3000000000", 10, "3.06 GB"),
+            ("3000000000", None, "3.07 GB"),  # 3,064,000,000 rounded up
+            ("3000000000", 10, "3.07 GB"),
             # ...and without one, the caller's estimate (project statistics).
-            (None, 2_000_000_000, "2.06 GB"),
+            (None, 2_000_000_000, "2.07 GB"),
         ],
     )
     def test_too_little_space_is_refused_before_writing(
@@ -1256,6 +1256,23 @@ class TestExport:
 
         with pytest.raises(ValueError, match="negative"):
             _check_free_space(str(tmp_path / "a"), -1, "test")
+
+    @responses.activate
+    def test_free_and_needed_never_look_equal_when_refused(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Free is rounded down and needed up: 1,005,000,000 free against
+        945,000,000 + 64 MB needed once read '1.00 GB free, need 1.00 GB'."""
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"", headers={"Content-Length": "945000000"}
+        )
+        mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage", return_value=mocker.Mock(free=1_005_000_000)
+        )
+        with pytest.raises(DiskSpaceError, match="1.00 GB free, need 1.01 GB"):
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
 
     @responses.activate
     def test_enough_space_or_no_size_downloads(

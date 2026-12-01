@@ -921,6 +921,7 @@ class TestSizeText:
             (2_000, "0.0 MB"),
             (2_500_000, "2.5 MB"),
             (999_949_999, "999.9 MB"),
+            (999_999_999, "999.9 MB"),  # rounded down, never "1000.0 MB"
             (10**9, "1.00 GB"),
             (2_340_000_000, "2.34 GB"),
             (64 * 10**6, "64.0 MB"),
@@ -931,3 +932,22 @@ class TestSizeText:
         from gitbit.fsutil import size_text
 
         assert size_text(size) == text
+
+    @pytest.mark.parametrize(
+        "size, text",
+        [
+            (0, "0.0 MB"),
+            (2_000, "0.1 MB"),
+            (2_500_000, "2.5 MB"),
+            (999_900_001, "1.00 GB"),  # 1000.0 MB is shown as GB
+            (999_999_999, "1.00 GB"),
+            (10**9, "1.00 GB"),
+            (1_009_000_000, "1.01 GB"),
+            (3_300_000_000, "3.30 GB"),
+        ],
+    )
+    def test_up_for_what_is_needed(self, size: int, text: str) -> None:
+        """A needed size is rounded up, so it never looks smaller than it is."""
+        from gitbit.fsutil import size_text
+
+        assert size_text(size, up=True) == text

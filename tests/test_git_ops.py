@@ -328,6 +328,7 @@ class TestCheckDiskSpace:
         [
             (999_999_999, 1.0, "999.9 MB free, need 1.00 GB"),
             (3_000_000_000, 3.3, "3.00 GB free, need 3.30 GB"),
+            (3_299_999_999, 3.3, "3.29 GB free, need 3.30 GB"),
         ],
     )
     def test_decimal_units(

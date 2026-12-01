@@ -756,11 +756,11 @@ def check_disk_space(path: str, min_gb: float = MIN_FREE_GB) -> None:
     while not parent.exists():
         parent = parent.parent
     usage = shutil.disk_usage(str(parent))
-    needed = min_gb * 10**9
+    needed = round(min_gb * 10**9)  # whole bytes: 3.3 GB is 3300000000, never a float above
     if usage.free < needed:
         raise DiskSpaceError(
             f"Insufficient disk space at {parent}: {size_text(usage.free)} free, "
-            f"need {size_text(needed)}"
+            f"need {size_text(needed, up=True)}"
         )
 
 
