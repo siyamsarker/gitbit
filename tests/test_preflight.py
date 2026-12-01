@@ -102,8 +102,12 @@ class TestInstance:
             "work_dir free space 1.23 GB; projects total 2.5 MB (about 5.0 MB recommended)"
             in messages(found, "info")
         )
+        # GitLab's max_import_size is in MiB: shown as the admin sets it, and the
+        # project size in the same unit, so the two compare.
         assert any(
-            m.startswith("project storage is 2.5 MB and the destination max_import_size is 1.0 MB")
+            m.startswith(
+                "project storage is 2.4 MiB and the destination's max_import_size is 1 MiB; "
+            )
             for m in messages(found, "warning")
         )
 

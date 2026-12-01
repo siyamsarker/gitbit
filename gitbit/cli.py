@@ -104,7 +104,7 @@ from .config import (
     validate_config,
 )
 from .exceptions import GitMirrorError, OperationCancelled
-from .fsutil import resolve_trusted, restrict_file, secure_mkdir
+from .fsutil import resolve_trusted, restrict_file, secure_mkdir, size_text
 from .lock import run_lock
 from .migrate import MigrationContext, build_context, migrate_project, verify_project
 from .preflight import Finding, run_preflight
@@ -1522,7 +1522,7 @@ def status_cmd(config_path: str, verbose: bool) -> None:
         sync_status = entry.get("last_sync_status", "—") if entry else "—"
 
         if s.present:
-            size = f"{s.size_mb:.1f} MB"
+            size = size_text(s.size_mb * 10**6)
             # last_modified is None only for empty directories; normally it is set.
             modified = _format_age(s.last_modified) if s.last_modified else "—"
             _echo(

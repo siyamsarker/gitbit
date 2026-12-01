@@ -221,7 +221,7 @@ Mirroring:
 - **git ignores repository variables from your shell.** `GIT_DIR`, `GIT_WORK_TREE` and the other variables that point git at a repository are not passed to the git commands Gitbit runs in a mirror.
 - **`export-all` refuses a mirror that tracks LFS files while `lfs` is false,** as `import-all` already did. Set `"lfs": true` for that repository.
 - **`gitbit logs --command` also accepts `preflight`, `migrate` and `verify`.**
-- **Sizes are shown in decimal units,** in `status` and in every message: 1 MB is 1,000,000 bytes and 1 GB is 1,000,000,000 bytes. The 1 GB of free space needed before a clone is now exactly 1,000,000,000 bytes.
+- **Sizes are shown in decimal units,** in `status` and in the messages: 1 MB is 1,000,000 bytes and 1 GB is 1,000,000,000 bytes. The 1 GB of free space needed before a clone is now exactly 1,000,000,000 bytes.
 
 GitLab migration:
 

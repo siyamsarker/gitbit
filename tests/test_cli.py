@@ -909,6 +909,20 @@ class TestStatusCmd:
         assert "present" in result.output
         assert "RepoA" in result.output
 
+    @pytest.mark.parametrize("size_mb, shown", [(12.5, "12.5 MB"), (2345.6, "2.34 GB")])
+    def test_sizes_use_the_one_convention(self, tmp_path, size_mb, shown):
+        """status shows sizes with fsutil.size_text, like every message."""
+        from gitbit.sync import RepoStatus
+
+        config = _make_config_file(tmp_path)
+        status = RepoStatus(
+            name="RepoA", mirror_path="/m/A", present=True, size_mb=size_mb, last_modified=None
+        )
+        with patch("gitbit.cli.get_repo_status", side_effect=[status]):
+            result = CliRunner().invoke(main, ["status", "-c", config])
+        assert result.exit_code == 0
+        assert f" {shown} " in result.output
+
     def test_missing_mirror_shown_as_missing(self, tmp_path):
         from gitbit.sync import RepoStatus
 

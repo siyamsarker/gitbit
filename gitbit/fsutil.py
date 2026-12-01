@@ -644,7 +644,9 @@ def size_text(size: float, *, up: bool = False) -> str:
     1 GB = 10**9 bytes. '2.5 MB' below 1 GB, '2.34 GB' from 1 GB up.
 
     Every size in a message, log line or finding goes through here, so they
-    all use one convention (the disk checks compare in the same units).
+    all use one convention (the disk checks compare in the same units). The
+    one exception is preflight's max_import_size warning, which uses MiB, the
+    unit of GitLab's own setting.
     Rounded down by default, so a size is never shown larger than it is
     (999,999,999 bytes is '999.9 MB', not '1000.0 MB'); `up` rounds up, for
     a size that is needed, so it never looks smaller than it is. A refusal

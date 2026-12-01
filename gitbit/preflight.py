@@ -654,9 +654,11 @@ def _project_checks(
             Finding(
                 "warning",
                 project.name,
-                f"project storage is {size_text(size)} and the destination max_import_size is "
-                f"{size_text(max_import_bytes)}; the import may be rejected if the archive "
-                "exceeds it",
+                # GitLab's max_import_size is a number of MiB: shown as the admin
+                # sets it, with the project size in the same unit to compare.
+                f"project storage is {size / 2**20:.1f} MiB and the destination's "
+                f"max_import_size is {max_import_bytes // 2**20} MiB; the import may be "
+                "rejected if the archive exceeds it",
             )
         )
     if plan.source.get("archived"):
