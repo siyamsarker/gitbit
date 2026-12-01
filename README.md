@@ -26,8 +26,6 @@ Gitbit does two jobs:
 
 ![A real Gitbit run: three repositories are mirrored, and the safety net stops a fourth whose source was replaced by mistake, before anything is deleted](docs/images/sync-all.png)
 
-<sub>A real run against two local demo servers. The source of `payments-api` was replaced by mistake with an almost empty repository, so Gitbit stopped that repository and kept its mirror and its destination as they were. The other three were mirrored as usual.</sub>
-
 > **Status:** the newest release is **0.5.0**. Mirroring and GitLab migration are tested end to end, including against real GitLab Community Edition servers. Gitbit is not on PyPI yet. The install commands below install the current `main` branch, which adds the mass-deletion safety net and `--allow-deletions` to 0.5.0.
 
 **Contents:** [Why Gitbit](#why-gitbit) · [Principles](#principles) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Features](#features) · [Screenshots](#screenshots) · [How it compares](#how-it-compares) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation) · [Versions and upgrading](#versions-and-upgrading) · [Security](#security) · [Contributing](#contributing) · [Licence and author](#licence-and-author)
