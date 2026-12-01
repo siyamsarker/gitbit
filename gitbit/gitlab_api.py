@@ -1131,13 +1131,21 @@ def _check_free_space(dest: str, size: int, source: str) -> None:
     with fsutil.size_text (decimal MB and GB), as everywhere in gitbit.
 
     Raises:
-        DiskSpaceError: Too little free space.
+        DiskSpaceError: Too little free space, or the free space cannot be read.
         ValueError:     If `size` is negative (never a smaller check).
     """
     if size < 0:
         raise ValueError(f"archive size must not be negative, not {size}")
     folder = os.path.dirname(dest) or "."
-    free, needed = shutil.disk_usage(folder).free, size + _DOWNLOAD_MARGIN
+    try:
+        free = shutil.disk_usage(folder).free
+    except OSError as e:
+        # A local problem: never reported (and retried) as a download failure.
+        raise DiskSpaceError(
+            f"Cannot check the free space at {folder} for the export archive "
+            f"({type(e).__name__}: {e.strerror or e}); check that folder, then re-run"
+        ) from e
+    needed = size + _DOWNLOAD_MARGIN
     if free < needed:
         raise DiskSpaceError(
             f"Insufficient disk space at {folder} for the export archive: {size_text(free)} "

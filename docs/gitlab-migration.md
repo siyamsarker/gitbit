@@ -212,6 +212,7 @@ It prints one line per project and writes a JSON report, by default `<work_dir>/
 | `import finished with N failed relation(s)` | GitLab could not import part of the data. Check the destination server's logs, then run `--retry-failed`. |
 | `Another gitbit run is using ...` | Another `migrate` is running with the same `work_dir`. Wait for it to finish. |
 | `Insufficient disk space at ...` | The folder named has less free space than the export archive or the project's mirror needs. Free some space, or set `work_dir` to a folder on a larger disk, then run `--retry-failed`. |
+| `Cannot check the free space at ... for the export archive` | Gitbit could not read the free space of that folder (for example, no permission). Check the folder, then run `--retry-failed`. |
 | `invalid Content-Length from the server` | The source server, or a proxy between it and Gitbit, sent a malformed download size. Check the proxy, then run `--retry-failed`. |
 | `No space left on device ...` | The disk holding `work_dir` is full. Free some space, then run `--retry-failed`. |
 

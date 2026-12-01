@@ -1228,6 +1228,29 @@ class TestExport:
             client.download_export(7, str(tmp_path / "a.tar.gz"), estimate=estimate)
         assert os.listdir(tmp_path) == []
 
+    @responses.activate
+    def test_a_failed_free_space_query_is_a_local_error(
+        self, client: GitLabClient, tmp_path: Path, mocker: Any
+    ) -> None:
+        """statvfs failing is a problem on this machine, not a download failure
+        that a retry could fix (GitLabAPIError would be retried by migrate)."""
+        from gitbit.exceptions import DiskSpaceError
+
+        responses.get(
+            f"{API}/projects/7/export/download", body=b"abc", headers={"Content-Length": "3"}
+        )
+        mocker.patch(
+            "gitbit.gitlab_api.shutil.disk_usage",
+            side_effect=PermissionError(13, "Permission denied"),
+        )
+        with pytest.raises(DiskSpaceError) as e:
+            client.download_export(7, str(tmp_path / "a.tar.gz"))
+        assert str(e.value) == (
+            f"Cannot check the free space at {tmp_path} for the export archive "
+            "(PermissionError: Permission denied); check that folder, then re-run"
+        )
+        assert os.listdir(tmp_path) == []
+
     def test_free_space_helper_refuses_a_negative_size(self, tmp_path: Path) -> None:
         from gitbit.gitlab_api import _check_free_space
 
