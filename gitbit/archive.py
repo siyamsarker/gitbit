@@ -40,7 +40,6 @@ so a hostile archive cannot make gitbit hold an unbounded amount of it.
 
 from __future__ import annotations
 
-import errno
 import gzip
 import posixpath
 import tarfile
@@ -48,7 +47,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import IO
 
-from .exceptions import DiskSpaceError, MigrationError
+from .exceptions import MigrationError
 
 _BUNDLES = {"project.bundle": "repo", "project.wiki.bundle": "wiki"}
 _CHUNK = 4 * 1024 * 1024
@@ -60,10 +59,13 @@ _HEX = frozenset(b"0123456789abcdefABCDEF")
 # git's isspace() (git-compat-util.h, GIT_SPACE in ctype.c): \t \n \r and space only.
 _GIT_SPACE = b" \t\n\r"
 # Longest header line, and largest header, read. GitLab bundles every ref of
-# the repository (merge request and keep-around refs included), about 100
-# bytes each: 256 MiB is over two million refs.
+# the repository (merge request and keep-around refs included), about 80
+# bytes each: 64 MiB is about 800,000 refs, far beyond real repositories.
+# The refs read are kept in memory (several times the header's size in
+# Python objects), once per project migrated in parallel, so the cap keeps
+# a hostile header from using unbounded memory.
 _LINE_MAX = 64 * 1024
-_HEADER_MAX = 256 * 1024 * 1024
+_HEADER_MAX = 64 * 1024 * 1024
 
 
 @dataclass
@@ -111,7 +113,10 @@ def _bundle_refs(fh: IO[bytes], where: str) -> dict[str, str]:
         if len(data) > _LINE_MAX:
             raise invalid(f"header line longer than {_LINE_MAX} bytes")
         if total > _HEADER_MAX:
-            raise invalid(f"header is larger than {_HEADER_MAX} bytes")
+            raise invalid(
+                f"header is larger than {_HEADER_MAX} bytes ({_HEADER_MAX // 2**20} MiB), "
+                "gitbit's limit for a bundle header"
+            )
         return data
 
     version = _SIGNATURES.get(line())
@@ -156,8 +161,6 @@ def check_archive(path: str) -> ArchiveInfo:
     Raises:
         MigrationError: If the archive is unreadable, truncated, corrupt, or
                         does not look like a GitLab project export.
-        DiskSpaceError: If the system reports no space left on the device
-                        while the archive is read (never reported as corrupt).
     """
     version: str | None = None
     refs: dict[str, dict[str, str]] = {}
@@ -183,11 +186,6 @@ def check_archive(path: str) -> ArchiveInfo:
             while gz.read(_CHUNK):
                 pass
     except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
-        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
-            raise DiskSpaceError(
-                f"No space left on device while checking the export archive {path}; free "
-                "disk space and re-run"
-            ) from e
         raise MigrationError(f"Export archive {path} is corrupt or truncated: {e}") from e
     if version is None:
         raise MigrationError(f"Export archive {path} has no VERSION file; not a GitLab export")

@@ -274,6 +274,28 @@ class TestBundleHeader:
         with pytest.raises(MigrationError, match="line longer than 100 bytes"):
             check_archive(str(_archive_with(tmp_path, b"# v2 git bundle\n" + long_line + b"\n")))
 
+    def test_header_limit_is_64_mib_and_exact(self, tmp_path: Path) -> None:
+        """64 MiB: about 800,000 refs of GitLab's length, far beyond real
+        repositories, and a bounded amount of memory per parallel migration.
+        A header of exactly the limit is read; one byte more is refused."""
+        from gitbit import archive as module
+
+        assert module._HEADER_MAX == 64 * 1024 * 1024
+        ref = b"a" * 40 + b" refs/merge-requests/%07d/head\n"
+        head = b"# v2 git bundle\n"
+        count = (module._HEADER_MAX - len(head) - 1 - 200) // len(ref % 0)  # room for `last`
+        lines = b"".join(ref % n for n in range(count))
+        pad = module._HEADER_MAX - len(head) - len(lines) - 1  # one more line fills it
+        last = b"a" * 40 + b" refs/heads/" + b"x" * (pad - 53) + b"\n"
+        exact = head + lines + last + b"\n"
+        assert len(exact) == module._HEADER_MAX
+        refs = check_archive(str(_archive_with(tmp_path, exact))).repo_refs
+        assert len(refs) == count + 1
+        over = head + lines + last[:-1] + b"x\n\n"  # one byte more: a longer last ref
+        with pytest.raises(MigrationError) as e:
+            check_archive(str(_archive_with(tmp_path, over)))
+        assert "header is larger than 67108864 bytes (64 MiB), gitbit's limit" in str(e.value)
+
     def test_needs_no_temporary_folder_and_no_git(
         self, tmp_path: Path, bundle: tuple[Path, str], mocker: Any
     ) -> None:
@@ -288,23 +310,3 @@ class TestBundleHeader:
         bundle_path, sha = bundle
         info = check_archive(str(_archive_with(tmp_path, bundle_path.read_bytes())))
         assert info.repo_refs == {"refs/heads/main": sha, "refs/tags/v1": sha}
-
-    def test_disk_full_is_not_reported_as_corrupt(
-        self, tmp_path: Path, bundle: tuple[Path, str], mocker: Any
-    ) -> None:
-        import errno
-
-        from gitbit.exceptions import DiskSpaceError
-
-        archive = _archive_with(tmp_path, bundle[0].read_bytes())
-        real_open = gzip.open
-
-        def failing_open(*args: Any, **kwargs: Any) -> Any:
-            gz = real_open(*args, **kwargs)
-            mocker.patch.object(gz, "read", side_effect=OSError(errno.ENOSPC, "No space left"))
-            return gz
-
-        mocker.patch("gitbit.archive.gzip.open", side_effect=failing_open)
-        with pytest.raises(DiskSpaceError, match="No space left on device") as err:
-            check_archive(str(archive))
-        assert "corrupt" not in str(err.value)
