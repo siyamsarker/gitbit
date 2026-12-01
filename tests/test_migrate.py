@@ -2853,6 +2853,121 @@ class TestKeepExports:
         assert "Could not delete old export archive" in caplog.text
         assert all((exports / name).exists() for name in self.OLD)
 
+    def test_freeze_failure_deletes_nothing(self, world: World) -> None:
+        """Pruning comes after the freeze check: a project that fails it keeps
+        every archive, whatever keep_exports says."""
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        original = world.dst.import_project
+
+        def push_during_import(archive: str, **kw: Any) -> dict:
+            created = original(archive, **kw)
+            world.src_refs["refs/heads/main"] = "e" * 40
+            world.dst_refs["refs/heads/main"] = "e" * 40
+            return created
+
+        world.dst.import_project = push_during_import  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "source modified during migration" in result.message
+        assert sorted(os.listdir(exports)) == sorted(
+            {self._imported(world), *self.OLD, *self.OTHERS}
+        )
+
+    def test_deletes_only_once_succeeded_is_saved(self, world: World, mocker: Any) -> None:
+        """Every deletion happens after the journal says 'succeeded' on disk."""
+        self._exports(world)
+        statuses: list[Any] = []
+        real = migrate.remove_stale_file
+
+        def remove(path: str) -> None:
+            saved = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+            statuses.append(saved.status if saved else None)
+            real(path)
+
+        mocker.patch("gitbit.migrate.remove_stale_file", side_effect=remove)
+        assert world.run().success
+        assert statuses == ["succeeded", "succeeded"]
+
+    def test_last_keeps_the_imported_archive_not_the_newest_name(self, world: World) -> None:
+        """A newer-named archive (e.g. one downloaded later and rejected) is not
+        the backup of what was imported: the imported one is kept."""
+        exports = self._exports(world)
+        newer = "g__app-29991231T235959.tar.gz"
+        (exports / newer).write_bytes(b"rejected download")
+        assert world.run().success
+        imported = self._imported(world)
+        assert imported != newer and (exports / imported).exists()
+        assert not (exports / newer).exists()
+
+    def test_links_and_folders_are_never_listed(self, tmp_path: Path) -> None:
+        """project_archives itself leaves out anything that is not a regular
+        file (defence in depth: remove_stale_file refuses them too)."""
+        target = tmp_path / "elsewhere.tar.gz"
+        target.write_bytes(b"x")
+        (tmp_path / "app-20261201T101010.tar.gz").symlink_to(target)
+        (tmp_path / "app-20261201T101011.tar.gz").mkdir()
+        (tmp_path / "app-20261201T101012.tar.gz").write_bytes(b"x")
+        assert migrate.project_archives(str(tmp_path), "app") == ["app-20261201T101012.tar.gz"]
+
+    def test_an_unsafe_exports_folder_only_warns(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An error outside the per-file deletions (the exports folder check)
+        never turns a succeeded project into a failed one."""
+        from gitbit.exceptions import UnsafePathError
+
+        exports = self._exports(world)
+        original = world.ctx.subdir
+        work = world.cfg.global_config.work_dir
+
+        def subdir(*parts: str) -> str:
+            saved = journal.load_journal(work, "g__app")
+            if parts == ("exports",) and saved is not None and saved.status == "succeeded":
+                raise UnsafePathError(f"Refusing {parts[0]}: it is a symbolic link")
+            return original(*parts)
+
+        world.ctx.subdir = subdir  # type: ignore[method-assign]
+        result = world.run()
+        assert result.success, result.message
+        assert "keep_exports: could not delete old export archives" in caplog.text
+        assert "symbolic link" in caplog.text
+        saved = journal.load_journal(work, "g__app")
+        assert saved is not None and saved.status == "succeeded"
+        assert all((exports / name).exists() for name in self.OLD)
+
+    def test_an_unreadable_exports_folder_only_warns(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._exports(world)
+        mocker.patch("gitbit.migrate.os.scandir", side_effect=PermissionError(13, "denied"))
+        result = world.run()
+        assert result.success, result.message
+        assert "keep_exports: could not delete old export archives" in caplog.text
+        saved = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert saved is not None and saved.status == "succeeded"
+
+    def test_a_failed_journal_save_after_pruning_only_warns(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from gitbit.exceptions import UnsafePathError
+
+        world.cfg.global_config.keep_exports = "none"
+        self._exports(world)
+        real = migrate._save
+        calls = {"n": 0}
+
+        def save(ctx: Any, data: Any) -> None:
+            if data.status == "succeeded" and data.archive is None:
+                calls["n"] += 1
+                raise UnsafePathError("cannot write the journal")
+            real(ctx, data)
+
+        mocker.patch("gitbit.migrate._save", side_effect=save)
+        result = world.run()
+        assert result.success, result.message
+        assert calls["n"] == 1
+        assert "cannot write the journal" in caplog.text
+
     @pytest.mark.parametrize(
         "name, files, mine",
         [

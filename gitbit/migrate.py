@@ -1453,19 +1453,36 @@ def _prune_exports(ctx: MigrationContext, project: MigrationProject, journal: Jo
 
     "all": nothing. "last": every archive of the project (project_archives)
     except the one this run imported (journal.archive; the newest if the
-    journal names none of them). "none": all of them, and the journal no
-    longer names an archive. Called only after the project succeeded
-    (imported, parity synced, verified, freeze checked): a failed or
-    interrupted project keeps everything, and a dry run never gets here.
+    journal names none of them). "none": all of them, and the journal (saved
+    again) no longer names an archive. Called only once the journal says
+    "succeeded" on disk (imported, parity synced, verified, freeze
+    checked): a failed or interrupted project keeps everything, and a dry
+    run never gets here.
 
     Each file is deleted with fsutil.remove_stale_file: only a regular file
-    owned by the user, never through a symbolic link. A file that cannot be
-    deleted is logged and left; the project still succeeded. Each deletion
-    and the space freed are logged.
+    owned by the user, never through a symbolic link. Each deletion and the
+    space freed are logged. Nothing here can change the project's result:
+    any error (the exports folder check, listing it, a deletion, saving the
+    journal) is logged as a warning and the project stays succeeded.
     """
     mode = ctx.cfg.global_config.keep_exports
     if mode == "all":
         return
+    try:
+        _delete_archives(ctx, project, journal, mode)
+    except (GitMirrorError, OSError) as e:
+        logger.warning(
+            "[%s] keep_exports: could not delete old export archives: %s (the migration "
+            "succeeded; delete them by hand if you need the space)",
+            project.name,
+            e,
+        )
+
+
+def _delete_archives(
+    ctx: MigrationContext, project: MigrationProject, journal: Journal, mode: str
+) -> None:
+    """The deletions of _prune_exports (mode "last" or "none"); errors propagate."""
     exports = ctx.subdir("exports")
     names = project_archives(exports, project.name)
     keep: set[str] = set()
@@ -1473,7 +1490,7 @@ def _prune_exports(ctx: MigrationContext, project: MigrationProject, journal: Jo
         current = journal.archive or ""
         imported = os.path.dirname(current) == exports and os.path.basename(current) in names
         keep.add(os.path.basename(current) if imported else names[-1])
-    freed, deleted = 0, 0
+    freed, deleted, forgot = 0, 0, False
     for name in names:
         if name in keep:
             continue
@@ -1489,6 +1506,7 @@ def _prune_exports(ctx: MigrationContext, project: MigrationProject, journal: Jo
         if journal.archive == path:
             journal.archive = journal.archive_sha256 = None
             journal.archive_time = None
+            forgot = True
     if deleted:
         logger.info(
             '[%s] Freed %.1f MB in %s (keep_exports = "%s")',
@@ -1497,6 +1515,8 @@ def _prune_exports(ctx: MigrationContext, project: MigrationProject, journal: Jo
             exports,
             mode,
         )
+    if forgot:
+        _save(ctx, journal)
 
 
 def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force: bool) -> str:
@@ -1707,10 +1727,7 @@ def migrate_project(
         journal.complete("freeze")
         journal.status = "succeeded"
         _save(ctx, journal)
-        imported_archive = journal.archive
-        _prune_exports(ctx, project, journal)
-        if journal.archive != imported_archive:
-            _save(ctx, journal)  # keep_exports = "none" deleted it
+        _prune_exports(ctx, project, journal)  # never fails the project
         return RepoResult(name, True, "; ".join([f"migrated; {report.summary()}", *notes]))
     except GitMirrorError as e:
         interrupted = isinstance(e, OperationCancelled)
