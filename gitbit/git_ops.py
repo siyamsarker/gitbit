@@ -38,9 +38,9 @@ Security guarantees
   No option injection
       Every URL or path that comes from configuration or a server is passed
       after '--' (clone's init, remote set-url, push, ls-remote, the guard's
-      ls-remote --get-url / config --get-urlmatch, lfs push, symbolic-ref,
-      bundle list-heads), so a value such as '--upload-pack=<cmd>' is a
-      repository name to git, never an option (proven with real git in
+      ls-remote --get-url / config --get-urlmatch, lfs push, symbolic-ref),
+      so a value such as '--upload-pack=<cmd>' is a repository name to
+      git, never an option (proven with real git in
       tests/test_git_injection.py; config.remote_url_problem() refuses such
       values earlier). `git config --file <path>` needs no '--': --file
       always consumes the next argument. auth.build_auth_env() allows only

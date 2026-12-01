@@ -19,7 +19,7 @@ For each project, `migrate` runs these steps and stops at the first failure:
 1. **Resolve.** The source project exists, the destination group exists, and the project's `lfs` setting matches whether it really stores LFS files.
 2. **Snapshot.** Gitbit records every branch, tag and other ref (of the repository and the wiki) and the project's newest activity event.
 3. **Overwrite guard.** A project already at the destination path is replaced only if it is empty, or if it is Gitbit's own unfinished import. Anything else needs [`--force-overwrite`](#replacing-a-project-that-has-data---force-overwrite).
-4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (kept as a backup), checks that the file is intact and that its branches and tags match the snapshot.
+4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (kept as a backup), checks that the file is intact and that its branches and tags match the snapshot. The check reads the archive where it is and writes nothing, so it needs no space in the system temp folder.
 5. **Import.** Gitbit uploads the archive to the destination and waits. If GitLab reports any part it could not import, the project fails.
 6. **Git sync.** Gitbit mirrors the repository and the wiki from source to destination with git, through a local mirror on the Gitbit machine, LFS files first. If the source did not change, this changes nothing; it is a safety net.
 7. **Verify.** The same checks as `gitbit verify`. The report is saved as `<work_dir>/reports/<project>.json`.

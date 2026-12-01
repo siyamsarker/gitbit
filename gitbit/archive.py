@@ -7,28 +7,63 @@ check_archive() reads the whole archive once, in streaming mode:
     the CRC32 and length trailer at the end — tarfile's own streaming reader
     does NOT check the CRC, so corruption inside file data would go unnoticed,
   - the archive must contain GitLab's VERSION marker file,
-  - the git bundles of the repository and the wiki are copied to temporary
-    files and their refs listed with `git bundle list-heads`.
+  - the refs of the repository's and the wiki's git bundle are read from
+    the bundle header in the stream (_bundle_refs), and the rest of each
+    bundle is read too, so the gzip check covers it.
 
-Nothing is ever extracted to a path taken from the archive, so a malicious
-archive cannot write outside the temporary files gitbit creates itself.
+Nothing is written to disk: no member is extracted or copied (neither to the
+system temp folder nor anywhere else), so a full disk cannot make a good
+archive look corrupt, and a malicious archive cannot write anywhere.
+
+Bundle header
+-------------
+The format is git's (https://git-scm.com/docs/gitformat-bundle):
+
+    bundle       = signature *capability *prerequisite *reference LF pack
+    signature    = "# v2 git bundle" LF / "# v3 git bundle" LF
+    capability   = "@" key ["=" value] LF          ; v3 only
+    prerequisite = "-" obj-id SP comment LF
+    reference    = obj-id SP refname LF
+
+_bundle_refs() reads it as git's bundle.c read_bundle_header_fd() does, so
+it returns what `git bundle list-heads` printed (gitbit 0.5 ran that command):
+trailing whitespace is trimmed from each line; after the object ID (40 hex
+digits, or 64 with "@object-format=sha256") comes one whitespace character
+and the refname; a prerequisite may stop after its object ID. git knows two
+capabilities, object-format (sha1, sha256) and filter, and aborts on any
+other ("unknown capabilities cause git bundle to abort"); so does gitbit.
+Object IDs are reported in lower case, as git prints them. Unlike git, a
+header that ends without its empty line is refused (a real bundle always
+has one: the pack follows it). The header is capped (_HEADER_MAX, _LINE_MAX),
+so a hostile archive cannot make gitbit hold an unbounded amount of it.
 """
 
 from __future__ import annotations
 
+import errno
 import gzip
-import os
 import posixpath
-import shutil
 import tarfile
-import tempfile
 import zlib
 from dataclasses import dataclass, field
+from typing import IO
 
-from . import git_ops
-from .exceptions import MigrationError
+from .exceptions import DiskSpaceError, MigrationError
 
 _BUNDLES = {"project.bundle": "repo", "project.wiki.bundle": "wiki"}
+_CHUNK = 4 * 1024 * 1024
+
+_SIGNATURES = {b"# v2 git bundle\n": 2, b"# v3 git bundle\n": 3}
+# Hex digits of an object ID for each @object-format git accepts (hash_algo_by_name).
+_OID_HEX = {b"sha1": 40, b"sha256": 64}
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+# git's isspace() (git-compat-util.h, GIT_SPACE in ctype.c): \t \n \r and space only.
+_GIT_SPACE = b" \t\n\r"
+# Longest header line, and largest header, read. GitLab bundles every ref of
+# the repository (merge request and keep-around refs included), about 100
+# bytes each: 256 MiB is over two million refs.
+_LINE_MAX = 64 * 1024
+_HEADER_MAX = 256 * 1024 * 1024
 
 
 @dataclass
@@ -52,15 +87,67 @@ class ArchiveInfo:
     newest_mtime: float = 0.0
 
 
-def _bundle_heads(path: str) -> dict[str, str]:
-    """Return {refname: sha} listed by `git bundle list-heads` (HEAD excluded)."""
-    out = git_ops._run_command(["git", "bundle", "list-heads", "--", path], timeout=600).stdout
+def _bundle_refs(fh: IO[bytes], where: str) -> dict[str, str]:
+    """Read a bundle header from `fh`; return {refname: sha} of its refs/ entries.
+
+    HEAD (and any other name outside refs/) is left out. Only the header is
+    read; the caller reads the rest. See "Bundle header" in the module docstring.
+
+    Raises:
+        MigrationError: If the signature is unknown, a header line or
+                        capability is not valid, the header ends before its
+                        empty line, or it exceeds _LINE_MAX / _HEADER_MAX.
+    """
+
+    def invalid(reason: str) -> MigrationError:
+        return MigrationError(f"{where} is not a valid git bundle ({reason}); not a valid export")
+
+    total = 0
+
+    def line() -> bytes:
+        nonlocal total
+        data = fh.readline(_LINE_MAX + 1)
+        total += len(data)
+        if len(data) > _LINE_MAX:
+            raise invalid(f"header line longer than {_LINE_MAX} bytes")
+        if total > _HEADER_MAX:
+            raise invalid(f"header is larger than {_HEADER_MAX} bytes")
+        return data
+
+    version = _SIGNATURES.get(line())
+    if version is None:
+        raise invalid("unknown signature; expected '# v2 git bundle' or '# v3 git bundle'")
+    hex_len = _OID_HEX[b"sha1"]  # git's default without @object-format
     refs: dict[str, str] = {}
-    for line in out.splitlines():
-        sha, _, name = line.partition(" ")
-        if name.startswith("refs/"):
-            refs[name] = sha
-    return refs
+    while True:
+        raw = line()
+        if not raw:
+            raise invalid("the header ends before its empty line")
+        if raw == b"\n":
+            return refs
+        text = raw.rstrip(_GIT_SPACE)
+        if version == 3 and text.startswith(b"@"):
+            key, equals, value = text[1:].partition(b"=")
+            if key == b"object-format" and value in _OID_HEX:
+                hex_len = _OID_HEX[value]
+            elif key != b"filter" or not equals:
+                raise invalid(f"unknown capability {text[1:80]!r}")
+            continue
+        prerequisite = text.startswith(b"-")
+        if prerequisite:
+            text = text[1:]
+        oid, rest = text[:hex_len], text[hex_len:]
+        if (
+            len(oid) != hex_len
+            or not _HEX.issuperset(oid)
+            or (rest and rest[0] not in _GIT_SPACE)
+            or (not prerequisite and not rest)
+        ):
+            raise invalid(f"unrecognised header line {raw[:120]!r}")
+        if not prerequisite:
+            name = rest[1:].decode("utf-8", "replace")
+            if name.startswith("refs/"):
+                refs[name] = oid.decode("ascii").lower()
 
 
 def check_archive(path: str) -> ArchiveInfo:
@@ -69,46 +156,45 @@ def check_archive(path: str) -> ArchiveInfo:
     Raises:
         MigrationError: If the archive is unreadable, truncated, corrupt, or
                         does not look like a GitLab project export.
+        DiskSpaceError: If the system reports no space left on the device
+                        while the archive is read (never reported as corrupt).
     """
     version: str | None = None
-    bundles: dict[str, str] = {}
+    refs: dict[str, dict[str, str]] = {}
     members = 0
     newest = 0.0
-    tmpdir = tempfile.mkdtemp(prefix="gitbit-archive-")
     try:
-        try:
-            with gzip.open(path, "rb") as gz, tarfile.open(fileobj=gz, mode="r|") as tar:
-                for member in tar:
-                    members += 1
-                    name = posixpath.normpath(member.name.lstrip("./")) if member.name else ""
-                    fh = tar.extractfile(member) if member.isfile() else None
-                    if fh is None:
-                        continue
-                    newest = max(newest, float(member.mtime))
-                    if name == "VERSION":
-                        version = fh.read(64).decode("utf-8", "replace").strip()
-                    elif name in _BUNDLES:
-                        target = os.path.join(tmpdir, _BUNDLES[name] + ".bundle")
-                        with open(target, "wb") as out:
-                            shutil.copyfileobj(fh, out, 4 * 1024 * 1024)
-                        bundles[_BUNDLES[name]] = target
-                    else:
-                        # Read (and discard) every byte so gzip integrity is checked.
-                        while fh.read(4 * 1024 * 1024):
-                            pass
-                # Drain to EOF so GzipFile verifies the CRC32/length trailer.
-                while gz.read(4 * 1024 * 1024):
+        with gzip.open(path, "rb") as gz, tarfile.open(fileobj=gz, mode="r|") as tar:
+            for member in tar:
+                members += 1
+                name = posixpath.normpath(member.name.lstrip("./")) if member.name else ""
+                fh = tar.extractfile(member) if member.isfile() else None
+                if fh is None:
+                    continue
+                newest = max(newest, float(member.mtime))
+                if name == "VERSION":
+                    version = fh.read(64).decode("utf-8", "replace").strip()
+                elif name in _BUNDLES:
+                    refs[_BUNDLES[name]] = _bundle_refs(fh, f"{name} in export archive {path}")
+                # Read (and discard) every remaining byte so gzip integrity is checked.
+                while fh.read(_CHUNK):
                     pass
-        except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
-            raise MigrationError(f"Export archive {path} is corrupt or truncated: {e}") from e
-        if version is None:
-            raise MigrationError(f"Export archive {path} has no VERSION file; not a GitLab export")
-        return ArchiveInfo(
-            version=version,
-            repo_refs=_bundle_heads(bundles["repo"]) if "repo" in bundles else {},
-            wiki_refs=_bundle_heads(bundles["wiki"]) if "wiki" in bundles else {},
-            members=members,
-            newest_mtime=newest,
-        )
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+            # Drain to EOF so GzipFile verifies the CRC32/length trailer.
+            while gz.read(_CHUNK):
+                pass
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            raise DiskSpaceError(
+                f"No space left on device while checking the export archive {path}; free "
+                "disk space and re-run"
+            ) from e
+        raise MigrationError(f"Export archive {path} is corrupt or truncated: {e}") from e
+    if version is None:
+        raise MigrationError(f"Export archive {path} has no VERSION file; not a GitLab export")
+    return ArchiveInfo(
+        version=version,
+        repo_refs=refs.get("repo", {}),
+        wiki_refs=refs.get("wiki", {}),
+        members=members,
+        newest_mtime=newest,
+    )
