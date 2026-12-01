@@ -49,7 +49,8 @@ poll; it is recorded as interrupted.
 
 Local layout (work_dir, every directory 0700 via fsutil.secure_mkdir):
 
-  exports/<name>-<time>.tar.gz   export archives (0600), kept as a backup
+  exports/<name>-<time>.tar.gz   export archives (0600); after a project's success
+                                 keep_exports decides which stay (_prune_exports)
   reports/<name>.json            verification reports (0600)
   journal/<name>.json            per-project journal (0600, journal.py)
   mirrors/<name>                 repository mirror used by the parity step
@@ -94,8 +95,9 @@ from .exceptions import (
     MigrationError,
     OperationCancelled,
     RemoteNotFoundError,
+    UnsafePathError,
 )
-from .fsutil import restrict_file, secure_mkdir
+from .fsutil import remove_stale_file, restrict_file, secure_mkdir
 from .gitlab_api import GitLabClient, Version
 from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
 from .redact import clean, truncate
@@ -142,6 +144,10 @@ _TEMPORARY_NAME_PREFIX = "gitbit-import-"
 _TEMPORARY_NAME_RE = re.compile(r"gitbit-import-[0-9a-f]{16}(?: |$)")
 # GitLab's limit on a project name (app/models/project.rb: length maximum 255).
 _PROJECT_NAME_MAX = 255
+
+# An export archive's name after the project's name: '-<YYYYmmddTHHMMSS>.tar.gz'
+# (export_project). ASCII digits only ([0-9], not \d, which matches any Unicode digit).
+ARCHIVE_SUFFIX = r"-[0-9]{8}T[0-9]{6}\.tar\.gz"
 
 # Where GitLab puts an overwrite import until it finishes: '<target path>-<32 hex>'.
 _UPLOAD_SUFFIX_RE = r"-[0-9a-f]{32}"
@@ -587,7 +593,7 @@ def export_project(
         done,
         failed,
     )
-    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")  # ARCHIVE_SUFFIX
     archive = ctx.path("exports", f"{project.name}-{stamp}.tar.gz")
     # Archives downloaded by older versions were created with the default umask.
     exports = os.path.dirname(archive)
@@ -1421,6 +1427,72 @@ def _resume_point(
     return "export", {}
 
 
+def project_archives(exports: str, name: str) -> list[str]:
+    """Names of the regular files in `exports` that are export archives of the
+    project `name`: exactly '<name>-<YYYYmmddTHHMMSS>.tar.gz' (re.fullmatch on
+    re.escape(name) + ARCHIVE_SUFFIX), oldest first. A project 'app' never
+    matches 'app-2-<time>.tar.gz' (nor 'app-2' 'app-<time>.tar.gz'). Symbolic
+    links and anything else that is not a regular file are left out."""
+    pattern = re.compile(re.escape(name) + ARCHIVE_SUFFIX)
+    with os.scandir(exports) as entries:
+        return sorted(
+            entry.name
+            for entry in entries
+            if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+        )
+
+
+def _prune_exports(ctx: MigrationContext, project: MigrationProject, journal: Journal) -> None:
+    """Delete a successfully migrated project's export archives (keep_exports).
+
+    "all": nothing. "last": every archive of the project (project_archives)
+    except the one this run imported (journal.archive; the newest if the
+    journal names none of them). "none": all of them, and the journal no
+    longer names an archive. Called only after the project succeeded
+    (imported, parity synced, verified, freeze checked): a failed or
+    interrupted project keeps everything, and a dry run never gets here.
+
+    Each file is deleted with fsutil.remove_stale_file: only a regular file
+    owned by the user, never through a symbolic link. A file that cannot be
+    deleted is logged and left; the project still succeeded. Each deletion
+    and the space freed are logged.
+    """
+    mode = ctx.cfg.global_config.keep_exports
+    if mode == "all":
+        return
+    exports = ctx.subdir("exports")
+    names = project_archives(exports, project.name)
+    keep: set[str] = set()
+    if mode == "last" and names:
+        current = journal.archive or ""
+        imported = os.path.dirname(current) == exports and os.path.basename(current) in names
+        keep.add(os.path.basename(current) if imported else names[-1])
+    freed, deleted = 0, 0
+    for name in names:
+        if name in keep:
+            continue
+        path = os.path.join(exports, name)
+        try:
+            size = os.lstat(path).st_size
+            remove_stale_file(path)
+        except (OSError, UnsafePathError) as e:
+            logger.warning("[%s] Could not delete old export archive %s: %s", project.name, path, e)
+            continue
+        freed, deleted = freed + size, deleted + 1
+        logger.info("[%s] Deleted old export archive %s (%.1f MB)", project.name, path, size / 1e6)
+        if journal.archive == path:
+            journal.archive = journal.archive_sha256 = None
+            journal.archive_time = None
+    if deleted:
+        logger.info(
+            '[%s] Freed %.1f MB in %s (keep_exports = "%s")',
+            project.name,
+            freed / 1e6,
+            exports,
+            mode,
+        )
+
+
 def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force: bool) -> str:
     """What to run after a failure, and what that run will do.
 
@@ -1629,6 +1701,10 @@ def migrate_project(
         journal.complete("freeze")
         journal.status = "succeeded"
         _save(ctx, journal)
+        imported_archive = journal.archive
+        _prune_exports(ctx, project, journal)
+        if journal.archive != imported_archive:
+            _save(ctx, journal)  # keep_exports = "none" deleted it
         return RepoResult(name, True, "; ".join([f"migrated; {report.summary()}", *notes]))
     except GitMirrorError as e:
         interrupted = isinstance(e, OperationCancelled)

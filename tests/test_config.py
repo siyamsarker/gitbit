@@ -390,6 +390,24 @@ class TestGitFollowRedirects:
         assert MigrationGlobal(git_follow_redirects=True).git_follow_redirects is True
 
 
+class TestKeepExports:
+    def test_default_and_values(self) -> None:
+        from gitbit.config import MigrationGlobal
+
+        assert MigrationGlobal().keep_exports == "last"
+        for value in ("last", "all", "none"):
+            assert MigrationGlobal(keep_exports=value).keep_exports == value
+
+    @pytest.mark.parametrize("value", ["Last", "newest", "", None, 1, True, ["last"]])
+    def test_anything_else_is_refused(self, value: object) -> None:
+        from pydantic import ValidationError
+
+        from gitbit.config import MigrationGlobal
+
+        with pytest.raises(ValidationError, match="keep_exports"):
+            MigrationGlobal(keep_exports=value)
+
+
 class TestInsecureHttp:
     """S3: http:// is refused where HTTPS token auth applies, unless explicitly allowed."""
 

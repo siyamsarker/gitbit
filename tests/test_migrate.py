@@ -1373,6 +1373,7 @@ class TestOwnedWorkDirectories:
         old.write_bytes(b"old archive")
         old.chmod(0o644)
         world.cfg.global_config.work_dir = str(work)
+        world.cfg.global_config.keep_exports = "all"  # keep the old archive to look at
         assert world.run().success
         for d in (work, work / "exports", work / "reports", work / "mirrors"):
             assert stat.S_IMODE(d.stat().st_mode) == 0o700, d
@@ -2728,3 +2729,120 @@ class TestSettleFollowUps:
         assert "gitbit did not import (no matching journal)" in result.message
         assert world.dst.calls == ["import"] and world.sync.call_count == 0
         assert self._journal(world)["uploads"] == []
+
+
+class TestKeepExports:
+    """keep_exports: after a project succeeded, 'last' keeps only the archive
+    it imported, 'none' deletes all of its archives, 'all' keeps everything.
+    Only regular files named exactly '<name>-<YYYYmmddTHHMMSS>.tar.gz' are
+    ever deleted."""
+
+    OLD = ("g__app-20260101T000000.tar.gz", "g__app-20260102T000000.tar.gz")
+    # Never this project's archives: another project's, partial or foreign files.
+    OTHERS = (
+        "g__app-2-20261201T101010.tar.gz",  # project 'g__app-2'
+        "g__app-20260103T000000.tar.gz.part",
+        "g__app-20260103T000000.tar",
+        "x-g__app-20260103T000000.tar.gz",
+        "G__APP-20260103T000000.tar.gz",
+        "g__app-2026010T000000.tar.gz",
+        "notes.txt",
+    )
+
+    def _exports(self, world: World) -> Path:
+        exports = Path(world.cfg.global_config.work_dir) / "exports"
+        exports.mkdir(parents=True, exist_ok=True)
+        for name in self.OLD + self.OTHERS:
+            (exports / name).write_bytes(b"x" * 1000)
+        return exports
+
+    def _imported(self, world: World) -> str:
+        data = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert data is not None and data.archive
+        return os.path.basename(data.archive)
+
+    def test_default_last_keeps_the_imported_archive(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        assert world.cfg.global_config.keep_exports == "last"
+        exports = self._exports(world)
+        caplog.set_level(logging.INFO)
+        assert world.run().success
+        imported = self._imported(world)
+        assert sorted(os.listdir(exports)) == sorted({imported, *self.OTHERS})
+        for name in self.OLD:
+            assert f"[g__app] Deleted old export archive {exports / name}" in caplog.text
+        assert f'[g__app] Freed 0.0 MB in {exports} (keep_exports = "last")' in caplog.text
+
+    def test_none_deletes_every_archive_of_the_project(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        assert world.run().success
+        assert sorted(os.listdir(exports)) == sorted(self.OTHERS)
+        data = journal.load_journal(world.cfg.global_config.work_dir, "g__app")
+        assert data is not None and data.archive is None and data.archive_sha256 is None
+
+    def test_all_keeps_everything(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "all"
+        exports = self._exports(world)
+        assert world.run().success
+        assert sorted(os.listdir(exports)) == sorted(
+            {self._imported(world), *self.OLD, *self.OTHERS}
+        )
+
+    def test_failed_project_keeps_everything(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
+        assert not world.run().success
+        assert sorted(os.listdir(exports)) == sorted(
+            {self._imported(world), *self.OLD, *self.OTHERS}
+        )
+
+    def test_dry_run_deletes_nothing(self, world: World) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        assert world.run(dry_run=True).success
+        assert sorted(os.listdir(exports)) == sorted(self.OLD + self.OTHERS)
+
+    def test_never_through_a_link_or_a_folder(self, world: World, tmp_path: Path) -> None:
+        world.cfg.global_config.keep_exports = "none"
+        exports = self._exports(world)
+        outside = tmp_path / "precious.tar.gz"
+        outside.write_bytes(b"keep")
+        (exports / "g__app-20260104T000000.tar.gz").symlink_to(outside)
+        (exports / "g__app-20260105T000000.tar.gz").mkdir()
+        assert world.run().success
+        assert outside.read_bytes() == b"keep"
+        assert (exports / "g__app-20260104T000000.tar.gz").is_symlink()
+        assert (exports / "g__app-20260105T000000.tar.gz").is_dir()
+
+    def test_a_deletion_error_does_not_fail_the_project(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from gitbit.exceptions import UnsafePathError
+
+        exports = self._exports(world)
+        mocker.patch(
+            "gitbit.migrate.remove_stale_file", side_effect=UnsafePathError("owned by another")
+        )
+        result = world.run()
+        assert result.success, result.message
+        assert "Could not delete old export archive" in caplog.text
+        assert all((exports / name).exists() for name in self.OLD)
+
+    @pytest.mark.parametrize(
+        "name, files, mine",
+        [
+            ("app", ["app-2-20261201T101010.tar.gz", "app-20261201T101010.tar.gz"], [1]),
+            ("app-2", ["app-20261201T101010.tar.gz", "app-2-20261201T101010.tar.gz"], [1]),
+            ("a.p", ["axp-20261201T101010.tar.gz", "a.p-20261201T101010.tar.gz"], [1]),
+            ("app", ["app-20261201T101010.tar.gz\n", "app-20261201T101011.tar.gz"], [1]),
+        ],
+    )
+    def test_only_exact_names_are_the_projects_archives(
+        self, tmp_path: Path, name: str, files: list[str], mine: list[int]
+    ) -> None:
+        for file in files:
+            (tmp_path / file).write_bytes(b"x")
+        assert migrate.project_archives(str(tmp_path), name) == [files[i] for i in mine]

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -34,6 +35,7 @@ from .config import MigrationProject
 from .exceptions import GitMirrorError
 from .journal import load_journal
 from .migrate import (
+    ARCHIVE_SUFFIX,
     MigrationContext,
     ProjectPlan,
     force_overwrite_command,
@@ -667,6 +669,9 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
             f"(about {needed / 1e9:.1f} GB recommended)",
         )
     )
+    archives = _archives_finding(ctx)
+    if archives is not None:
+        findings.append(archives)
     findings.append(
         Finding(
             "info",
@@ -676,6 +681,44 @@ def run_preflight(ctx: MigrationContext, projects: list[MigrationProject]) -> li
         )
     )
     return findings
+
+
+_ANY_ARCHIVE = re.compile(".+" + ARCHIVE_SUFFIX)
+
+_KEEP_EXPORTS = {
+    "last": 'keep_exports = "last" keeps only the archive a project imported, once it '
+    "migrated successfully",
+    "none": 'keep_exports = "none" deletes a project\'s archives once it migrated successfully',
+    "all": 'keep_exports = "all" keeps every archive',
+}
+
+
+def _archives_finding(ctx: MigrationContext) -> Optional[Finding]:
+    """An info finding with the space export archives use in <work_dir>/exports.
+
+    A single directory scan (nothing is created or opened): regular files
+    named '<name>-<YYYYmmddTHHMMSS>.tar.gz'. None when there are none, or the
+    folder does not exist or cannot be read.
+    """
+    exports = os.path.join(ctx.work_dir, "exports")
+    count = size = 0
+    try:
+        with os.scandir(exports) as entries:
+            for entry in entries:
+                if _ANY_ARCHIVE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                    count += 1
+                    size += entry.stat(follow_symlinks=False).st_size
+    except OSError:
+        return None
+    if not count:
+        return None
+    amount = f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
+    return Finding(
+        "info",
+        "instance",
+        f"{count} export archive(s) in {exports} use {amount}; delete those you no longer "
+        f"need to reclaim the space ({_KEEP_EXPORTS[ctx.cfg.global_config.keep_exports]})",
+    )
 
 
 def _existing_parent(path: str) -> str:

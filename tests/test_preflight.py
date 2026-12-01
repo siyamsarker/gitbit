@@ -91,6 +91,43 @@ class TestInstance:
         mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=free))
         assert any("work_dir free space" in m for m in messages(run(world), level))
 
+    def test_archives_in_exports_are_reported(self, world: World, tmp_path: Path) -> None:
+        """A directory scan: how much the export archives in <work_dir>/exports
+        use, so the space can be reclaimed. Other files are not counted."""
+        exports = tmp_path / "work" / "exports"
+        exports.mkdir(parents=True)
+        (exports / "g__app-20260101T000000.tar.gz").write_bytes(b"x" * 1_500_000)
+        (exports / "other-20260102T000000.tar.gz").write_bytes(b"x" * 1_000_000)
+        (exports / "g__app-20260103T000000.tar.gz.part").write_bytes(b"x" * 10**7)
+        (exports / "notes.txt").write_bytes(b"x" * 10**7)
+        (exports / "dir-20260104T000000.tar.gz").mkdir()
+        (exports / "link-20260105T000000.tar.gz").symlink_to(exports / "notes.txt")
+        world.cfg.global_config.keep_exports = "all"
+        found = [m for m in messages(run(world), "info") if "export archive" in m]
+        assert found == [
+            f"2 export archive(s) in {exports} use 2.5 MB; delete those you no longer need to "
+            'reclaim the space (keep_exports = "all" keeps every archive)'
+        ]
+
+    def test_large_archives_in_gb(self, world: World, tmp_path: Path) -> None:
+        exports = tmp_path / "work" / "exports"
+        exports.mkdir(parents=True)
+        with open(exports / "g__app-20260101T000000.tar.gz", "wb") as fh:
+            fh.truncate(2_340_000_000)  # sparse: no real disk space used
+        found = [m for m in messages(run(world), "info") if "export archive" in m]
+        assert found == [
+            f"1 export archive(s) in {exports} use 2.3 GB; delete those you no longer need to "
+            'reclaim the space (keep_exports = "last" keeps only the archive a project '
+            "imported, once it migrated successfully)"
+        ]
+
+    def test_no_exports_folder_no_finding(self, world: World, tmp_path: Path) -> None:
+        assert not any("export archive(s)" in m for m in messages(run(world), "info"))
+        assert not (tmp_path / "work" / "exports").exists()  # preflight creates nothing
+        (tmp_path / "work" / "exports").mkdir(parents=True)
+        (tmp_path / "work" / "exports" / "notes.txt").write_bytes(b"x")
+        assert not any("export archive(s)" in m for m in messages(run(world), "info"))
+
 
 class TestProject:
     def test_resolve_error_reported(self, world: World) -> None:

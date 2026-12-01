@@ -1068,6 +1068,11 @@ class MigrationGlobal(BaseModel):
                        re-used (same source snapshot and SHA-256); older ones
                        are exported again.
                        preflight says which of these limits a project hit.
+        keep_exports:  Export archives of a project kept in <work_dir>/exports
+                       after it migrated successfully: "last" (default) only
+                       the archive it imported, "none" none, "all" every one
+                       (migrate._prune_exports). Failed or interrupted projects
+                       keep everything.
     """
 
     model_config = _STRICT_KEYS
@@ -1085,6 +1090,7 @@ class MigrationGlobal(BaseModel):
     preflight_notes_limit: int = Field(default=100000, ge=1)
     api_max_pages: int = Field(default=10000, ge=1)
     max_archive_age: int = Field(default=3600, ge=0)
+    keep_exports: Literal["last", "all", "none"] = "last"
 
     @field_validator("work_dir")
     @classmethod

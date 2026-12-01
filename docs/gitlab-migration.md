@@ -19,7 +19,7 @@ For each project, `migrate` runs these steps and stops at the first failure:
 1. **Resolve.** The source project exists, the destination group exists, and the project's `lfs` setting matches whether it really stores LFS files.
 2. **Snapshot.** Gitbit records every branch, tag and other ref (of the repository and the wiki) and the project's newest activity event.
 3. **Overwrite guard.** A project already at the destination path is replaced only if it is empty, or if it is Gitbit's own unfinished import. Anything else needs [`--force-overwrite`](#replacing-a-project-that-has-data---force-overwrite).
-4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (kept as a backup), checks that the file is intact and that its branches and tags match the snapshot. The check reads the archive where it is and writes nothing, so it needs no space in the system temp folder.
+4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (see [Export archives](#export-archives)), checks that the file is intact and that its branches and tags match the snapshot. The check reads the archive where it is and writes nothing, so it needs no space in the system temp folder.
 5. **Import.** Gitbit uploads the archive to the destination and waits. If GitLab reports any part it could not import, the project fails.
 6. **Git sync.** Gitbit mirrors the repository and the wiki from source to destination with git, through a local mirror on the Gitbit machine, LFS files first. If the source did not change, this changes nothing; it is a safety net.
 7. **Verify.** The same checks as `gitbit verify`. The report is saved as `<work_dir>/reports/<project>.json`.
@@ -133,6 +133,20 @@ gitbit migrate -c migrate.json --only group/app # or just one
 | The destination now holds a project Gitbit did not import | Refuses. |
 
 Once a project has a journal, its failure message says what a retry will do and names the exact command, with your config path filled in. At the end of a run with failures, `migrate` also prints the `--retry-failed` command. A journal belongs to one migration: if its paths or server URLs differ from the config, the project fails and the message says what differs. Move the journal file away to start that project from scratch.
+
+## Export archives
+
+Each export is saved as `<work_dir>/exports/<project>-<YYYYmmddTHHMMSS>.tar.gz`, where `<project>` is the source path with `/` replaced by `__`. The `keep_exports` setting in the `global` section decides what happens to a project's archives once the project has migrated successfully, that is, imported, synced, verified and freeze-checked:
+
+| `keep_exports` | After a successful migration |
+| :--- | :--- |
+| `"last"` (default) | Keeps the archive that was imported, as a backup, and deletes the project's other archives. |
+| `"all"` | Keeps every archive. |
+| `"none"` | Deletes all of the project's archives. |
+
+A project that failed or was interrupted keeps all its archives, because a retry may import one of them again. A dry run deletes nothing. Gitbit deletes only regular files whose name is exactly the project's name followed by `-<YYYYmmddTHHMMSS>.tar.gz`. It never touches another project's archives (project `app` never deletes `app-2-...`), a partly downloaded `.part` file, a symbolic link or any other file in the folder. Each deletion and the space freed are logged.
+
+`preflight` reports how much space the archives in `<work_dir>/exports` use, so you know what you can reclaim.
 
 ## Interrupting a migration
 
