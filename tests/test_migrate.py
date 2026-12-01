@@ -1169,7 +1169,7 @@ class TestParityDiskSpace:
         result = world.run()
         assert not result.success and "need 1.0 GB" in result.message
 
-    @pytest.mark.parametrize("bad", [True, -(10**12), "3000000000", 2.5e9])
+    @pytest.mark.parametrize("bad", [True, -(10**12), "3000000000", 2.5e9, 2**63, 10**400])
     def test_an_invalid_statistic_is_skipped(self, world: World, bad: Any) -> None:
         """An invalid size (a bool, negative, string or float) is skipped; the
         valid ones still count. Nothing valid: the usual 1 GB applies."""
@@ -1581,7 +1581,7 @@ class TestDownloadRetry:
 
     @pytest.mark.parametrize(
         "bad",
-        [True, False, -1, -(10**12), "3000", 3.5, [1], {"a": 1}],
+        [True, False, -1, -(10**12), "3000", 3.5, [1], {"a": 1}, 2**63, 10**400],
     )
     def test_an_invalid_statistic_is_skipped(
         self, world: World, bad: Any, caplog: pytest.LogCaptureFixture
@@ -1598,6 +1598,18 @@ class TestDownloadRetry:
         assert migrate.export_estimate(world.sp) is None  # no valid value at all
         world.sp["statistics"] = bad
         assert migrate.export_estimate(world.sp) is None
+
+    def test_a_huge_statistic_never_breaks_the_run(self, world: World) -> None:
+        """10**400 is an int >= 0, but no disk holds it and float arithmetic on
+        it overflows: above 2**63 - 1 a size is invalid, like a negative one."""
+        world.sp["statistics"] = {"repository_size": 10**400, "wiki_size": 2**63 - 1}
+        assert migrate.export_estimate(world.sp) == 2**63 - 1
+        world.sp["statistics"] = {"repository_size": 2**63 - 1, "wiki_size": 2**63 - 1}
+        assert migrate.export_estimate(world.sp) == 2**63 - 1  # the sum is capped too
+        assert migrate._parity_space_gb(world.sp) > 1.0  # and no float overflow
+        result = world.run()  # a clean refusal, never an unexpected OverflowError
+        assert not result.success
+        assert result.message.startswith("Insufficient disk space at ")
 
     @pytest.mark.parametrize("statistics", [{}, None, "absent"])
     def test_no_statistics_no_estimate(self, world: World, statistics: Any) -> None:

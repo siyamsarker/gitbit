@@ -113,6 +113,10 @@ _MAX_RETRY_AFTER = 300
 _DOWNLOAD_CHUNK = 4 * 1024 * 1024
 # Free space required beyond an export archive's size before it is downloaded.
 _DOWNLOAD_MARGIN = 64 * 1024 * 1024
+# Largest size in bytes gitbit accepts from a server (statistics) or a caller:
+# a signed 64-bit integer, as GitLab stores sizes. A bigger number is no real
+# size, and float arithmetic on e.g. 10**400 overflows.
+MAX_SIZE = 2**63 - 1
 # Most digits of a Content-Length used as an archive's size (10**18 bytes is
 # an exabyte); a longer, signed or non-decimal value is not a size.
 _LENGTH_DIGITS = 18
@@ -955,9 +959,11 @@ class GitLabClient:
                              the caller: it validates server data first).
         """
         if estimate is not None and (
-            isinstance(estimate, bool) or not isinstance(estimate, int) or estimate < 0
+            isinstance(estimate, bool) or not isinstance(estimate, int) or not 0 <= estimate
         ):
             raise ValueError(f"export size estimate must be an int >= 0 or None, not {estimate!r}")
+        if estimate is not None and estimate > MAX_SIZE:
+            raise ValueError("export size estimate is larger than MAX_SIZE")
         part = dest + ".part"
         if os.path.islink(dest):
             raise UnsafePathError(

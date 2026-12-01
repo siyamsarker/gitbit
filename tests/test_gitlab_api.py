@@ -1219,7 +1219,7 @@ class TestExport:
             assert dest.read_bytes() == b"abc"
         usage.assert_called_once_with(str(tmp_path))
 
-    @pytest.mark.parametrize("estimate", [-1, True, "5"])
+    @pytest.mark.parametrize("estimate", [-1, True, "5", 2**63, 10**400])
     def test_an_invalid_estimate_is_refused(
         self, client: GitLabClient, tmp_path: Path, estimate: Any
     ) -> None:

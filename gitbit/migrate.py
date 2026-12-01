@@ -98,7 +98,7 @@ from .exceptions import (
     UnsafePathError,
 )
 from .fsutil import remove_stale_file, restrict_file, secure_mkdir
-from .gitlab_api import GitLabClient, Version
+from .gitlab_api import MAX_SIZE, GitLabClient, Version
 from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
 from .redact import clean, truncate
 from .sync import RepoResult, sync_repo
@@ -510,10 +510,12 @@ _EXPORTED_SIZES = (
 def statistics_size(source: dict[str, Any], keys: Iterable[str]) -> Optional[int]:
     """The sum of the `keys` of a project's statistics, in bytes; None if unknown.
 
-    The values are server data. Only ints >= 0 count; any other sent value (a
-    bool, a negative number, a string, a float) is skipped with a warning
+    The values are server data. Only ints from 0 to gitlab_api.MAX_SIZE count;
+    any other sent value (a bool, a negative or absurdly large number such as
+    10**400, a string, a float) is skipped with a warning
     naming its key. The sum is then a lower bound of the real size, still
-    better than no disk check at all. null counts as not sent. None only
+    better than no disk check at all; a sum above MAX_SIZE is MAX_SIZE (no
+    disk holds it either way). null counts as not sent. None only
     when there is no statistics object or no valid value at all.
     """
     stats = source.get("statistics")
@@ -524,17 +526,18 @@ def statistics_size(source: dict[str, Any], keys: Iterable[str]) -> Optional[int
         value = stats.get(key)
         if value is None:
             continue
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SIZE:
             invalid.append(key)
             continue
         total, found = total + value, True
     if invalid:
         logger.warning(
-            "invalid project statistics ignored: %s (sizes must be whole numbers of 0 or more); "
+            "invalid project statistics ignored: %s (sizes must be whole numbers from 0 to "
+            "2**63 - 1); "
             "the size estimate is a lower bound",
             ", ".join(invalid),
         )
-    return total if found else None
+    return min(total, MAX_SIZE) if found else None
 
 
 def export_estimate(source: dict[str, Any]) -> Optional[int]:
