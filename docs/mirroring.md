@@ -203,6 +203,12 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 | `Insufficient disk space at ...` | Gitbit needs at least 1 GB free before it clones a new mirror. Free some space or move `mirrors_dir`. Gitbit shows sizes in decimal units: 1 MB is 1,000,000 bytes and 1 GB is 1,000,000,000 bytes. |
 | `No space left on device on this machine` | The disk holding the mirrors is full. Free some space, then run `--retry-failed`. |
 
+## Changes on main after 0.6.0
+
+These changes are on the `main` branch and not yet in a release. If you run 0.6.0, you will notice them when you update:
+
+- **A `migrate` retry no longer removes changes pushed to the destination.** When a project failed after its import and someone then pushed branches or tags to the destination, the retry used to delete or reset them during the git sync. It now stops with `changed on the destination since gitbit's import` and names the `--force-overwrite` command. A journal written by 0.6.0 has no record to compare with: for such a project, `preflight` warns and the git sync keeps the safety net on. See [Retrying](gitlab-migration.md#retrying).
+
 ## Upgrading from 0.5.0
 
 These changes came in 0.6.0. They apply when you move from 0.5.0 to 0.6.0.

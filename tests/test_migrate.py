@@ -86,6 +86,8 @@ class World:
         self.src_refs = dict(REFS)
         self.dst_refs: dict[str, str] = {}
         self.src_wiki: dict[str, str] = {}
+        # The destination's wiki refs; None: the same as the source's.
+        self.dst_wiki: dict[str, str] | None = None
         self.wiki_error = False
         self.dst_repo_missing = False
         self.dst_wiki_missing = False
@@ -102,7 +104,9 @@ class World:
                 # GitLab has no wiki repository until the first page exists.
                 if self.wiki_error or (not source and self.dst_wiki_missing):
                     raise RemoteNotFoundError("fatal: repository '…wiki.git/' not found")
-                return dict(self.src_wiki)
+                if source or self.dst_wiki is None:
+                    return dict(self.src_wiki)
+                return dict(self.dst_wiki)
             if not source and self.dst_repo_missing and not self.dst_refs:
                 # Lab: importing a project without commits leaves no repository.
                 raise RemoteNotFoundError(
@@ -2995,3 +2999,195 @@ class TestKeepExports:
         for file in files:
             (tmp_path / file).write_bytes(b"x")
         assert migrate.project_archives(str(tmp_path), name) == [files[i] for i in mine]
+
+
+class TestResumeKeepsDestinationChanges:
+    """Security audit (SEC1): a plain --retry-failed after a failure after the
+    import resumed at the git parity step and pushed with the deletion guard
+    off, so branches and tags added or moved on the destination since gitbit's
+    import were deleted or rewound. The journal now records the destination's
+    refs right after the import; a resume at the parity step pushes unguarded
+    only while every destination ref still holds a value gitbit wrote."""
+
+    USER_REF = "refs/heads/dst-user"
+
+    @pytest.fixture(autouse=True)
+    def _keep(self, world: World) -> None:
+        self.world = world
+
+    def _journal_file(self) -> Path:
+        return Path(self.world.cfg.global_config.work_dir) / "journal" / "g__app.json"
+
+    def _edit_journal(self, **changes: Any) -> None:
+        data = json.loads(self._journal_file().read_text())
+        data.update(changes)
+        self._journal_file().write_text(json.dumps(data))
+
+    def _push(self, repo: Any, mirrors_dir: str, **kw: Any) -> RepoResult:
+        """The parity push as git runs it: with allow_deletions, the destination
+        ends up exactly like the source (forced and pruned)."""
+        if kw.get("allow_deletions"):
+            self.world.dst_refs.clear()
+            self.world.dst_refs.update(self.world.src_refs)
+        return RepoResult(repo.name, True, "ok")
+
+    def _fail_once(self, at: str, mocker: Any) -> None:
+        """A first run that fails after the import, at `at` (parity or verify)."""
+        world = self.world
+        if at == "parity":
+            world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        else:
+            real = migrate.verify_project
+            calls = {"n": 0}
+
+            def verify_once(*a: Any, **k: Any) -> Any:
+                calls["n"] += 1
+                report = real(*a, **k)
+                if calls["n"] == 1:
+                    report.checks.append(migrate.Check("labels", False, "simulated"))
+                return report
+
+            mocker.patch("gitbit.migrate.verify_project", side_effect=verify_once)
+        assert not world.run().success
+        world.sync.reset_mock()
+        world.sync.side_effect = self._push
+
+    def _allow_deletions(self) -> list[Any]:
+        return [c.kwargs["allow_deletions"] for c in self.world.sync.call_args_list]
+
+    def test_recorded_after_the_import(self, world: World) -> None:
+        assert world.run().success
+        data = json.loads(self._journal_file().read_text())
+        # Every ref the parity push can change: outside exclude_refs, as verify compares.
+        assert data["dest_refs"] == {
+            "repo": {"refs/heads/main": "a" * 40, "refs/tags/v1": "b" * 40}
+        }
+
+    @pytest.mark.parametrize("at", ["parity", "verify"])
+    def test_added_destination_branch_stops_the_resume(
+        self, world: World, mocker: Any, at: str
+    ) -> None:
+        self._fail_once(at, mocker)
+        world.dst_refs[self.USER_REF] = "e" * 40
+        result = world.run()
+        assert not result.success
+        assert world.sync.call_count == 0  # nothing was pushed
+        assert world.dst_refs[self.USER_REF] == "e" * 40
+        assert "changed on the destination since gitbit's import" in result.message
+        assert self.USER_REF in result.message
+        assert "gitbit migrate -c migrate.json --only g/app --force-overwrite" in result.message
+        assert "--force-overwrite is not needed" not in result.message
+        data = json.loads(self._journal_file().read_text())
+        assert data["status"] == "failed" and data["failed_stage"] == "parity"
+        # A plain retry is still refused; --force-overwrite replaces the destination.
+        assert not world.run().success and world.sync.call_count == 0
+        world.ctx.force_overwrite = True
+        assert world.run().success
+        assert self.USER_REF not in world.dst_refs
+
+    def test_moved_destination_branch_stops_the_resume(self, world: World, mocker: Any) -> None:
+        self._fail_once("parity", mocker)
+        world.dst_refs["refs/heads/main"] = "e" * 40
+        result = world.run()
+        assert not result.success and "refs/heads/main" in result.message
+        assert world.sync.call_count == 0 and world.dst_refs["refs/heads/main"] == "e" * 40
+
+    def test_unchanged_destination_resumes_unguarded(self, world: World, mocker: Any) -> None:
+        self._fail_once("parity", mocker)
+        result = world.run()
+        assert result.success, result.message
+        assert self._allow_deletions() == [True]
+
+    def test_refs_gitbit_wrote_do_not_stop_the_resume(self, world: World, mocker: Any) -> None:
+        """A parity push cut off halfway leaves refs at the source snapshot's value;
+        GitLab's internal refs (exclude_refs) and a deleted ref never count."""
+        self._fail_once("parity", mocker)
+        self._edit_journal(dest_refs={"repo": {"refs/heads/main": "a" * 40}})
+        world.dst_refs["refs/merge-requests/9/head"] = "f" * 40
+        world.dst_refs["refs/pipelines/7"] = "f" * 40
+        del world.dst_refs["refs/heads/main"]
+        result = world.run()
+        assert result.success, result.message
+        assert self._allow_deletions() == [True]
+
+    def test_journal_without_recorded_refs_keeps_the_deletion_guard(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A journal written by gitbit 0.6.0 has no destination refs."""
+        self._fail_once("parity", mocker)
+        data = json.loads(self._journal_file().read_text())
+        del data["dest_refs"]
+        self._journal_file().write_text(json.dumps(data))
+        with caplog.at_level(logging.WARNING):
+            result = world.run()
+        assert result.success, result.message
+        assert self._allow_deletions() == [False]
+        assert "deletion guard" in caplog.text
+
+    def test_changed_wiki_stops_the_resume(self, world: World, mocker: Any) -> None:
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._fail_once("parity", mocker)
+        data = json.loads(self._journal_file().read_text())
+        assert data["dest_refs"]["wiki"] == {"refs/heads/main": "d" * 40}
+        world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+        result = world.run()
+        assert not result.success and world.sync.call_count == 0
+        assert "wiki refs/heads/main" in result.message
+
+    def test_empty_source_lists_no_destination_repository(self, world: World, mocker: Any) -> None:
+        """GitLab creates no repository when it imports a project without commits."""
+        world.src_refs = {}
+        world.archive.repo_refs = {}
+        world.dst_repo_missing = True
+        world.sp.update(empty_repo=True, default_branch=None)
+        self._fail_once("verify", mocker)
+        assert json.loads(self._journal_file().read_text())["dest_refs"] == {}
+        assert world.run().success
+
+    def test_missing_destination_repository_is_recorded_as_empty(
+        self, world: World, mocker: Any
+    ) -> None:
+        listed = migrate._ls.side_effect  # World's fake
+        missing = {"now": True}
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if missing["now"] and url == f"{DST_URL}/g/app.git":
+                raise RemoteNotFoundError("remote: A repository for this project does not exist")
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        self._fail_once("parity", mocker)
+        assert json.loads(self._journal_file().read_text())["dest_refs"] == {"repo": {}}
+        # A repository the cut-off push created holds the source snapshot's refs: gitbit's.
+        missing["now"] = False
+        assert world.run().success
+        assert self._allow_deletions() == [True]
+
+    def test_a_new_upload_forgets_the_recorded_refs(self, world: World, mocker: Any) -> None:
+        self._fail_once("parity", mocker)
+        world.ctx.force_overwrite = True
+        mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("busy"))
+        assert not world.run().success  # GitLab still imports the new upload
+        data = json.loads(self._journal_file().read_text())
+        assert data["uploads"] and data["dest_refs"] is None
+
+    def test_retry_hint_says_the_resume_stops_on_destination_changes(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        result = world.run()
+        assert "--force-overwrite is not needed" in result.message
+        assert (
+            "the rerun stops before the git parity step if refs were added or moved on the "
+            "destination since that import" in result.message
+        )
+
+    @pytest.mark.parametrize(
+        "bad", [["x"], {"repo": ["x"]}, {"repo": {"refs/heads/a": 1}}, "x", {"repo": None}]
+    )
+    def test_unreadable_recorded_refs_ignore_the_journal(
+        self, world: World, mocker: Any, bad: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        self._edit_journal(dest_refs=bad)
+        assert journal.load_journal(world.cfg.global_config.work_dir, "g__app") is None

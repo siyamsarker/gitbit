@@ -571,7 +571,11 @@ def _existing_data_finding(
     """The destination holds data and --force-overwrite was not given.
 
     Fine (info) when the project's journal shows it is gitbit's own,
-    unfinished import: migrate resumes it. Otherwise an error naming the exact
+    unfinished import: migrate resumes it, and stops before the parity push if
+    the destination's refs changed since the import. A warning when the import
+    finished but the journal has no record of the destination's refs (gitbit
+    0.6.0 or older): that push keeps the deletion guard, which still lets a few
+    deletions through. Otherwise an error naming the exact
     command that replaces the destination's data (migrate.force_overwrite_command,
     with the config path as given).
     """
@@ -589,12 +593,25 @@ def _existing_data_finding(
         )
     if journal is not None and journal.owns(plan.dest):
         if journal.status != "succeeded":
+            unfinished = (
+                f"{project.target_path} holds gitbit's own unfinished import (journal: "
+                f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
+            )
+            if journal.done("import") and journal.dest_refs is None:
+                # migrate._check_destination_unchanged cannot check this destination.
+                return Finding(
+                    "warning",
+                    project.name,
+                    unfinished + "resumes it at the git parity step, but the journal has no "
+                    "record of the destination's refs after gitbit's import: the push keeps "
+                    "the deletion guard, which can still delete or reset a few branches or "
+                    "tags changed on the destination since then",
+                )
             return Finding(
                 "info",
                 project.name,
-                f"{project.target_path} holds gitbit's own unfinished import (journal: "
-                f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
-                "resumes it",
+                unfinished + "resumes it, and stops before the git parity step if refs were "
+                "added or moved on the destination since gitbit's import",
             )
         return Finding(
             "error",

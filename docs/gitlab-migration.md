@@ -21,7 +21,7 @@ For each project, `migrate` runs these steps and stops at the first failure:
 3. **Overwrite guard.** A project already at the destination path is replaced only if it is empty, or if it is Gitbit's own unfinished import. Anything else needs [`--force-overwrite`](#replacing-a-project-that-has-data---force-overwrite).
 4. **Export.** Gitbit asks the source for a fresh export, downloads it to `<work_dir>/exports/` (see [Export archives](#export-archives)), checks that the file is intact and that its branches and tags match the snapshot. The check reads the archive where it is and writes nothing, so it needs no space in the system temp folder.
 5. **Import.** Gitbit uploads the archive to the destination and waits. If GitLab reports any part it could not import, the project fails.
-6. **Git sync.** Gitbit mirrors the repository and the wiki from source to destination with git, through a local mirror on the Gitbit machine, LFS files first. If the source did not change, this changes nothing; it is a safety net.
+6. **Git sync.** Gitbit mirrors the repository and the wiki from source to destination with git, through a local mirror on the Gitbit machine, LFS files first. If the source did not change, this changes nothing; it is a safety net. Right before it, Gitbit records the destination's branches, tags and other refs as the import left them, in the project's journal (see [Retrying](#retrying)).
 7. **Verify.** The same checks as `gitbit verify`. The report is saved as `<work_dir>/reports/<project>.json`.
 8. **Freeze check.** Gitbit takes the snapshot again. If anything changed on the source during the migration, the project fails, because the copy may be out of date.
 
@@ -131,6 +131,7 @@ gitbit migrate -c migrate.json --only group/app # or just one
 | It failed before the import | Starts again. A recent export archive is reused if the source has not changed. |
 | The import failed | Imports again. No `--force-overwrite` needed: the destination is Gitbit's own import, or still your empty project. |
 | It failed after the import | Continues at the git sync step if the source has not changed; otherwise exports and imports again. After a failed freeze check it always exports again. If `verify` failed because GitLab's import lost data, a retry does not fix it. The failure message then also names the `--force-overwrite` command, which exports and imports again (and replaces the destination's data). |
+| It failed after the import, and someone has since pushed to the destination | The git sync would delete or reset those changes, so the retry stops before it, with `changed on the destination since gitbit's import` and the refs it found, and names the `--force-overwrite` command. A journal written by Gitbit 0.6.0 or older has no record to compare with: the git sync then keeps the [safety net](security.md#protection-against-mass-deletion) on, which still lets a few deletions through, and `preflight` warns about it. |
 | The project was already migrated successfully | Refuses, because the project may already be in use. |
 | The destination now holds a project Gitbit did not import | Refuses. |
 
@@ -174,7 +175,7 @@ gitbit migrate -c migrate.json --only group/app --force-overwrite
 
 **This replaces the destination project's data with the source project's. What was there is lost.** `--force-overwrite` always starts the project over: a new export and a new import, whatever the journal says. `preflight` shows each such project as a warning ("WILL BE DESTROYED"), and `migrate` still asks for confirmation unless you add `--yes`.
 
-You rarely need it. A failed or interrupted run of Gitbit's own import is finished with plain `--retry-failed`. If a forced run itself fails before the new import replaces the project, `--retry-failed` also finishes it. Gitbit names `--force-overwrite` again only when the destination still holds data it did not import.
+You rarely need it. A failed or interrupted run of Gitbit's own import is finished with plain `--retry-failed`. If a forced run itself fails before the new import replaces the project, `--retry-failed` also finishes it. Gitbit names `--force-overwrite` again only when the destination still holds data it did not import, including branches or tags someone pushed to it after Gitbit's import.
 
 ## What `verify` checks
 
@@ -207,6 +208,7 @@ It prints one line per project and writes a JSON report, by default `<work_dir>/
 | `NOT included in GitLab exports` | Note these items and recreate them on the new server after the migration. |
 | `already contains data that gitbit did not import` | Check you picked the right `dest_path`. Only if that data may be destroyed, run the `--force-overwrite` command the message shows. |
 | `was already migrated by gitbit` | Nothing to do, unless you really want to migrate it again with `--force-overwrite`. |
+| `changed on the destination since gitbit's import` | Someone pushed to the destination project after Gitbit imported it, and the retry would remove those changes. Find out who, and keep what they need. Only if the changes may be lost, run the `--force-overwrite` command the message shows. |
 | `source modified during migration` | Someone changed the source during the run. Enforce the freeze, then run `--retry-failed`. |
 | `GitLab is still importing ...` | Wait, then run `--retry-failed`. |
 | `import finished with N failed relation(s)` | GitLab could not import part of the data. Check the destination server's logs, then run `--retry-failed`. |

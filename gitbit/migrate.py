@@ -27,7 +27,10 @@ failure (the failure is recorded; nothing is assumed to have worked):
   6. Parity    — mirror the repo (and wiki) from source to destination with
                  the git engine (LFS first, forced refs, prune, hidden refs
                  excluded); a repository or wiki without refs is skipped.
-                 During a freeze this changes nothing.
+                 During a freeze this changes nothing. The destination's
+                 refs right after the import are recorded in the journal; a
+                 rerun that resumes here stops if any of them was added or
+                 moved since (_check_destination_unchanged).
   7. Verify    — verify.api_checks() plus SHA-by-SHA ref comparison.
   8. Freeze    — take the snapshot again; any new ref change or new event on
                  the source fails the project ("source modified during migration").
@@ -102,7 +105,15 @@ from .gitlab_api import MAX_SIZE, GitLabClient, Version
 from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
 from .redact import clean, truncate
 from .sync import RepoResult, sync_repo
-from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
+from .verify import (
+    Check,
+    VerifyReport,
+    api_checks,
+    compare_refs,
+    fsck_check,
+    is_excluded,
+    write_report,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -714,6 +725,7 @@ def import_project(
     pid = int(created["id"])
     journal.record_import(created)
     journal.uploads.append(pid)
+    journal.dest_refs = None  # recorded again once this import finished
     journal.complete("import_started")
     _save(ctx, journal)
     try:
@@ -1118,11 +1130,112 @@ def _parity_space_gb(source: dict[str, Any]) -> float:
     return max(git_ops.MIN_FREE_GB, math.ceil(size * 1.1 / 10**9 * 100) / 100)
 
 
+def _pushed(snap: Snapshot) -> list[tuple[str, dict[str, str]]]:
+    """What the parity step pushes: ('repo', refs) and ('wiki', refs) for each
+    side of the source snapshot that has refs (parity_sync skips the others)."""
+    return [
+        (kind, refs) for kind, refs in (("repo", snap.repo_refs), ("wiki", snap.wiki_refs)) if refs
+    ]
+
+
+def _pushable(ctx: MigrationContext, refs: dict[str, str]) -> dict[str, str]:
+    """The refs the parity push can change: every 'refs/...' outside exclude_refs
+    (what verify compares; HEAD is not a ref the push writes)."""
+    exclude = ctx.cfg.global_config.exclude_refs
+    return {r: s for r, s in refs.items() if r.startswith("refs/") and not is_excluded(r, exclude)}
+
+
+def _destination_refs(
+    ctx: MigrationContext, project: MigrationProject, kind: str
+) -> dict[str, str]:
+    """_pushable() refs of the destination repository ('repo') or wiki ('wiki');
+    a repository that does not exist has none."""
+    gl, g = ctx.cfg.gitlab.dest, ctx.cfg.global_config
+    try:
+        refs = _ls(
+            gl.git_url(project.target_path, wiki=kind == "wiki"),
+            gl.auth(),
+            g.timeout,
+            exclude=_token_vars(ctx),
+            follow_redirects=g.git_follow_redirects,
+        )
+    except RemoteNotFoundError:
+        refs = {}
+    return _pushable(ctx, refs)
+
+
+def _record_destination(
+    ctx: MigrationContext, project: MigrationProject, snap: Snapshot, journal: Journal
+) -> None:
+    """Record in the journal the destination refs gitbit's import just wrote, for
+    each side the parity step pushes (a source without commits has no
+    destination repository: GitLab creates none)."""
+    journal.dest_refs = {kind: _destination_refs(ctx, project, kind) for kind, _ in _pushed(snap)}
+    _save(ctx, journal)
+
+
+class _DestinationChanged(MigrationError):
+    """A resume at the parity step found refs added or moved on the destination."""
+
+
+def _check_destination_unchanged(
+    ctx: MigrationContext, project: MigrationProject, snap: Snapshot, journal: Journal
+) -> bool:
+    """Before a resumed parity push (no import in this run): whether it may run
+    without the deletion guard.
+
+    The push forces and prunes, so it would delete every destination ref added
+    since gitbit's import and reset every one moved since. Each destination
+    ref the push can change must hold a value gitbit wrote: the one recorded
+    right after the import (journal.dest_refs), or the source snapshot's (a
+    parity push cut off halfway). A ref deleted on the destination is pushed
+    again, which loses nothing.
+
+    Returns False (keep the deletion guard) for a journal without recorded
+    refs (older than this check, or an import finished by a later run's
+    wait), with a warning.
+
+    Raises:
+        _DestinationChanged: A ref was added or moved on the destination.
+    """
+    if journal.dest_refs is None:
+        logger.warning(
+            "[%s] The journal has no record of the destination's refs after gitbit's import; "
+            "the resumed git parity push keeps the deletion guard (it can still delete or "
+            "reset a few refs changed on the destination since the import)",
+            project.name,
+        )
+        return False
+    changed: list[str] = []
+    for kind, source in _pushed(snap):
+        recorded = journal.dest_refs.get(kind) or {}
+        expected = _pushable(ctx, source)
+        prefix = "wiki " if kind == "wiki" else ""
+        changed += [
+            prefix + ref
+            for ref, sha in sorted(_destination_refs(ctx, project, kind).items())
+            if sha not in (recorded.get(ref), expected.get(ref))
+        ]
+    if changed:
+        shown = ", ".join(changed[:5]) + (" ..." if len(changed) > 5 else "")
+        raise _DestinationChanged(
+            f"'{project.target_path}' changed on the destination since gitbit's import: "
+            f"{len(changed)} ref(s) added or moved there ({_server_text(shown)}). Resuming "
+            "the git parity step would delete or reset them, so gitbit stops. Find out who "
+            "changed the project. To replace it with the source project anyway (this "
+            "discards those changes; it exports and imports again): "
+            f"{force_overwrite_command(ctx, project.source_path)}"
+        )
+    return True
+
+
 def parity_sync(
     ctx: MigrationContext,
     project: MigrationProject,
     snap: Snapshot,
     source: Optional[dict[str, Any]] = None,
+    *,
+    unguarded: bool = True,
 ) -> None:
     """Mirror repo (and wiki) from source to destination with the git engine.
 
@@ -1134,6 +1247,10 @@ def parity_sync(
     first be at least _parity_space_gb(source) (`source`: the source project
     with its statistics, from resolve()); git_ops.clone_mirror's own check
     only asks for MIN_FREE_GB. A fetch into an existing mirror is not checked.
+
+    unguarded: push without the deletion guard (allow_deletions). Only for a
+    destination gitbit's import just wrote, or one a resume checked
+    (_check_destination_unchanged); False keeps the guard.
 
     Raises:
         DiskSpaceError: Too little free space for the clone.
@@ -1178,12 +1295,13 @@ def parity_sync(
             timeout=g.timeout,
             dry_run=False,
             exclude_refs=g.exclude_refs,
-            # No deletion guard: the destination was just overwritten by the import
-            # of this source's export, and verify compares it with the source ref by
-            # ref. A guard could only refuse falsely here (e.g. a mirror left by a
-            # run long ago, before the project's branches were cleaned up). An
-            # empty source is never synced (see above).
-            allow_deletions=True,
+            # No deletion guard when unguarded: the destination was just
+            # overwritten by the import of this source's export (or a resume
+            # found it as gitbit left it), and verify compares it with the source
+            # ref by ref. A guard could only refuse falsely here (e.g. a mirror
+            # left by a run long ago, before the project's branches were cleaned
+            # up). An empty source is never synced (see above).
+            allow_deletions=unguarded,
             git_follow_redirects=g.git_follow_redirects,
             stage_names=("Git parity fetch", "Git parity push"),
         )
@@ -1563,7 +1681,8 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
     if journal.imported:
         hint += (
             ". The destination is gitbit's own import (journal), so --force-overwrite is not "
-            "needed"
+            "needed; the rerun stops before the git parity step if refs were added or moved "
+            "on the destination since that import"
         )
     if stage == "verify" and journal.status != "interrupted":
         # A failed verification may mean the import lost data; an interruption
@@ -1709,8 +1828,13 @@ def migrate_project(
 
         stage = "parity"
         cancel.check("before the git parity step")
+        if start == "parity":
+            unguarded = _check_destination_unchanged(ctx, project, before, journal)
+        else:
+            _record_destination(ctx, project, before, journal)
+            unguarded = True
         logger.info("[%s] Git parity sync", name)
-        parity_sync(ctx, project, before, plan.source)
+        parity_sync(ctx, project, before, plan.source, unguarded=unguarded)
         journal.complete("parity")
         _save(ctx, journal)
 
@@ -1748,7 +1872,8 @@ def migrate_project(
                 and not (current is plan.dest and plan.dest_is_empty)
                 and not journal.owns(current)
             )
-            message += _retry_hint(ctx, journal, stage, needs_force)
+            if not isinstance(e, _DestinationChanged):  # it names the command itself
+                message += _retry_hint(ctx, journal, stage, needs_force)
         logger.error("[%s] Migration %s: %s", name, "interrupted" if interrupted else "failed", e)
         return RepoResult(name, False, message, interrupted=interrupted)
 

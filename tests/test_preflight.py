@@ -188,6 +188,35 @@ class TestProject:
             "project's"
         ]
 
+    def test_unfinished_import_says_the_resume_stops_on_destination_changes(
+        self, world: World
+    ) -> None:
+        """Security audit (SEC1): the info line said only 'migrate resumes it',
+        while the resumed parity push deleted refs added on the destination."""
+        import json
+
+        from gitbit.sync import RepoResult
+
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        assert not world.run().success
+        assert [m for m in messages(run(world), "info") if "holds gitbit" in m] == [
+            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+            "resumes it, and stops before the git parity step if refs were added or moved on "
+            "the destination since gitbit's import"
+        ]
+        # A journal from gitbit 0.6.0 has no record of the destination's refs.
+        path = Path(world.ctx.work_dir) / "journal" / "g__app.json"
+        data = json.loads(path.read_text())
+        del data["dest_refs"]
+        path.write_text(json.dumps(data))
+        assert [m for m in messages(run(world), "warning") if "holds gitbit" in m] == [
+            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+            "resumes it at the git parity step, but the journal has no record of the "
+            "destination's refs after gitbit's import: the push keeps the deletion guard, "
+            "which can still delete or reset a few branches or tags changed on the "
+            "destination since then"
+        ]
+
     def test_import_size_limit_and_archived(self, world: World) -> None:
         world.dst.settings["max_import_size"] = 1  # MB
         world.sp["statistics"]["storage_size"] = 5 * 1024 * 1024
