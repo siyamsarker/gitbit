@@ -588,11 +588,13 @@ def _existing_data_finding(
 
     Fine (info) when the project's journal shows it is gitbit's own,
     unfinished import: migrate resumes it, and stops before the parity push if
-    the destination's refs changed since the import. A warning when the import
-    finished but the journal has no record of the destination's refs (for example
-    a journal of gitbit 0.6.0 or older): that push keeps the deletion guard, which still lets a few
-    deletions through; unless the source changed since the import (migrate
-    then exports and imports again, info). Otherwise an error naming the exact
+    the destination's refs changed since the import. When the import finished
+    and the source changed since (_source_changed, the only case that reads
+    the source), migrate exports and imports again instead (info, saying it
+    replaces the destination's data). A warning when the import finished but
+    the journal has no record of the destination's refs (for example a 0.6.0
+    journal): that push keeps the deletion guard, which still lets a few
+    deletions through. Otherwise an error naming the exact
     command that replaces the destination's data (migrate.force_overwrite_command,
     with the config path as given).
     """
@@ -614,14 +616,17 @@ def _existing_data_finding(
                 f"{project.target_path} holds gitbit's own unfinished import (journal: "
                 f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
             )
+            # Only a finished import resumes at the parity step, and only while the
+            # source is unchanged; the snapshot is taken for such journals alone.
+            if journal.done("import") and _source_changed(ctx, project, journal.snapshot):
+                return Finding(
+                    "info",
+                    project.name,
+                    unfinished + "resumes it: the source changed since gitbit's import, so it "
+                    "exports and imports the project again, which replaces the destination's "
+                    "data, including any changes made there since that import",
+                )
             if journal.done("import") and journal.dest_refs is None:
-                if _source_changed(ctx, project, journal.snapshot):
-                    return Finding(
-                        "info",
-                        project.name,
-                        unfinished + "resumes it: the source changed since gitbit's import, "
-                        "so it exports and imports the project again",
-                    )
                 # migrate._check_destination_unchanged cannot check this destination.
                 return Finding(
                     "warning",

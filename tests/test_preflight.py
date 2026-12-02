@@ -217,13 +217,23 @@ class TestProject:
             "destination since then"
         ]
 
-    def _journal_without_recorded_refs(self, world: World) -> None:
-        import json
+    CHANGED = (
+        "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+        "resumes it: the source changed since gitbit's import, so it exports and imports "
+        "the project again, which replaces the destination's data, including any changes "
+        "made there since that import"
+    )
 
+    def _failed_at_parity(self, world: World) -> None:
         from gitbit.sync import RepoResult
 
         world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
         assert not world.run().success
+
+    def _journal_without_recorded_refs(self, world: World) -> None:
+        import json
+
+        self._failed_at_parity(world)
         path = Path(world.ctx.work_dir) / "journal" / "g__app.json"
         data = json.loads(path.read_text())
         del data["dest_refs"]
@@ -238,11 +248,27 @@ class TestProject:
         self._journal_without_recorded_refs(world)
         world.src_refs["refs/heads/main"] = "e" * 40
         assert self._own(world, "warning") == []
-        assert self._own(world, "info") == [
-            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
-            "resumes it: the source changed since gitbit's import, so it exports and imports "
-            "the project again"
-        ]
+        assert self._own(world, "info") == [self.CHANGED]
+
+    def test_recorded_refs_and_a_changed_source_say_it_exports_again(self, world: World) -> None:
+        """Review (SEC1 round 2): with recorded refs the line said the rerun stops
+        before the git parity step, but a changed source is exported and imported
+        again."""
+        self._failed_at_parity(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        assert self._own(world, "warning") == []
+        assert self._own(world, "info") == [self.CHANGED]
+
+    def test_source_snapshot_only_for_an_unfinished_finished_import(
+        self, world: World, mocker: Any
+    ) -> None:
+        from gitbit import preflight
+
+        spy = mocker.patch("gitbit.preflight.snapshot", wraps=preflight.snapshot)
+        run(world)  # no journal
+        assert world.run().success
+        run(world)  # migrated: refused, nothing to resume
+        assert spy.call_count == 0
 
     def test_guard_warning_when_the_source_cannot_be_read(self, world: World, mocker: Any) -> None:
         from gitbit.exceptions import GitOperationError
