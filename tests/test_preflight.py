@@ -217,6 +217,50 @@ class TestProject:
             "destination since then"
         ]
 
+    def _journal_without_recorded_refs(self, world: World) -> None:
+        import json
+
+        from gitbit.sync import RepoResult
+
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        assert not world.run().success
+        path = Path(world.ctx.work_dir) / "journal" / "g__app.json"
+        data = json.loads(path.read_text())
+        del data["dest_refs"]
+        path.write_text(json.dumps(data))
+
+    def _own(self, world: World, level: str) -> list[str]:
+        return [m for m in messages(run(world), level) if "holds gitbit" in m]
+
+    def test_no_guard_warning_when_the_source_changed_since_the_import(self, world: World) -> None:
+        """Review (SEC1 round 1): migrate re-exports and re-imports when the source
+        changed, so the parity-resume warning did not apply."""
+        self._journal_without_recorded_refs(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        assert self._own(world, "warning") == []
+        assert self._own(world, "info") == [
+            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+            "resumes it: the source changed since gitbit's import, so it exports and imports "
+            "the project again"
+        ]
+
+    def test_guard_warning_when_the_source_cannot_be_read(self, world: World, mocker: Any) -> None:
+        from gitbit.exceptions import GitOperationError
+
+        self._journal_without_recorded_refs(world)
+        mocker.patch("gitbit.preflight.snapshot", side_effect=GitOperationError("timed out"))
+        assert len(self._own(world, "warning")) == 1
+
+    def test_an_interruption_while_reading_the_source_stops_preflight(
+        self, world: World, mocker: Any
+    ) -> None:
+        from gitbit.exceptions import OperationCancelled
+
+        self._journal_without_recorded_refs(world)
+        mocker.patch("gitbit.preflight.snapshot", side_effect=OperationCancelled("stop"))
+        with pytest.raises(OperationCancelled):
+            run(world)
+
     def test_import_size_limit_and_archived(self, world: World) -> None:
         world.dst.settings["max_import_size"] = 1  # MB
         world.sp["statistics"]["storage_size"] = 5 * 1024 * 1024

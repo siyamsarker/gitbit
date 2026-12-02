@@ -35,7 +35,7 @@ import re
 import shutil
 import threading
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 from . import cancel, git_ops
@@ -51,6 +51,7 @@ from .migrate import (
     force_overwrite_command,
     is_upload_path,
     resolve,
+    snapshot,
 )
 from .redact import clean
 from .verify import LinkTally, not_exported_attributes, positive_iid
@@ -565,6 +566,21 @@ def _leftover_findings(
     return out
 
 
+def _source_changed(
+    ctx: MigrationContext, project: MigrationProject, recorded: Optional[dict[str, Any]]
+) -> bool:
+    """True if the source's snapshot now differs from the journal's: migrate then
+    exports and imports again instead of resuming at the git parity step. A
+    source that cannot be read counts as unchanged (the caller then warns)."""
+    try:
+        return asdict(snapshot(ctx, project)) != recorded
+    except OperationCancelled:
+        raise
+    except GitMirrorError as e:
+        logger.warning("[%s] Cannot take the source snapshot: %s", project.name, e)
+        return False
+
+
 def _existing_data_finding(
     ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
 ) -> Finding:
@@ -575,7 +591,8 @@ def _existing_data_finding(
     the destination's refs changed since the import. A warning when the import
     finished but the journal has no record of the destination's refs (gitbit
     0.6.0 or older): that push keeps the deletion guard, which still lets a few
-    deletions through. Otherwise an error naming the exact
+    deletions through; unless the source changed since the import (migrate
+    then exports and imports again, info). Otherwise an error naming the exact
     command that replaces the destination's data (migrate.force_overwrite_command,
     with the config path as given).
     """
@@ -598,6 +615,13 @@ def _existing_data_finding(
                 f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
             )
             if journal.done("import") and journal.dest_refs is None:
+                if _source_changed(ctx, project, journal.snapshot):
+                    return Finding(
+                        "info",
+                        project.name,
+                        unfinished + "resumes it: the source changed since gitbit's import, "
+                        "so it exports and imports the project again",
+                    )
                 # migrate._check_destination_unchanged cannot check this destination.
                 return Finding(
                     "warning",
