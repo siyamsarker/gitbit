@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
@@ -863,7 +864,7 @@ class TestRedirects:
         assert req.method == "POST"
         assert req.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
         body = req.body.read() if hasattr(req.body, "read") else req.body
-        assert b"archive-bytes" in (body if isinstance(body, bytes) else body.to_string())
+        assert b"archive-bytes" in body
 
     @responses.activate
     def test_post_redirect_that_would_become_get_refused(self, client: GitLabClient) -> None:
@@ -1036,6 +1037,18 @@ class TestPagination:
     def test_count_missing_endpoint_is_none(self, client: GitLabClient) -> None:
         responses.get(f"{API}/projects/1/secure_files", status=404)
         assert client.count("/projects/1/secure_files") is None
+
+    @pytest.mark.parametrize("total", ["²", "١٢", "-1", "+1", " 12", "1e3", "0x10", "1" * 13])
+    @responses.activate
+    def test_count_refuses_an_x_total_that_is_not_a_plain_number(
+        self, client: GitLabClient, total: str
+    ) -> None:
+        """Security audit (SEC1): str.isdigit() accepts '²' and other Unicode
+        digits, which int() then rejects with a bare ValueError; X-Total is read
+        like paginate() reads it: ASCII digits, at most 12."""
+        responses.get(f"{API}/projects/1/issues", json=[{}], headers={"X-Total": total})
+        with pytest.raises(GitLabAPIError, match="GET /projects/1/issues: invalid X-Total"):
+            client.count("/projects/1/issues")
 
 
 class TestExport:
@@ -1461,7 +1474,6 @@ class TestImport:
         assert result == {"id": 42}
         req = responses.calls[0].request
         body = req.body.read() if hasattr(req.body, "read") else req.body
-        body = body if isinstance(body, bytes) else body.to_string()
         assert f'name="{field}"'.encode() in body
         assert b"g/sub" in body
         assert b'name="overwrite"\r\n\r\ntrue' in body
@@ -1470,7 +1482,7 @@ class TestImport:
     @staticmethod
     def _fields(request: requests.PreparedRequest) -> bytes:
         body = request.body.read() if hasattr(request.body, "read") else request.body
-        return body if isinstance(body, bytes) else body.to_string()
+        return bytes(body)
 
     @responses.activate
     def test_name_is_sent_only_when_given(self, client: GitLabClient, tmp_path: Path) -> None:
@@ -1515,6 +1527,176 @@ class TestImport:
         assert client.import_status(42)["import_status"] == "finished"
 
 
+def _parse_multipart(content_type: str, body: bytes) -> list[tuple[str, Any, bytes]]:
+    """(name, filename, content) of each part, parsed by the standard library."""
+    import email.parser
+    import email.policy
+
+    message = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+        f"Content-Type: {content_type}\r\n\r\n".encode() + body
+    )
+    assert message.is_multipart() and not message.defects
+    return [
+        (
+            part.get_param("name", header="content-disposition"),
+            part.get_filename(),
+            part.get_payload(decode=True),
+        )
+        for part in message.iter_parts()
+    ]
+
+
+class TestMultipartBody:
+    """requests-toolbelt's MultipartEncoder (last release 2023) is replaced by
+    gitbit's own streaming multipart/form-data body (_MultipartBody)."""
+
+    FIELDS = [("namespace_path", "g/sub"), ("path", "app"), ("name", "App"), ("overwrite", "true")]
+
+    def _archive(self, tmp_path: Path, size: int = 300_000) -> tuple[str, bytes]:
+        data = os.urandom(size)
+        path = tmp_path / "g__app-20261202T101010.tar.gz"
+        path.write_bytes(data)
+        return str(path), data
+
+    @responses.activate
+    def test_body_parses_back_to_the_fields_and_the_file(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        archive, data = self._archive(tmp_path)
+        responses.post(f"{API}/projects/import", status=201, json={"id": 1})
+        client.import_project(
+            archive,
+            namespace="g/sub",
+            path="app",
+            name="App",
+            overwrite=True,
+            server_version=Version(19, 6),
+        )
+        request = responses.calls[0].request
+        body = request.body if isinstance(request.body, bytes) else request.body.read()
+        assert request.headers["Content-Length"] == str(len(body))
+        assert "Transfer-Encoding" not in request.headers
+        parts = _parse_multipart(request.headers["Content-Type"], body)
+        assert [(n, f, c.decode()) for n, f, c in parts[:-1]] == [
+            (name, None, value) for name, value in self.FIELDS
+        ]
+        assert parts[-1] == ("file", "g__app-20261202T101010.tar.gz", data)
+        assert request.headers["Content-Type"].startswith("multipart/form-data; boundary=")
+
+    def test_real_upload_has_a_content_length_and_streams_the_file(self, tmp_path: Path) -> None:
+        archive, data = self._archive(tmp_path, 3 * 1024 * 1024 + 17)
+        seen: dict[str, Any] = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                seen["headers"] = dict(self.headers)
+                seen["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b'{"id":5}')
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with servers.serve(Handler) as server:
+            client = GitLabClient(f"http://127.0.0.1:{server.server_port}", "glpat-upload")
+            created = client.import_project(
+                archive,
+                namespace="g",
+                path="app",
+                name=None,
+                overwrite=False,
+                server_version=Version(16, 0),
+            )
+        assert created == {"id": 5}
+        headers = {k.lower(): v for k, v in seen["headers"].items()}
+        assert "transfer-encoding" not in headers
+        assert int(headers["content-length"]) == len(seen["body"])
+        parts = _parse_multipart(headers["content-type"], seen["body"])
+        assert [(n, c) for n, _, c in parts[:-1]] == [
+            ("namespace", b"g"),
+            ("path", b"app"),
+            ("overwrite", b"false"),
+        ]
+        assert parts[-1] == ("file", os.path.basename(archive), data)
+
+    def test_reads_are_bounded_and_never_hold_the_archive(self, tmp_path: Path) -> None:
+        import io
+
+        from gitbit.gitlab_api import _MultipartBody
+
+        data = os.urandom(100_000)
+        sizes: list[int] = []
+
+        class Recording(io.BytesIO):
+            def read(self, size: Any = -1) -> bytes:
+                sizes.append(size)
+                return super().read(size)
+
+        body = _MultipartBody(self.FIELDS, "file", "a.tar.gz", Recording(data), len(data))
+        chunks = []
+        while chunk := body.read(8192):
+            assert len(chunk) <= 8192
+            chunks.append(chunk)
+        assert sum(map(len, chunks)) == len(body)
+        assert sizes and max(sizes) <= 8192 and -1 not in sizes
+        whole = _MultipartBody(self.FIELDS, "file", "a.tar.gz", io.BytesIO(data), len(data))
+        assert whole.read() == b"".join(chunks).replace(
+            body.content_type.split("=")[1].encode(), whole.content_type.split("=")[1].encode()
+        )
+
+    def test_boundary_is_random_and_never_in_a_field_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+
+        from gitbit import gitlab_api
+        from gitbit.gitlab_api import _MultipartBody
+
+        tokens = iter(["0" * 32, "a" * 32])
+        monkeypatch.setattr(gitlab_api.secrets, "token_hex", lambda n: next(tokens))
+        fields = [("name", "x" + "0" * 32)]
+        body = _MultipartBody(fields, "file", "a.tar.gz", io.BytesIO(b"z"), 1)
+        assert body.content_type == "multipart/form-data; boundary=" + "a" * 32
+        monkeypatch.undo()
+        boundaries = {
+            _MultipartBody(fields, "f", "a", io.BytesIO(b""), 0).content_type for _ in range(3)
+        }
+        assert len(boundaries) == 3
+        assert all(
+            re.fullmatch(r"multipart/form-data; boundary=[0-9a-f]{32}", b) for b in boundaries
+        )
+
+    def test_quotes_and_line_breaks_in_the_filename_are_escaped(self) -> None:
+        import io
+
+        from gitbit.gitlab_api import _MultipartBody
+
+        body = _MultipartBody([], "file", 'a"b\r\nc.tar.gz', io.BytesIO(b""), 0)
+        assert b'filename="a%22b%0D%0Ac.tar.gz"' in body.read()
+
+    def test_archive_that_changes_size_fails_the_upload(self, tmp_path: Path) -> None:
+        import io
+
+        from gitbit.gitlab_api import _MultipartBody
+
+        body = _MultipartBody([], "file", "a.tar.gz", io.BytesIO(b"short"), 10)
+        with pytest.raises(GitLabAPIError, match="changed size during the upload"):
+            while body.read(4):
+                pass
+        longer = _MultipartBody([], "file", "a.tar.gz", io.BytesIO(b"x" * 20), 10)
+        assert len(longer.read()) == len(longer)  # never more than Content-Length
+
+    def test_requests_toolbelt_is_not_used(self) -> None:
+        import sys
+
+        import gitbit.gitlab_api  # noqa: F401
+
+        assert "requests_toolbelt" not in sys.modules
+
+
 class TestProjectChanges:
     """DELETE /projects/:id (gitbit's own failed uploads) and PUT /projects/:id
     (restoring a project name GitLab left temporary)."""
@@ -1552,19 +1734,122 @@ class TestClientFor:
         with pytest.raises(GitLabAPIError, match="NOPE"):
             client_for(SimpleNamespace(url=BASE, token_env="NOPE", ca_bundle=None))
 
-    def test_builds_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_builds_client(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setenv("TOK", "glpat-client-for")
+        bundle = tmp_path / "ca.pem"
+        bundle.write_text("")
+        link = tmp_path / "link.pem"
+        link.symlink_to(bundle)
         c = client_for(
             SimpleNamespace(
                 url=BASE,
                 token_env="TOK",
-                ca_bundle="/ca.pem",
+                ca_bundle=str(link),
                 allowed_redirect_hosts=["minio.internal"],
             )
         )
         assert c.api == API
-        assert c._session.verify == "/ca.pem"
+        assert c._session.verify == str(bundle.resolve())  # the file that was checked
         assert c._redirect_hosts == frozenset({"minio.internal"})
+
+    @pytest.mark.parametrize("problem", ["folder", "file", "missing"])
+    def test_untrusted_ca_bundle_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, problem: str
+    ) -> None:
+        """Security audit (SEC1): a CA bundle others can replace lets them pick
+        which server receives the admin token."""
+        monkeypatch.setenv("TOK", "glpat-client-for")
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        bundle = shared / "ca.pem"
+        if problem != "missing":
+            bundle.write_text("")
+        if problem == "folder":
+            shared.chmod(0o777)
+        elif problem == "file":
+            bundle.chmod(0o666)
+        server = SimpleNamespace(
+            url=BASE, token_env="TOK", ca_bundle=str(bundle), allowed_redirect_hosts=[]
+        )
+        try:
+            with pytest.raises(GitLabAPIError, match=f"ca_bundle of {BASE}: .*CA bundle"):
+                client_for(server)
+        finally:
+            shared.chmod(0o700)
+
+
+class TestNoSignedUrlInVerboseLogs:
+    """Security audit (SEC1): with --verbose the root logger is at DEBUG, and
+    urllib3 logs every request target at DEBUG, query included. A redirected
+    export download put the presigned object-storage URL (X-Amz-Credential,
+    X-Amz-Signature) on stderr and into ~/.gitbit/logs/gitbit.log."""
+
+    SIGNATURE = "VERIFIERSIG0000111122223333"
+    CREDENTIAL = "AKIAVERIFIERCRED"
+
+    def test_redirected_download_under_verbose_logs_no_signed_query(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import logging
+
+        from gitbit import cli
+
+        query = (
+            f"X-Amz-Credential={self.CREDENTIAL}&X-Amz-Expires=600"
+            f"&X-Amz-Signature={self.SIGNATURE}"
+        )
+
+        def storage(h: BaseHTTPRequestHandler) -> None:
+            h.send_response(200)
+            h.send_header("Content-Length", "16")
+            h.end_headers()
+            h.wfile.write(b"0123456789abcdef")
+
+        root = logging.getLogger()
+        cli._setup_logging(True, "migrate")  # --verbose, exactly as the CLI does
+        try:
+            with http_server(storage) as (storage_port, stored):
+
+                def api(h: BaseHTTPRequestHandler) -> None:
+                    h.send_response(302)
+                    location = f"http://localhost:{storage_port}/bucket/e.tar.gz?{query}"
+                    h.send_header("Location", location)
+                    h.send_header("Content-Length", "0")
+                    h.end_headers()
+
+                with http_server(api) as (api_port, _):
+                    client = GitLabClient(
+                        f"http://127.0.0.1:{api_port}",
+                        "glpat-verbose-token",
+                        allowed_redirect_hosts=["localhost"],
+                        resolver=lambda host: ["10.20.30.40"],
+                    )
+                    assert client.download_export(1, str(tmp_path / "e.tar.gz")) == 16
+            assert stored and self.SIGNATURE in stored[0][0]  # the signed URL was used
+            for handler in root.handlers:
+                handler.flush()
+            log = cli._LOG_FILE.read_text(encoding="utf-8")
+        finally:
+            root.handlers.clear()
+            root.filters.clear()
+        stderr = capsys.readouterr().err
+        assert "DEBUG" in log and "DEBUG" in stderr  # verbose: gitbit's own debug lines
+        for text in (log, stderr):
+            assert self.SIGNATURE not in text and self.CREDENTIAL not in text
+            assert "X-Amz" not in text and "/bucket/e.tar.gz" not in text
+
+    @pytest.mark.parametrize("verbose", [True, False])
+    def test_http_library_loggers_stay_at_info(self, verbose: bool) -> None:
+        import logging
+
+        from gitbit import cli
+
+        cli._setup_logging(verbose, "migrate")
+        try:
+            for name in ("urllib3", "urllib3.connectionpool", "urllib3.util.retry", "requests"):
+                assert logging.getLogger(name).getEffectiveLevel() >= logging.INFO, name
+        finally:
+            logging.getLogger().handlers.clear()
 
 
 class TestNoSignedUrlInMessages:

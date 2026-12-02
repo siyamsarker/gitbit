@@ -16,6 +16,14 @@ def test_license_is_a_pep_639_expression() -> None:
     assert not [c for c in project["classifiers"] if c.startswith("License ::")]
 
 
+def test_requests_toolbelt_is_not_a_dependency() -> None:
+    """Its last release was in 2023; gitbit builds the import upload itself."""
+    root = Path(__file__).parent.parent
+    assert not [d for d in PYPROJECT["project"]["dependencies"] if "toolbelt" in d]
+    for lock in ("runtime.txt", "dev.txt"):
+        assert "requests-toolbelt" not in (root / "requirements" / lock).read_text()
+
+
 def test_build_backend_is_bounded() -> None:
     """setuptools 77 is the first release with PEP 639; the range stops before the
     next major release after the locked one (requirements/dev.txt)."""

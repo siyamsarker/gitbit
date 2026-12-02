@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -187,6 +188,116 @@ class TestProject:
             "g/app --force-overwrite - this replaces the destination's data with the source "
             "project's"
         ]
+
+    def test_unfinished_import_says_the_resume_stops_on_destination_changes(
+        self, world: World
+    ) -> None:
+        """Security audit (SEC1): the info line said only 'migrate resumes it',
+        while the resumed parity push deleted refs added on the destination."""
+        import json
+
+        from gitbit.sync import RepoResult
+
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        assert not world.run().success
+        assert [m for m in messages(run(world), "info") if "holds gitbit" in m] == [
+            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+            "resumes it, and stops before the git parity step if refs were added or moved on "
+            "the destination since gitbit's import"
+        ]
+        # A journal from gitbit 0.6.0 has no record of the destination's refs.
+        path = Path(world.ctx.work_dir) / "journal" / "g__app.json"
+        data = json.loads(path.read_text())
+        del data["dest_refs"]
+        path.write_text(json.dumps(data))
+        assert [m for m in messages(run(world), "warning") if "holds gitbit" in m] == [
+            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+            "resumes it at the git parity step, but the journal has no record of the "
+            "destination's refs after gitbit's import: the push keeps the deletion guard, "
+            "which can still delete or reset a few branches or tags changed on the "
+            "destination since then"
+        ]
+
+    CHANGED = (
+        "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+        "resumes it: the source changed since gitbit's import, so it exports and imports "
+        "the project again, which replaces the destination's data, including any changes "
+        "made there since that import"
+    )
+
+    def _failed_at_parity(self, world: World) -> None:
+        from gitbit.sync import RepoResult
+
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        assert not world.run().success
+
+    def _journal_without_recorded_refs(self, world: World) -> None:
+        import json
+
+        self._failed_at_parity(world)
+        path = Path(world.ctx.work_dir) / "journal" / "g__app.json"
+        data = json.loads(path.read_text())
+        del data["dest_refs"]
+        path.write_text(json.dumps(data))
+
+    def _own(self, world: World, level: str) -> list[str]:
+        return [m for m in messages(run(world), level) if "holds gitbit" in m]
+
+    def test_no_guard_warning_when_the_source_changed_since_the_import(self, world: World) -> None:
+        """Review (SEC1 round 1): migrate re-exports and re-imports when the source
+        changed, so the parity-resume warning did not apply."""
+        self._journal_without_recorded_refs(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        assert self._own(world, "warning") == []
+        assert self._own(world, "info") == [self.CHANGED]
+
+    def test_recorded_refs_and_a_changed_source_say_it_exports_again(self, world: World) -> None:
+        """Review (SEC1 round 2): with recorded refs the line said the rerun stops
+        before the git parity step, but a changed source is exported and imported
+        again."""
+        self._failed_at_parity(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        assert self._own(world, "warning") == []
+        assert self._own(world, "info") == [self.CHANGED]
+
+    def test_source_snapshot_only_for_an_unfinished_finished_import(
+        self, world: World, mocker: Any
+    ) -> None:
+        from gitbit import preflight
+
+        spy = mocker.patch("gitbit.preflight.snapshot", wraps=preflight.snapshot)
+        run(world)  # no journal
+        assert world.run().success
+        run(world)  # migrated: refused, nothing to resume
+        assert spy.call_count == 0
+
+    def test_guard_warning_when_the_source_cannot_be_read(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from gitbit.exceptions import GitOperationError
+
+        self._journal_without_recorded_refs(world)
+        spy = mocker.patch("gitbit.preflight.snapshot", side_effect=GitOperationError("timed out"))
+        with caplog.at_level(logging.WARNING):
+            warnings = self._own(world, "warning")
+        assert spy.call_count == 1  # the source was read, and could not be
+        assert [w.split("; migrate ")[1] for w in warnings] == [
+            "resumes it at the git parity step, but the journal has no record of the "
+            "destination's refs after gitbit's import: the push keeps the deletion guard, "
+            "which can still delete or reset a few branches or tags changed on the "
+            "destination since then"
+        ]
+        assert "[g__app] Cannot take the source snapshot: timed out" in caplog.text
+
+    def test_an_interruption_while_reading_the_source_stops_preflight(
+        self, world: World, mocker: Any
+    ) -> None:
+        from gitbit.exceptions import OperationCancelled
+
+        self._journal_without_recorded_refs(world)
+        mocker.patch("gitbit.preflight.snapshot", side_effect=OperationCancelled("stop"))
+        with pytest.raises(OperationCancelled):
+            run(world)
 
     def test_import_size_limit_and_archived(self, world: World) -> None:
         world.dst.settings["max_import_size"] = 1  # MB

@@ -35,7 +35,7 @@ import re
 import shutil
 import threading
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 from . import cancel, git_ops
@@ -51,6 +51,7 @@ from .migrate import (
     force_overwrite_command,
     is_upload_path,
     resolve,
+    snapshot,
 )
 from .redact import clean
 from .verify import LinkTally, not_exported_attributes, positive_iid
@@ -565,13 +566,35 @@ def _leftover_findings(
     return out
 
 
+def _source_changed(
+    ctx: MigrationContext, project: MigrationProject, recorded: Optional[dict[str, Any]]
+) -> bool:
+    """True if the source's snapshot now differs from the journal's: migrate then
+    exports and imports again instead of resuming at the git parity step. A
+    source that cannot be read counts as unchanged (the caller then warns)."""
+    try:
+        return asdict(snapshot(ctx, project)) != recorded
+    except OperationCancelled:
+        raise
+    except GitMirrorError as e:
+        logger.warning("[%s] Cannot take the source snapshot: %s", project.name, e)
+        return False
+
+
 def _existing_data_finding(
     ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
 ) -> Finding:
     """The destination holds data and --force-overwrite was not given.
 
     Fine (info) when the project's journal shows it is gitbit's own,
-    unfinished import: migrate resumes it. Otherwise an error naming the exact
+    unfinished import: migrate resumes it, and stops before the parity push if
+    the destination's refs changed since the import. When the import finished
+    and the source changed since (_source_changed, the only case that reads
+    the source), migrate exports and imports again instead (info, saying it
+    replaces the destination's data). A warning when the import finished but
+    the journal has no record of the destination's refs (for example a 0.6.0
+    journal): that push keeps the deletion guard, which still lets a few
+    deletions through. Otherwise an error naming the exact
     command that replaces the destination's data (migrate.force_overwrite_command,
     with the config path as given).
     """
@@ -589,12 +612,35 @@ def _existing_data_finding(
         )
     if journal is not None and journal.owns(plan.dest):
         if journal.status != "succeeded":
+            unfinished = (
+                f"{project.target_path} holds gitbit's own unfinished import (journal: "
+                f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
+            )
+            # Only a finished import resumes at the parity step, and only while the
+            # source is unchanged; the snapshot is taken for such journals alone.
+            if journal.done("import") and _source_changed(ctx, project, journal.snapshot):
+                return Finding(
+                    "info",
+                    project.name,
+                    unfinished + "resumes it: the source changed since gitbit's import, so it "
+                    "exports and imports the project again, which replaces the destination's "
+                    "data, including any changes made there since that import",
+                )
+            if journal.done("import") and journal.dest_refs is None:
+                # migrate._check_destination_unchanged cannot check this destination.
+                return Finding(
+                    "warning",
+                    project.name,
+                    unfinished + "resumes it at the git parity step, but the journal has no "
+                    "record of the destination's refs after gitbit's import: the push keeps "
+                    "the deletion guard, which can still delete or reset a few branches or "
+                    "tags changed on the destination since then",
+                )
             return Finding(
                 "info",
                 project.name,
-                f"{project.target_path} holds gitbit's own unfinished import (journal: "
-                f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
-                "resumes it",
+                unfinished + "resumes it, and stops before the git parity step if refs were "
+                "added or moved on the destination since gitbit's import",
             )
         return Finding(
             "error",

@@ -93,7 +93,9 @@ class FakeGitLab:
         }
         project.update(attrs)
         self.projects[project["id"]] = project
-        self.data[project["id"]] = {}
+        # GitLab lists the issues and merge requests of any project ([] if it has
+        # none); a test removes one to model an answer of HTTP 404.
+        self.data[project["id"]] = {"issues": [], "merge_requests": []}
         self.namespaces.add(path.rsplit("/", 1)[0])
         return project
 

@@ -19,15 +19,22 @@ failure (the failure is recorded; nothing is assumed to have worked):
                  export still running on the source (e.g. from an
                  interrupted run) is waited for and never used; this run's
                  own export is scheduled after it ends (_schedule_export).
-  5. Import    — upload with overwrite=true (with a unique temporary name
-                 when overwriting, see temporary_name(): the finished project
-                 takes the existing project's name), wait, and fail on any
+  5. Import    — upload; overwrite=true only over the existing project the
+                 guard approved, after looking it up again
+                 (_check_target_unchanged), with a unique temporary name (see
+                 temporary_name(): the finished project takes the existing
+                 project's name). A new project is uploaded with
+                 overwrite=false, so GitLab refuses a path someone took
+                 meanwhile. Then wait, and fail on any
                  failed relation reported by GitLab. A failed upload that is
                  provably gitbit's own is deleted (_discard_failed_upload).
   6. Parity    — mirror the repo (and wiki) from source to destination with
                  the git engine (LFS first, forced refs, prune, hidden refs
                  excluded); a repository or wiki without refs is skipped.
-                 During a freeze this changes nothing.
+                 During a freeze this changes nothing. The destination's
+                 refs right after the import are recorded in the journal; a
+                 rerun that resumes here stops if any of them was added or
+                 moved since (_check_destination_unchanged).
   7. Verify    — verify.api_checks() plus SHA-by-SHA ref comparison.
   8. Freeze    — take the snapshot again; any new ref change or new event on
                  the source fails the project ("source modified during migration").
@@ -102,7 +109,15 @@ from .gitlab_api import MAX_SIZE, GitLabClient, Version
 from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
 from .redact import clean, truncate
 from .sync import RepoResult, sync_repo
-from .verify import Check, VerifyReport, api_checks, compare_refs, fsck_check, write_report
+from .verify import (
+    Check,
+    VerifyReport,
+    api_checks,
+    compare_refs,
+    fsck_check,
+    is_excluded,
+    write_report,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -300,13 +315,28 @@ def _token_vars(ctx: MigrationContext) -> tuple[str, str]:
 
 
 def dest_is_empty(dst: GitLabClient, project: dict[str, Any]) -> bool:
-    """True if a destination project has no commits, issues or merge requests."""
+    """True if a destination project provably has no commits, issues or merge requests.
+
+    It decides whether the project may be overwritten without --force-overwrite,
+    so it fails closed: a list that cannot be read (count() None: HTTP 404)
+    is not an empty list, and the project then counts as holding data.
+    """
+    if not project.get("empty_repo"):
+        return False
     pid = project["id"]
-    return (
-        bool(project.get("empty_repo"))
-        and not dst.count(f"/projects/{pid}/issues", {"state": "all", "scope": "all"})
-        and not dst.count(f"/projects/{pid}/merge_requests", {"state": "all", "scope": "all"})
-    )
+    for resource in ("issues", "merge_requests"):
+        count = dst.count(f"/projects/{pid}/{resource}", {"state": "all", "scope": "all"})
+        if count is None:
+            logger.warning(
+                "gitbit cannot list the %s of destination project %s (HTTP 404), so it "
+                "cannot tell whether the project is empty; it counts as holding data",
+                resource.replace("_", " "),
+                _server_text(project.get("path_with_namespace", pid)),
+            )
+            return False
+        if count:
+            return False
+    return True
 
 
 def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
@@ -645,6 +675,35 @@ def check_export(archive: str, snap: Snapshot, scheduled_at: Optional[float]) ->
             )
 
 
+def _check_target_unchanged(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+) -> None:
+    """Right before an overwrite upload: the project at the target path must still
+    be the one the overwrite guard approved at resolve time (plan.dest), and an
+    empty one must still be empty. The export can take hours; a project another
+    user or tool put there meanwhile is never replaced implicitly. This narrows
+    the window to the upload itself; it cannot close it.
+
+    Raises:
+        MigrationError: The target path now holds another project or none, or the
+                        approved empty project now holds data.
+    """
+    now = ctx.dst.project(project.target_path)
+    approved = plan.dest or {}
+    if now is None:
+        change = "it no longer exists"
+    elif str(now.get("id")) != str(approved.get("id")):
+        change = f"it is now project ID {now.get('id')}, not {approved.get('id')}"
+    elif plan.dest_is_empty and not dest_is_empty(ctx.dst, now):
+        change = "it now holds data (commits, issues or merge requests)"
+    else:
+        return
+    raise MigrationError(
+        f"'{project.target_path}' changed on the destination while gitbit exported the "
+        f"project ({_server_text(change)}); nothing was imported. A rerun checks it again"
+    )
+
+
 def import_project(
     ctx: MigrationContext,
     project: MigrationProject,
@@ -654,9 +713,13 @@ def import_project(
 ) -> dict[str, Any]:
     """Import the archive into the destination and wait; return the new project.
 
-    A new project is given the source project's name. An existing
-    destination project (e.g. created empty by the user beforehand, or
-    gitbit's own earlier import) is overwritten with a unique temporary
+    A new project is given the source project's name and sent with
+    overwrite=false: if someone created a project at the target path after
+    resolve(), GitLab refuses the upload (an HTTP 4xx answer; tests/
+    fake_gitlab.py models it as HTTP 400), and the error says so. An
+    existing destination project (e.g. created empty by the user beforehand,
+    or gitbit's own earlier import) is looked up again first
+    (_check_target_unchanged), then overwritten with a unique temporary
     name (temporary_name()): GitLab refuses the existing project's own name,
     and before 19.6 fails an upload without a name in its import job (see
     GitLabClient.import_project). The finished project takes the existing
@@ -672,6 +735,7 @@ def import_project(
     error.
     """
     if plan.dest is not None:
+        _check_target_unchanged(ctx, project, plan)
         name = temporary_name(plan.path)
         # Logged so a project GitLab leaves under this name can be traced to this run.
         logger.info(
@@ -688,11 +752,21 @@ def import_project(
             namespace=plan.namespace,
             path=plan.path,
             name=name,
-            overwrite=True,
+            # Only over the project the guard approved: on the create path GitLab
+            # itself refuses a path someone took after resolve().
+            overwrite=plan.dest is not None,
             server_version=ctx.dst_version,
         )
     except GitLabAPIError as e:
         force = force_overwrite_command(ctx, project.source_path)
+        refused = e.status is not None and 400 <= e.status < 500  # nothing was imported
+        if plan.dest is None and refused and ctx.dst.project(project.target_path):
+            raise MigrationError(
+                f"'{project.target_path}' was created on the destination while gitbit "
+                f"exported the project (it did not exist when this run checked it), so "
+                f"GitLab refused the import ({e}); nothing was imported. Check that project: "
+                "a rerun refuses it if it holds data"
+            ) from e
         if plan.dest is None:
             raise MigrationError(
                 f"import upload failed: {e}. The server may still have started the import: "
@@ -714,6 +788,7 @@ def import_project(
     pid = int(created["id"])
     journal.record_import(created)
     journal.uploads.append(pid)
+    journal.dest_refs = None  # recorded again once this import finished
     journal.complete("import_started")
     _save(ctx, journal)
     try:
@@ -1118,11 +1193,124 @@ def _parity_space_gb(source: dict[str, Any]) -> float:
     return max(git_ops.MIN_FREE_GB, math.ceil(size * 1.1 / 10**9 * 100) / 100)
 
 
+def _pushed(snap: Snapshot) -> list[tuple[str, dict[str, str]]]:
+    """What the parity step pushes: ('repo', refs) and ('wiki', refs) for each
+    side of the source snapshot that has refs (parity_sync skips the others)."""
+    return [
+        (kind, refs) for kind, refs in (("repo", snap.repo_refs), ("wiki", snap.wiki_refs)) if refs
+    ]
+
+
+def _pushable(ctx: MigrationContext, refs: dict[str, str]) -> dict[str, str]:
+    """The refs the parity push can change: every 'refs/...' outside exclude_refs
+    (what verify compares; HEAD is not a ref the push writes)."""
+    exclude = ctx.cfg.global_config.exclude_refs
+    return {r: s for r, s in refs.items() if r.startswith("refs/") and not is_excluded(r, exclude)}
+
+
+def _destination_refs(
+    ctx: MigrationContext, project: MigrationProject, kind: str
+) -> dict[str, str]:
+    """_pushable() refs of the destination repository ('repo') or wiki ('wiki');
+    a repository that does not exist (RemoteNotFoundError, or GitLab's ambiguous
+    not-found answer: git_ops.is_gitlab_not_found) has none."""
+    gl, g = ctx.cfg.gitlab.dest, ctx.cfg.global_config
+    try:
+        refs = _ls(
+            gl.git_url(project.target_path, wiki=kind == "wiki"),
+            gl.auth(),
+            g.timeout,
+            exclude=_token_vars(ctx),
+            follow_redirects=g.git_follow_redirects,
+        )
+    except RemoteNotFoundError:
+        refs = {}
+    except GitOperationError as e:
+        # GitLab's ambiguous answer for a repository it has not created yet
+        # (e.g. a wiki whose import made none): the parity push will create it.
+        if not git_ops.is_gitlab_not_found(e):
+            raise
+        refs = {}
+    return _pushable(ctx, refs)
+
+
+def _record_destination(
+    ctx: MigrationContext, project: MigrationProject, snap: Snapshot, journal: Journal
+) -> None:
+    """Record in the journal the destination refs gitbit's import just wrote, for
+    each side the parity step pushes (a source without commits has no
+    destination repository: GitLab creates none)."""
+    journal.dest_refs = {kind: _destination_refs(ctx, project, kind) for kind, _ in _pushed(snap)}
+    _save(ctx, journal)
+
+
+class _DestinationChanged(MigrationError):
+    """A resume at the parity step found refs added or moved on the destination."""
+
+
+class _GuardRefused(MigrationError):
+    """The deletion guard refused a resumed parity push that could not be checked
+    against the import (no recorded refs); the message names --force-overwrite."""
+
+
+def _check_destination_unchanged(
+    ctx: MigrationContext, project: MigrationProject, snap: Snapshot, journal: Journal
+) -> bool:
+    """Before a resumed parity push (no import in this run): whether it may run
+    without the deletion guard.
+
+    The push forces and prunes, so it would delete every destination ref added
+    since gitbit's import and reset every one moved since. Each destination
+    ref the push can change must hold a value gitbit wrote: the one recorded
+    right after the import (journal.dest_refs), or the source snapshot's (a
+    parity push cut off halfway). A ref deleted on the destination is pushed
+    again, which loses nothing.
+
+    Returns False (keep the deletion guard) for a journal without recorded
+    refs (older than this check, an import finished by a later run's wait, or a
+    destination listing that failed right after the import), with a warning.
+
+    Raises:
+        _DestinationChanged: A ref was added or moved on the destination.
+    """
+    if journal.dest_refs is None:
+        logger.warning(
+            "[%s] The journal has no record of the destination's refs after gitbit's import; "
+            "the resumed git parity push keeps the deletion guard (it can still delete or "
+            "reset a few refs changed on the destination since the import)",
+            project.name,
+        )
+        return False
+    changed: list[str] = []
+    for kind, source in _pushed(snap):
+        recorded = journal.dest_refs.get(kind) or {}
+        expected = _pushable(ctx, source)
+        prefix = "wiki " if kind == "wiki" else ""
+        changed += [
+            prefix + ref
+            for ref, sha in sorted(_destination_refs(ctx, project, kind).items())
+            if sha not in (recorded.get(ref), expected.get(ref))
+        ]
+    if changed:
+        shown = ", ".join(changed[:5]) + (" ..." if len(changed) > 5 else "")
+        raise _DestinationChanged(
+            f"'{project.target_path}' changed on the destination since gitbit's import: "
+            f"{len(changed)} ref(s) added or moved there ({_server_text(shown)}). Resuming "
+            "the git parity step would delete or reset them, so gitbit stops. Find out who "
+            "changed the project. To replace it with the source project anyway (this "
+            "discards those changes; it exports and imports again): "
+            f"{force_overwrite_command(ctx, project.source_path)}"
+        )
+    return True
+
+
 def parity_sync(
     ctx: MigrationContext,
     project: MigrationProject,
     snap: Snapshot,
     source: Optional[dict[str, Any]] = None,
+    *,
+    unguarded: bool = True,
 ) -> None:
     """Mirror repo (and wiki) from source to destination with the git engine.
 
@@ -1134,6 +1322,10 @@ def parity_sync(
     first be at least _parity_space_gb(source) (`source`: the source project
     with its statistics, from resolve()); git_ops.clone_mirror's own check
     only asks for MIN_FREE_GB. A fetch into an existing mirror is not checked.
+
+    unguarded: push without the deletion guard (allow_deletions). Only for a
+    destination gitbit's import just wrote, or one a resume checked
+    (_check_destination_unchanged); False keeps the guard.
 
     Raises:
         DiskSpaceError: Too little free space for the clone.
@@ -1178,18 +1370,36 @@ def parity_sync(
             timeout=g.timeout,
             dry_run=False,
             exclude_refs=g.exclude_refs,
-            # No deletion guard: the destination was just overwritten by the import
-            # of this source's export, and verify compares it with the source ref by
-            # ref. A guard could only refuse falsely here (e.g. a mirror left by a
-            # run long ago, before the project's branches were cleaned up). An
-            # empty source is never synced (see above).
-            allow_deletions=True,
+            # No deletion guard when unguarded: the destination was just
+            # overwritten by the import of this source's export (or a resume
+            # found it as gitbit left it), and verify compares it with the source
+            # ref by ref. A guard could only refuse falsely here (e.g. a mirror
+            # left by a run long ago, before the project's branches were cleaned
+            # up). An empty source is never synced (see above).
+            allow_deletions=unguarded,
             git_follow_redirects=g.git_follow_redirects,
             stage_names=("Git parity fetch", "Git parity push"),
+            guard_advice=False,  # migrate has no --allow-deletions (see below)
         )
         if not result.success:
             if result.interrupted:
                 raise OperationCancelled(f"git parity sync of {label}: {result.message}")
+            if result.deletion_guard:
+                # Only a guarded push can be refused: a resume whose journal has no
+                # record of the destination's refs (_check_destination_unchanged).
+                # git_ops advises --allow-deletions, which migrate does not have.
+                reason = result.message.removesuffix(git_ops.ALLOW_DELETIONS_ADVICE)
+                raise _GuardRefused(
+                    f"git parity sync of {label} stopped by the deletion guard: {reason}. "
+                    "The journal has no record of the destination's refs right after "
+                    "gitbit's import (for example, gitbit 0.6.0 or older wrote it, only a "
+                    "later run saw that import finish, or the destination could not be "
+                    "listed right after it), so gitbit cannot tell whether they "
+                    "were changed on the destination since then, and the decision is yours. "
+                    "To replace the destination with the source project (this discards any "
+                    "such changes; it exports and imports again): "
+                    f"{force_overwrite_command(ctx, project.source_path)}"
+                )
             raise MigrationError(f"git parity sync of {label} failed: {result.message}")
 
 
@@ -1560,10 +1770,25 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
             ". If that import failed, the destination still holds data gitbit did not import; "
             f"then run: {force}"
         )
-    if journal.imported:
+    if (
+        journal.imported
+        and journal.dest_refs is None
+        and (journal.done("import") or journal.uploads)
+    ):
+        # _check_destination_unchanged cannot check this destination: the import is
+        # done, or an upload's import may finish before the next run sees it
+        # (_settle_uploads), which then resumes at the parity step.
+        pushes = "may push" if journal.uploads else "pushes"
+        hint += (
+            ". The destination is gitbit's own import (journal), but the journal has no "
+            f"record of its refs after that import, so the rerun {pushes} with the deletion "
+            "guard on; if the guard stops it, the message names the --force-overwrite command"
+        )
+    elif journal.imported:
         hint += (
             ". The destination is gitbit's own import (journal), so --force-overwrite is not "
-            "needed"
+            "needed; the rerun stops before the git parity step if refs were added or moved "
+            "on the destination since that import"
         )
     if stage == "verify" and journal.status != "interrupted":
         # A failed verification may mean the import lost data; an interruption
@@ -1709,8 +1934,13 @@ def migrate_project(
 
         stage = "parity"
         cancel.check("before the git parity step")
+        if start == "parity":
+            unguarded = _check_destination_unchanged(ctx, project, before, journal)
+        else:
+            _record_destination(ctx, project, before, journal)
+            unguarded = True
         logger.info("[%s] Git parity sync", name)
-        parity_sync(ctx, project, before, plan.source)
+        parity_sync(ctx, project, before, plan.source, unguarded=unguarded)
         journal.complete("parity")
         _save(ctx, journal)
 
@@ -1748,7 +1978,8 @@ def migrate_project(
                 and not (current is plan.dest and plan.dest_is_empty)
                 and not journal.owns(current)
             )
-            message += _retry_hint(ctx, journal, stage, needs_force)
+            if not isinstance(e, (_DestinationChanged, _GuardRefused)):  # they name the command
+                message += _retry_hint(ctx, journal, stage, needs_force)
         logger.error("[%s] Migration %s: %s", name, "interrupted" if interrupted else "failed", e)
         return RepoResult(name, False, message, interrupted=interrupted)
 

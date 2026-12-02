@@ -158,7 +158,12 @@ from pathlib import PurePosixPath
 from typing import Iterable, Optional
 from urllib.parse import urlparse, urlsplit, urlunparse
 
-from .config import AuthConfig, trusted_known_hosts_path, trusted_private_key_path
+from .config import (
+    AuthConfig,
+    trusted_ca_bundle_path,
+    trusted_known_hosts_path,
+    trusted_private_key_path,
+)
 from .exceptions import AuthError
 from .redact import register_secret
 
@@ -442,7 +447,7 @@ def build_auth_env(
 
     Raises:
         AuthError: For HTTPS auth whose token variable is missing or empty, a
-                   configured known_hosts_file that is missing or untrusted,
+                   configured known_hosts_file or ca_bundle that is missing or untrusted,
                    or an inherited GIT_SSH_COMMAND that cannot be parsed.
     """
     env = {key: value for key, value in base_env.items() if key not in _CHILD_ENV_DENIED}
@@ -485,8 +490,12 @@ def build_auth_env(
     env["GIT_SSH_COMMAND"] = _ssh_command(auth, env.get("GIT_SSH_COMMAND"), url)
 
     if auth is not None and auth.ca_bundle:
-        # Honoured by both git and git-lfs.
-        env["GIT_SSL_CAINFO"] = auth.ca_bundle
+        # Honoured by both git and git-lfs. The resolved path of a file nobody
+        # else can change: git reads it again for every connection.
+        try:
+            env["GIT_SSL_CAINFO"] = trusted_ca_bundle_path(auth.ca_bundle)
+        except ValueError as e:
+            raise AuthError(str(e)) from e
 
     if auth is not None and auth.type == "https":
         if url is None:

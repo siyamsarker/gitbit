@@ -13,7 +13,10 @@ check_archive() reads the whole archive once, in streaming mode:
 
 Nothing is written to disk: no member is extracted or copied (neither to the
 system temp folder nor anywhere else), so a full disk cannot make a good
-archive look corrupt, and a malicious archive cannot write anywhere.
+archive look corrupt, and a malicious archive cannot write anywhere. Nor can
+it make gitbit hold much of it in memory: tar metadata headers are capped
+and sparse members refused before tarfile reads them (_BoundedTarInfo), and
+a bundle header is capped (_bundle_refs).
 
 Bundle header
 -------------
@@ -45,7 +48,7 @@ import posixpath
 import tarfile
 import zlib
 from dataclasses import dataclass, field
-from typing import IO
+from typing import IO, Any, NoReturn
 
 from .exceptions import MigrationError
 
@@ -68,6 +71,28 @@ _GIT_SPACE = b" \t\n\r"
 _LINE_MAX = 64 * 1024
 _HEADER_MAX = 128 * 1024 * 1024
 
+# Tar metadata members (see _BoundedTarInfo): GNU long name and long link, and
+# pax extended headers (also Solaris's). tarfile reads each one whole into
+# memory, whatever size its header declares. Those of a GitLab export hold a
+# path or a few attributes; larger ones are refused before tarfile reads them.
+# tarfile also handles each one by recursion, so a long chain of them before a
+# member ends in RecursionError; more than a few are refused. A pax global
+# header (XGLTYPE) is refused outright: its records stay in one dict for the
+# whole archive, so many small ones between members would still add up.
+_META_TYPES = (
+    tarfile.GNUTYPE_LONGNAME,
+    tarfile.GNUTYPE_LONGLINK,
+    tarfile.XHDTYPE,
+    tarfile.SOLARIS_XHDTYPE,
+)
+_META_MAX = 64 * 1024
+_META_CHAIN_MAX = 8
+_CHAIN_ATTR = "_gitbit_metadata_chain"  # set on the TarFile being read
+# Starts the text of every HeaderError _BoundedTarInfo raises. tarfile may wrap
+# it (SubsequentHeaderError, ReadError) but keeps the text, so check_archive
+# finds it there and reports the archive as not a GitLab export.
+_NOT_GITLAB = "not a GitLab export: "
+
 
 @dataclass
 class ArchiveInfo:
@@ -88,6 +113,60 @@ class ArchiveInfo:
     wiki_refs: dict[str, str] = field(default_factory=dict)
     members: int = 0
     newest_mtime: float = 0.0
+
+
+class _BoundedTarInfo(tarfile.TarInfo):
+    """TarInfo that refuses what tarfile would read without bound, before it reads it.
+
+    tarfile calls _proc_member() on every header block it has just parsed,
+    before reading anything that follows it, and builds the header after a
+    metadata member with this same class, so chains are checked too
+    (Python 3.11 to 3.14: TarInfo.fromtarfile / _fromtarfile). Refused, with
+    HeaderError (a TarError, so check_archive reports the archive as unusable;
+    not one of its subclasses, which TarFile.next() may read as the end of the
+    archive):
+
+      - a pax global header (XGLTYPE), whatever its size,
+      - a metadata member (_META_TYPES) larger than _META_MAX,
+      - more than _META_CHAIN_MAX metadata members in a row,
+      - a sparse member: GNU's old format ('S', whose map tarfile reads
+        block by block without limit) and the pax formats GNU.sparse.* (1.0
+        reads its map from the data without limit). GitLab writes none.
+    """
+
+    def _proc_member(self, archive: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type == tarfile.XGLTYPE:
+            _refuse("global pax header")
+        if self.type in _META_TYPES:
+            if self.size > _META_MAX:
+                _refuse(
+                    f"tar metadata header of {self.size} bytes, over gitbit's limit of "
+                    f"{_META_MAX}"
+                )
+            chain = getattr(archive, _CHAIN_ATTR, 0) + 1
+            if chain > _META_CHAIN_MAX:
+                _refuse(f"more than {_META_CHAIN_MAX} tar metadata headers in a row")
+            setattr(archive, _CHAIN_ATTR, chain)
+        else:
+            setattr(archive, _CHAIN_ATTR, 0)
+        if self.type == tarfile.GNUTYPE_SPARSE:
+            _refuse("sparse member")
+        # Not in typeshed (a private method of every supported Python).
+        member: tarfile.TarInfo = super()._proc_member(archive)  # type: ignore[misc]
+        return member
+
+    def _proc_gnusparse_00(self, *args: Any, **kwargs: Any) -> NoReturn:
+        _refuse("sparse member")
+
+    def _proc_gnusparse_01(self, *args: Any, **kwargs: Any) -> NoReturn:
+        _refuse("sparse member")
+
+    def _proc_gnusparse_10(self, *args: Any, **kwargs: Any) -> NoReturn:
+        _refuse("sparse member")
+
+
+def _refuse(reason: str) -> NoReturn:
+    raise tarfile.HeaderError(_NOT_GITLAB + reason)
 
 
 def _bundle_refs(fh: IO[bytes], where: str) -> dict[str, str]:
@@ -170,7 +249,10 @@ def check_archive(path: str) -> ArchiveInfo:
     members = 0
     newest = 0.0
     try:
-        with gzip.open(path, "rb") as gz, tarfile.open(fileobj=gz, mode="r|") as tar:
+        with (
+            gzip.open(path, "rb") as gz,
+            tarfile.open(fileobj=gz, mode="r|", tarinfo=_BoundedTarInfo) as tar,
+        ):
             for member in tar:
                 members += 1
                 name = posixpath.normpath(member.name.lstrip("./")) if member.name else ""
@@ -189,6 +271,9 @@ def check_archive(path: str) -> ArchiveInfo:
             while gz.read(_CHUNK):
                 pass
     except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+        refused = str(e).partition(_NOT_GITLAB)[2]
+        if isinstance(e, tarfile.TarError) and refused:
+            raise MigrationError(f"Export archive {path} is not a GitLab export ({refused})") from e
         raise MigrationError(f"Export archive {path} is corrupt or truncated: {e}") from e
     if version is None:
         raise MigrationError(f"Export archive {path} has no VERSION file; not a GitLab export")

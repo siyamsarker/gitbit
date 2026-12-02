@@ -1259,6 +1259,13 @@ def _gitlab_not_found(stderr_lower: str) -> bool:
     return False
 
 
+def is_gitlab_not_found(error: GitOperationError) -> bool:
+    """True if a failed git command's error (_command_error) shows GitLab's
+    ambiguous not-found answer (_gitlab_not_found) in its stderr part.
+    RemoteNotFoundError is git's own, unambiguous not-found; callers check it apart."""
+    return _gitlab_not_found(str(error).partition("\nstderr: ")[2].lower())
+
+
 def _check_fetch_deletions(
     mirror: dict[str, str], source: dict[str, str], exclude_refs: Sequence[str], url: str
 ) -> None:
@@ -1278,6 +1285,11 @@ def _check_fetch_deletions(
 def _examples(names: Sequence[str]) -> str:
     """The first _GUARD_EXAMPLES names, comma-separated, then ', ...' if there are more."""
     return ", ".join(names[:_GUARD_EXAMPLES]) + (", ..." if len(names) > _GUARD_EXAMPLES else "")
+
+
+# The end of every DeletionGuardError message; migrate, which has no --allow-deletions,
+# replaces it with its own advice.
+ALLOW_DELETIONS_ADVICE = "; if these changes are intended, re-run with --allow-deletions"
 
 
 def _refuse_deletions(
@@ -1319,8 +1331,7 @@ def _refuse_deletions(
         clean(
             f"refusing to {action}: {why}it would {what}. An emptied, wrong or recreated "
             "repository would wipe the mirror and then the destination. Check the "
-            "repository and its URL; if these changes are intended, re-run with "
-            "--allow-deletions"
+            "repository and its URL" + ALLOW_DELETIONS_ADVICE
         )
     )
 

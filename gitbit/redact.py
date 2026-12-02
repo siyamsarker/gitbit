@@ -569,19 +569,45 @@ def truncate(text: str, limit: int = MAX_UNTRUSTED_TEXT) -> str:
     return f"{text[:half]}\n[... {omitted} characters omitted ...]\n{text[-half:]}"
 
 
+# A line break followed by a character that is not whitespace: the start of a
+# line that could pass for a log entry of its own.
+_UNINDENTED_LINE_RE = re.compile(r"\n(?=\S)")
+_INDENT = "    "
+
+
+def one_entry(text: str) -> str:
+    """Indent every line after the first that does not start with whitespace.
+
+    sanitize() keeps line breaks (a git or server message has several lines),
+    so untrusted text could start a line that looks exactly like a log entry
+    ('<time> INFO <command> [<project>] ...'). An entry line starts with a
+    digit; after this, every line but the first starts with whitespace, so it
+    can only continue the entry before it (`gitbit logs` attaches it there).
+    Idempotent: the console's and the log file's RedactingFilter each run on
+    the same record. The only line breaks clean() leaves are '\\n'
+    ('\\r', U+2028 and the like are removed).
+    """
+    return _UNINDENTED_LINE_RE.sub("\n" + _INDENT, text)
+
+
 class RedactingFilter(logging.Filter):
     """Logging filter that redacts secrets and strips terminal control from each record.
 
     Attach it to handlers (not loggers) so it also applies to records that
     propagate from child loggers and worker threads. Both the console and
-    the log file get the cleaned text (clean(): sanitize(), then redact()).
+    the log file get the cleaned text (clean(): sanitize(), then redact()),
+    with every line after the first indented (one_entry()): text from a
+    server can never start a log entry of its own. A traceback is indented
+    whole, its first line too, since the formatter puts it on new lines.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = clean(record.getMessage())
+        record.msg = one_entry(clean(record.getMessage()))
         record.args = None
         # Pre-format the traceback so Formatter.format() uses the redacted copy
         # (it only calls formatException() when exc_text is not already set).
         if record.exc_info and not record.exc_text:
             record.exc_text = clean(logging.Formatter().formatException(record.exc_info))
+        if record.exc_text:
+            record.exc_text = one_entry("\n" + record.exc_text)[1:]
         return True

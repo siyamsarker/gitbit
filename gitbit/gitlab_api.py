@@ -33,7 +33,7 @@ Only the endpoints the migration needs are implemented. Every request:
     (redact.truncate) — never cut before it is cleaned.
 
 Large files are streamed in both directions: export archives are written to
-disk in chunks, and imports are uploaded with a streaming multipart encoder,
+disk in chunks, and imports are uploaded as a streaming multipart body (_MultipartBody),
 so multi-gigabyte projects never have to fit in memory. A downloaded archive
 is created owner-only (0600) and never through a symbolic link (see
 download_export).
@@ -84,6 +84,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import threading
@@ -96,10 +97,10 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 from urllib.parse import quote, urljoin
 
 import requests
-from requests_toolbelt.multipart.encoder import MultipartEncoder
 from urllib3.util import parse_url
 
 from . import cancel
+from .config import trusted_ca_bundle_path
 from .exceptions import DiskSpaceError, GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file, size_text
 from .redact import clean, register_secret, truncate
@@ -253,6 +254,91 @@ class _CancellableReader:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._fh, name)
+
+
+class _MultipartBody:
+    """A multipart/form-data request body (RFC 7578) that streams its file part.
+
+    The text fields, then one file part, each in the usual form:
+
+        --<boundary>\\r\\n
+        Content-Disposition: form-data; name="<name>"[; filename="<filename>"]\\r\\n
+        [Content-Type: application/gzip\\r\\n]
+        \\r\\n
+        <value or file bytes>\\r\\n
+        ...
+        --<boundary>--\\r\\n
+
+    requests sends it as a file-like body: read(size) returns at most `size`
+    bytes and reads at most that much of the file, so the archive is never
+    held in memory; __len__ is the exact total, so requests sends a
+    Content-Length (no chunked encoding, which GitLab's import may refuse).
+    There is no __iter__ (requests would then stream it as an iterable).
+
+    The boundary is 32 random hex digits (secrets) and never occurs in a
+    field value or the filename (a new one is drawn until it does not); the
+    archive's bytes cannot be checked, but cannot guess it. Field names are
+    gitbit's own; the filename's '"', CR and LF are escaped as %22, %0D and
+    %0A (as browsers and urllib3 do). The file must have exactly `size`
+    bytes: more are never sent, fewer raise GitLabAPIError. A body is read
+    once; GitLabClient.import_project builds a new one, with a newly opened
+    file, for every attempt and every 307/308 redirect.
+    """
+
+    def __init__(
+        self,
+        fields: list[tuple[str, str]],
+        file_field: str,
+        filename: str,
+        fh: Any,
+        size: int,
+        file_type: str = "application/gzip",
+    ) -> None:
+        boundary = secrets.token_hex(16)
+        while any(boundary in text for _, text in fields) or boundary in filename:
+            boundary = secrets.token_hex(16)
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        head = "".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            for name, value in fields
+        )
+        quoted = filename.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+        head += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
+            f'filename="{quoted}"\r\nContent-Type: {file_type}\r\n\r\n'
+        )
+        self._head = head.encode("utf-8")
+        self._tail = f"\r\n--{boundary}--\r\n".encode("ascii")
+        self._fh = fh
+        self._size = size
+        self._sent = 0  # bytes of the whole body returned so far
+
+    def __len__(self) -> int:
+        return len(self._head) + self._size + len(self._tail)
+
+    def read(self, size: int = -1) -> bytes:
+        """At most `size` bytes of the body (all that is left if size < 0); b"" at the end."""
+        if size is None or size < 0:
+            size = len(self)
+        out = bytearray()
+        while len(out) < size and self._sent < len(self):
+            want = size - len(out)
+            head_left = len(self._head) - self._sent
+            file_end = len(self._head) + self._size
+            if head_left > 0:
+                chunk = self._head[self._sent : self._sent + min(want, head_left)]
+            elif self._sent < file_end:
+                chunk = self._fh.read(min(want, file_end - self._sent))
+                if not chunk:
+                    raise GitLabAPIError(
+                        "the export archive changed size during the upload; retry the import"
+                    )
+            else:
+                start = self._sent - file_end
+                chunk = self._tail[start : start + want]
+            out += chunk
+            self._sent += len(chunk)
+        return bytes(out)
 
 
 def _error_text(resp: requests.Response) -> str:
@@ -819,8 +905,11 @@ class GitLabClient:
     def count(self, path: str, params: Optional[dict[str, Any]] = None) -> Optional[int]:
         """Return the number of items of a list endpoint, or None if it does not exist.
 
+        None (HTTP 404) means the list could not be read, never zero items.
         Uses the X-Total header when GitLab provides it; GitLab omits it for
-        very large collections, in which case every page is counted.
+        very large collections, in which case every page is counted. An
+        X-Total that is not a plain number of at most 12 ASCII digits (as
+        paginate() reads it) raises GitLabAPIError.
         """
         resp = self._request(
             "GET", path, params=dict(params or {}, per_page=1, page=1), allow_404=True
@@ -828,9 +917,12 @@ class GitLabClient:
         if resp is None:
             return None
         total = resp.headers.get("X-Total", "")
-        if total.isdigit():
-            return int(total)
-        return sum(1 for _ in self.paginate(path, params))
+        if not total:
+            return sum(1 for _ in self.paginate(path, params))
+        # isascii(): str.isdigit() also accepts e.g. '²', which int() rejects.
+        if not (total.isascii() and total.isdigit() and len(total) <= 12):
+            raise GitLabAPIError(f"GET {path}: invalid X-Total header (not a plain number)")
+        return int(total)
 
     # ------------------------------------------------------------------
     # Instance
@@ -1051,14 +1143,19 @@ class GitLabClient:
         opened: list[Any] = []
 
         def body() -> tuple[Any, dict[str, str]]:
-            fh = _CancellableReader(open(archive, "rb"))
-            opened.append(fh)
-            fields: dict[str, Any] = {ns_field: namespace, "path": path}
+            raw = open(archive, "rb")
+            opened.append(raw)
+            fields = [(ns_field, namespace), ("path", path)]
             if name is not None:
-                fields["name"] = name
-            fields["overwrite"] = "true" if overwrite else "false"
-            fields["file"] = (os.path.basename(archive), fh, "application/gzip")
-            encoder = MultipartEncoder(fields=fields)
+                fields.append(("name", name))
+            fields.append(("overwrite", "true" if overwrite else "false"))
+            encoder = _MultipartBody(
+                fields,
+                "file",
+                os.path.basename(archive),
+                _CancellableReader(raw),
+                os.fstat(raw.fileno()).st_size,
+            )
             return encoder, {"Content-Type": encoder.content_type}
 
         try:
@@ -1164,16 +1261,27 @@ def client_for(
 ) -> GitLabClient:
     """Build a GitLabClient from a GitLabServerConfig, reading its token.
 
+    A configured ca_bundle must pass config.trusted_ca_bundle_path(), and the
+    client gets its resolved path: requests reads the file again for every
+    new connection, so nobody else may be able to change it.
+
     Raises:
-        GitLabAPIError: If the token environment variable is unset or empty.
+        GitLabAPIError: If the token environment variable is unset or empty,
+                        or the ca_bundle is missing or others could change it.
     """
     token = os.environ.get(server.token_env, "")
     if not token:
         raise GitLabAPIError(f"Environment variable '{server.token_env}' is not set or empty")
+    ca_bundle = None
+    if server.ca_bundle:
+        try:
+            ca_bundle = trusted_ca_bundle_path(server.ca_bundle)
+        except ValueError as e:
+            raise GitLabAPIError(f"ca_bundle of {server.url}: {e}") from e
     return GitLabClient(
         server.url,
         token,
-        ca_bundle=server.ca_bundle,
+        ca_bundle=ca_bundle,
         timeout=timeout,
         sleep=sleep,
         allowed_redirect_hosts=server.allowed_redirect_hosts,

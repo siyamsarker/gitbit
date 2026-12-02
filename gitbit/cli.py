@@ -144,6 +144,9 @@ _LOG_FILE = _LOG_DIR / "gitbit.log"
 _LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB per file before rotation
 _LOG_BACKUP_COUNT = 5  # keep 5 rotated files → up to 30 MB total
 
+# Third-party loggers that write request URLs at DEBUG; kept at INFO (_setup_logging).
+_HTTP_LOGGERS = ("urllib3", "requests")
+
 # Process umask set by main(): new files 0600, new directories 0700.
 _PRIVATE_UMASK = 0o077
 
@@ -275,6 +278,13 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
     root.filters.clear()
     root.addHandler(console_handler)
     root.addHandler(file_handler)
+    # The HTTP libraries log every request target at DEBUG, query included. A
+    # redirect to object storage carries a presigned query (X-Amz-Signature=...)
+    # that RedactingFilter cannot recognise and that downloads the export without
+    # a token (see gitlab_api's module docstring). Only gitbit's own lines, which
+    # name origins, describe requests, whatever --verbose says.
+    for name in _HTTP_LOGGERS:
+        logging.getLogger(name).setLevel(logging.INFO)
 
 
 # ---------------------------------------------------------------------------
@@ -1244,7 +1254,7 @@ def migrate_cmd(
 
     \b
     Runs pre-flight first and stops on any error. Then, per project:
-      export -> download + integrity check -> import (overwrite=true)
+      export -> download + integrity check -> import
       -> git parity sync (repo + wiki, LFS) -> verify -> freeze check.
     The source must be frozen (no pushes or edits) while this runs.
     """
@@ -1579,9 +1589,14 @@ def _parse_since(value: str) -> datetime:
 
 
 def _read_log_lines(since_dt: datetime | None) -> list[str]:
-    """Read log lines from all log files, optionally skipping entries before since_dt."""
+    """Read log lines from all log files, optionally skipping entries before since_dt.
+
+    A line that does not start an entry (_LOG_LINE_RE) continues the entry
+    before it and is skipped with it.
+    """
     lines: list[str] = []
     for log_file in _log_files():
+        skipping = False  # a record never spans two files (rotation is per record)
         try:
             with log_file.open(encoding="utf-8", errors="replace") as fh:
                 for raw in fh:
@@ -1593,14 +1608,30 @@ def _read_log_lines(since_dt: datetime | None) -> list[str]:
                         if match:
                             try:
                                 ts = datetime.strptime(match.group("ts"), "%Y-%m-%dT%H:%M:%S")
-                                if ts < since_dt:
-                                    continue
+                                skipping = ts < since_dt
                             except ValueError:
-                                pass
+                                skipping = False
+                        if skipping:
+                            continue
                     lines.append(line)
         except OSError:
             pass
     return lines
+
+
+def _log_entries(lines: list[str]) -> list[list[str]]:
+    """Group log lines into entries: a line in the entry format (_LOG_LINE_RE)
+    starts one, and every other line continues the entry before it. The log
+    writes an entry's further lines indented (redact.one_entry), so text from a
+    server cannot pass for an entry of its own. Lines before the first entry
+    belong to none and are left out."""
+    entries: list[list[str]] = []
+    for line in lines:
+        if _LOG_LINE_RE.match(line):
+            entries.append([line])
+        elif entries:
+            entries[-1].append(line)
+    return entries
 
 
 def _matches_filters(
@@ -1733,19 +1764,25 @@ def logs_cmd(
     def passes(line: str) -> bool:
         return _matches_filters(line, min_level_int, cmd_filter, repo_filter)
 
+    # Filters apply to an entry's first line; its other lines go with it.
+    filtered = [entry for entry in _log_entries(_read_log_lines(since_dt)) if passes(entry[0])]
+
     if follow:
-        for line in _read_log_lines(since_dt):
-            if passes(line):
+        for entry in filtered:
+            for line in entry:
                 _echo(line)
         # Tail the live log file for new entries.
         try:
             with _LOG_FILE.open(encoding="utf-8", errors="replace") as fh:
                 fh.seek(0, 2)  # jump to end of file
+                showing = False  # whether the current entry passed the filters
                 while True:
                     raw = fh.readline()
                     if raw:
                         line = raw.rstrip("\n")
-                        if passes(line):
+                        if _LOG_LINE_RE.match(line):
+                            showing = passes(line)
+                        if line and showing:
                             _echo(line)
                             sys.stdout.flush()
                     else:
@@ -1754,8 +1791,6 @@ def logs_cmd(
             pass
         return
 
-    filtered = [ln for ln in _read_log_lines(since_dt) if passes(ln)]
-
     if tail > 0:
         filtered = filtered[-tail:]
 
@@ -1763,5 +1798,6 @@ def logs_cmd(
         _echo("No log entries match the given filters.")
         return
 
-    for line in filtered:
-        _echo(line)
+    for entry in filtered:
+        for line in entry:
+            _echo(line)

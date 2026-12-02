@@ -21,6 +21,7 @@ stage boundary, so a failed or interrupted run leaves an exact record:
     "dest_name": "App",                  # the name it must keep (null: gitbit created it)
     "imported": {"4711": "2026-11-25T10:20:01.000Z"},   # project id -> created_at
     "uploads": [4711],                   # uploads whose import is not confirmed ended
+    "dest_refs": {"repo": {...}, "wiki": {...}},   # the destination right after the import
     "updated_at": "2026-11-25T10:31:09"
   }
 
@@ -37,6 +38,16 @@ waits for each of them (an overwrite import runs in a new project at a
 temporary path, so the target path does not show it yet) and never uploads
 again while one may still be running; a failed one is deleted if it is
 provably gitbit's own (migrate._discard_failed_upload).
+
+`dest_refs` holds the destination's refs that the git parity step can change
+(outside exclude_refs), listed right after gitbit's import finished, for the
+repository ("repo") and the wiki ("wiki") the parity step pushes. A rerun
+that resumes at the parity step pushes without the deletion guard only while
+every destination ref still holds a value gitbit wrote (migrate.
+_check_destination_unchanged). None: not recorded (an upload is pending, the
+import was finished by a later run's wait, listing the destination right after
+the import failed, or the journal is older than
+this field); the parity push then keeps the deletion guard.
 
 A journal is only used for the migration it was written for: its source and
 target paths and both server URLs must match the configuration (mismatch()),
@@ -87,6 +98,7 @@ class Journal:
     dest_name: Optional[str] = None
     imported: dict[str, Optional[str]] = field(default_factory=dict)
     uploads: list[int] = field(default_factory=list)
+    dest_refs: Optional[dict[str, dict[str, str]]] = None
     source_url: str = ""
     dest_url: str = ""
     updated_at: str = ""
@@ -106,6 +118,7 @@ class Journal:
         self.snapshot = None
         self.archive = self.archive_sha256 = None
         self.archive_time = None
+        self.dest_refs = None
 
     def record_import(self, project: dict[str, Any]) -> None:
         """Remember a destination project gitbit's import created (ID, created_at)."""
@@ -166,11 +179,23 @@ def load_journal(work_dir: str, name: str) -> Optional[Journal]:
             isinstance(u, int) and not isinstance(u, bool) for u in journal.uploads
         ):
             raise ValueError("unexpected format")
+        if journal.dest_refs is not None and not _valid_dest_refs(journal.dest_refs):
+            raise ValueError("unexpected format")
         journal.name = name  # the file's name, never the content's
         return journal
     except (OSError, ValueError, TypeError) as e:
         logger.warning("Ignoring unreadable migration journal %s (%s)", path, e)
         return None
+
+
+def _valid_dest_refs(value: object) -> bool:
+    """True for {kind: {ref: sha}}, every key and value a string."""
+    return isinstance(value, dict) and all(
+        isinstance(kind, str)
+        and isinstance(refs, dict)
+        and all(isinstance(r, str) and isinstance(s, str) for r, s in refs.items())
+        for kind, refs in value.items()
+    )
 
 
 def save_journal(journal_dir: str, journal: Journal) -> None:

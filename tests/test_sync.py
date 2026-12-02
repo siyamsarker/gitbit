@@ -334,6 +334,63 @@ class TestExportRepo:
         assert "push failed" in result.message
 
 
+def _guard_error() -> Exception:
+    """The DeletionGuardError git_ops raises, with its real message."""
+    from gitbit import git_ops
+
+    try:
+        git_ops._refuse_deletions(
+            [f"refs/heads/b{i}" for i in range(10)], 10, action="push to x", side="the", why=""
+        )
+    except Exception as e:  # noqa: BLE001 - returned for the test to raise
+        return e
+    raise AssertionError("the guard did not refuse")
+
+
+class TestDeletionGuardResult:
+    """Review (SEC1 round 1): migrate must tell a deletion-guard refusal from other
+    failures to give its own advice; the mirroring commands keep git_ops's."""
+
+    def test_fetch_and_push_refusals_are_marked(self, mocker, tmp_path: Path) -> None:
+        (tmp_path / "TestRepo").mkdir()
+        mocker.patch("gitbit.sync.git_ops.fetch_mirror", side_effect=_guard_error())
+        result = import_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False)
+        assert not result.success and result.deletion_guard
+        assert result.message.endswith("re-run with --allow-deletions")
+        mocker.patch("gitbit.sync.git_ops.push_mirror", side_effect=_guard_error())
+        result = export_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False)
+        assert not result.success and result.deletion_guard
+        assert result.message.endswith("re-run with --allow-deletions")
+
+    @pytest.mark.parametrize("step", ["fetch_mirror", "push_mirror"])
+    def test_log_line_without_the_advice_for_migrate(
+        self, mocker, tmp_path: Path, caplog, step: str
+    ) -> None:
+        """Review (SEC1 round 2): migrate's parity sync logged git_ops's
+        're-run with --allow-deletions' (an option migrate does not have) before
+        its own --force-overwrite advice."""
+        (tmp_path / "TestRepo").mkdir()
+        mocker.patch("gitbit.sync.git_ops.fetch_mirror")
+        mocker.patch("gitbit.sync.git_ops.check_lfsconfig")
+        mocker.patch(f"gitbit.sync.git_ops.{step}", side_effect=_guard_error())
+        result = sync_repo(
+            _make_repo(), str(tmp_path), timeout=60, dry_run=False, guard_advice=False
+        )
+        assert result.deletion_guard
+        assert result.message.endswith("re-run with --allow-deletions")  # migrate strips it
+        assert "refusing to push to x" in caplog.text
+        assert "--allow-deletions" not in caplog.text
+        caplog.clear()
+        sync_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False)
+        assert "re-run with --allow-deletions" in caplog.text  # the mirroring commands
+
+    def test_other_failures_are_not_marked(self, mocker, tmp_path: Path) -> None:
+        (tmp_path / "TestRepo").mkdir()
+        mocker.patch("gitbit.sync.git_ops.push_mirror", side_effect=GitOperationError("p"))
+        result = export_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False)
+        assert not result.success and not result.deletion_guard
+
+
 class TestStageNamesInTheLog:
     """Lab: a migration's parity push failure was logged as 'Export failed:'."""
 
