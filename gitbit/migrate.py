@@ -1257,13 +1257,14 @@ def _destination_refs(
     a repository that does not exist (RemoteNotFoundError, or GitLab's ambiguous
     not-found answer: git_ops.is_gitlab_not_found) has none.
 
-    strict: for the decisions that a destination may be replaced (dest_is_empty,
-    check_before_reimport). GitLab gives its ambiguous answer ("could not be
-    found or you don't have permission") also for a repository the token
-    cannot read, so it means "none" only when the destination API confirms it:
-    a wiki without pages (wiki_confirmed_empty), a repository without commits
-    (_repo_confirmed_empty). The parity and record paths keep the permissive
-    reading: the parity push itself would fail on a repository it cannot write.
+    strict: for the decisions that destination refs may be replaced or pruned
+    (dest_is_empty, check_before_reimport, _check_destination_unchanged).
+    GitLab gives its ambiguous answer ("could not be found or you don't have
+    permission") also for a repository the token cannot read, and a proxy or
+    a passing server error can give it too, so it means "none" only when the
+    destination API confirms it (_confirmed_none). The record path
+    (_record_destination, right after gitbit's import) keeps the permissive
+    reading: a wiki the import made none of has no refs to keep.
 
     Raises:
         _Unconfirmed: strict, and the API does not confirm the ambiguous answer.
@@ -1429,7 +1430,11 @@ def _check_destination_unchanged(
     destination listing that failed right after the import), with a warning.
 
     Raises:
-        _DestinationChanged: A ref was added or moved on the destination.
+        _DestinationChanged: A ref was added or moved on the destination, or a side
+                             cannot be read for sure (_destination_refs, strict:
+                             GitLab's ambiguous not-found answer, also a proxy's or
+                             a passing server error's, which the API does not
+                             confirm; the push could work a moment later).
     """
     if journal.dest_refs is None:
         logger.warning(
@@ -1440,15 +1445,25 @@ def _check_destination_unchanged(
         )
         return False
     kinds = [kind for kind, _ in _pushed(snap)]
-    changed, _ = _destination_changes(ctx, project, journal, kinds, [asdict(snap)], deletions=False)
+    force = force_overwrite_command(ctx, project.source_path)
+    try:
+        changed, _ = _destination_changes(
+            ctx, project, journal, kinds, [asdict(snap)], deletions=False, strict=True
+        )
+    except _Unconfirmed as e:
+        raise _DestinationChanged(
+            f"{e}. Resuming the git parity step could delete or reset refs changed there "
+            "since gitbit's import, so gitbit stops. Check the destination project. To "
+            "replace it with the source project anyway (this discards whatever is there; it "
+            f"exports and imports again): {force}"
+        ) from e
     if changed:
         raise _DestinationChanged(
             f"'{project.target_path}' changed on the destination since gitbit's import: "
             f"{len(changed)} ref(s) added or moved there ({_shown(changed)}). Resuming "
             "the git parity step would delete or reset them, so gitbit stops. Find out who "
             "changed the project. To replace it with the source project anyway (this "
-            "discards those changes; it exports and imports again): "
-            f"{force_overwrite_command(ctx, project.source_path)}"
+            f"discards those changes; it exports and imports again): {force}"
         )
     return True
 

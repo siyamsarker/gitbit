@@ -3485,6 +3485,41 @@ class TestResumeKeepsDestinationChanges(_DestinationRecord):
         assert not result.success and world.sync.call_count == 0
         assert "wiki refs/heads/main" in result.message
 
+    @pytest.mark.parametrize("confirmed", [True, False])
+    def test_ambiguous_destination_wiki_needs_the_api_before_the_resume(
+        self, world: World, mocker: Any, confirmed: bool
+    ) -> None:
+        """Review (SEC2 round 2): GitLab's ambiguous not-found (also a proxy's or a
+        passing server error's answer) made the destination wiki look empty, and
+        the resumed push, which may work a moment later, forced and pruned wiki
+        refs changed on the destination."""
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._fail_once("parity", mocker)
+        _ambiguous_wiki(mocker, while_=lambda: world.sync.call_count == 0)
+        dest = world.dst._find("g/app")
+        assert dest is not None
+        if not confirmed:
+            world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+            del world.dst.data[dest["id"]]["wikis"]  # the API answers 404 too
+        result = world.run()
+        if confirmed:  # the API says the wiki has no pages: nothing to keep there
+            assert result.success, result.message
+            assert self._allow_deletions() == [True, True]  # repository and wiki
+        else:
+            assert not result.success and world.sync.call_count == 0
+            assert result.message == (
+                "GitLab answered 'not found' for the destination wiki of 'g/app', and its "
+                "API does not confirm that it has none (the token may lack access, or a "
+                "proxy answered), so gitbit cannot tell what is there. Resuming the git "
+                "parity step could delete or reset refs changed there since gitbit's "
+                "import, so gitbit stops. Check the destination project. To replace it "
+                "with the source project anyway (this discards whatever is there; it "
+                "exports and imports again): gitbit migrate -c migrate.json --only g/app "
+                "--force-overwrite"
+            )
+
     def test_empty_source_lists_no_destination_repository(self, world: World, mocker: Any) -> None:
         """GitLab creates no repository when it imports a project without commits."""
         world.src_refs = {}
