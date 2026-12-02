@@ -1298,16 +1298,25 @@ def _destination_refs(
 
 
 def _confirmed_none(ctx: MigrationContext, project: MigrationProject, kind: str) -> bool:
-    """True if the destination API confirms that the project's wiki has no pages
-    ('wiki') or its repository holds nothing ('repo'): no branches (empty_repo,
-    _repo_confirmed_empty) and, since a repository with tags only has no
-    branches either, a repository_size of 0 in the project statistics
-    (_statistic_is_zero)."""
+    """True if the destination API confirms that the project's wiki ('wiki') or
+    repository ('repo') holds nothing.
+
+    Wiki: GET /projects/:id/wikis lists no pages; or it answers 404 because the
+    wiki feature is disabled and the project statistics give a wiki_size of 0.
+    Repository: no branches (empty_repo, _repo_confirmed_empty) and, since a
+    repository with tags only has no branches either, a repository_size of 0.
+    The statistics are read with _statistic_is_zero."""
     dest = ctx.dst.project(project.target_path, statistics=True)
     if dest is None:
         return False
     if kind == "wiki":
-        return wiki_confirmed_empty(ctx.dst, dest)
+        pages = ctx.dst.get_or_none(f"/projects/{dest['id']}/wikis")
+        if pages is not None:
+            return isinstance(pages, list) and not pages
+        # GET /wikis answers 404 when the wiki feature is disabled, which keeps an
+        # existing wiki repository; so the statistics must show no wiki data too
+        # (wiki_confirmed_empty, for the source, accepts the disabled feature).
+        return _wiki_disabled(dest) and _statistic_is_zero(dest, "wiki_size")
     return _repo_confirmed_empty(dest) and _statistic_is_zero(dest, "repository_size")
 
 
@@ -1709,9 +1718,14 @@ def wiki_confirmed_empty(client: GitLabClient, project: dict[str, Any]) -> bool:
     """
     pages = client.get_or_none(f"/projects/{project['id']}/wikis")
     if pages is None:
-        disabled = project.get("wiki_access_level") == "disabled"
-        return project.get("wiki_enabled") is False or disabled
+        return _wiki_disabled(project)
     return isinstance(pages, list) and not pages
+
+
+def _wiki_disabled(project: dict[str, Any]) -> bool:
+    """True if the project says its wiki feature is disabled."""
+    disabled = project.get("wiki_access_level") == "disabled"
+    return project.get("wiki_enabled") is False or disabled
 
 
 def _repo_confirmed_empty(project: dict[str, Any]) -> bool:

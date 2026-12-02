@@ -1755,13 +1755,20 @@ class TestDestIsEmptyChecksTheWiki:
         assert result.success, result.message
         assert world.dst.imports[0]["overwrite"] is True
 
+    DISABLED = {"wiki_access_level": "disabled"}
+
     @pytest.mark.parametrize(
-        "wikis, attrs, empty",
+        "wikis, attrs, wiki_size, empty",
         [
-            ([], {}, True),  # the API lists no pages
-            (None, {"wiki_access_level": "disabled"}, True),  # 404, wiki disabled
-            (None, {}, False),  # 404 for an enabled wiki: cannot tell
-            ([{"slug": "home"}], {}, False),  # the API lists pages git could not read
+            ([], {}, None, True),  # the API lists no pages
+            ([{"slug": "home"}], {}, 0, False),  # the API lists pages git could not read
+            (None, {}, 0, False),  # 404 for an enabled wiki: cannot tell
+            # 404 because the wiki feature is disabled, which keeps an existing wiki
+            # repository: only the statistics can show there is none.
+            (None, DISABLED, 0, True),
+            (None, DISABLED, 4096, False),
+            (None, DISABLED, None, False),  # no statistics (non-administrator token)
+            (None, DISABLED, "0", False),  # not a number
         ],
     )
     def test_gitlabs_ambiguous_answer_needs_the_api(
@@ -1771,21 +1778,31 @@ class TestDestIsEmptyChecksTheWiki:
         caplog: pytest.LogCaptureFixture,
         wikis: Any,
         attrs: dict,
+        wiki_size: Any,
         empty: bool,
     ) -> None:
-        """Security review (SEC2 round 1): GitLab's 'could not be found or you don't
-        have permission' answer also comes for a wiki the token cannot read, so it
-        alone is no proof of an empty wiki (only RemoteNotFoundError is)."""
+        """Security review (SEC2 rounds 1 and 2): GitLab's 'could not be found or you
+        don't have permission' answer also comes for a wiki the token cannot read,
+        so it alone is no proof of an empty wiki (only RemoteNotFoundError is)."""
         existing = self._precreated(world)
         existing.update(attrs)
         if wikis is not None:
             world.dst.set(existing, "wikis", wikis)
+        if wiki_size is not None:
+            existing["statistics"]["wiki_size"] = wiki_size
         _ambiguous_wiki(mocker)
         with caplog.at_level(logging.WARNING):
             assert migrate.dest_is_empty(world.ctx, world.project, existing) is empty
         if not empty:
             assert "cannot read the wiki of destination project g/app" in caplog.text
             assert "its API does not confirm that it has none" in caplog.text
+        if attrs and not empty:  # why the statistics did not confirm it
+            reason = (
+                f"wiki_size is {wiki_size} bytes"
+                if isinstance(wiki_size, int)
+                else "no valid wiki_size in its statistics"
+            )
+            assert f"destination project g/app: {reason}" in caplog.text
 
     def test_wiki_page_added_during_the_export_stops_the_upload(self, world: World) -> None:
         self._precreated(world)
