@@ -69,8 +69,13 @@ class World:
         self.dst.namespaces.add("g")
         # The exported archive carries the source project's name (project.json).
         self.dst.archive_project_name = "App"
-        # Import copies the source project data, like a real GitLab import.
+        # Import copies the source project data, like a real GitLab import. An
+        # overwrite imports into a temporary project, so the refs at the target
+        # path change only when it finishes and is swapped in (a failed one
+        # leaves the existing project as it was).
         original_import = self.dst.import_project
+        original_finish = self.dst.finish_import
+        pending_refs: dict[int, dict[str, str]] = {}
 
         def import_and_copy(archive: str, **kw: Any) -> dict:
             created = original_import(archive, **kw)
@@ -78,10 +83,18 @@ class World:
                 {k: self.sp[k] for k in ("description", "default_branch")}
             )
             self.dst.data[created["id"]] = copy.deepcopy(self.src.data[self.sp["id"]])
-            self.dst_refs.update(self.src_refs)
+            if kw.get("overwrite"):
+                pending_refs[created["id"]] = dict(self.src_refs)
+            else:
+                self.dst_refs.update(self.src_refs)
             return created
 
+        def finish_and_copy(project_id: int) -> None:
+            original_finish(project_id)
+            self.dst_refs.update(pending_refs.pop(project_id, {}))
+
         self.dst.import_project = import_and_copy  # type: ignore[method-assign]
+        self.dst.finish_import = finish_and_copy  # type: ignore[method-assign]
 
         self.src_refs = dict(REFS)
         self.dst_refs: dict[str, str] = {}
@@ -1587,7 +1600,10 @@ class TestOverwriteGuardBoundToTheUpload:
         self._during_download(world, lambda: world.dst.set(empty, "issues", [{}]))
         result = world.run()
         assert not result.success and world.dst.imports == []
-        assert "it now holds data (commits, wiki pages, issues or merge requests)" in result.message
+        assert (
+            "it now holds data (branches, tags, wiki pages, issues or merge requests)"
+            in result.message
+        )
         assert empty["id"] in world.dst.projects
 
     def test_unchanged_targets_are_overwritten(self, world: World) -> None:
@@ -1782,7 +1798,7 @@ class TestDestIsEmptyChecksTheWiki:
         world.src.download_export = download  # type: ignore[method-assign]
         result = world.run()
         assert not result.success and world.dst.imports == []
-        assert "it now holds data (commits, wiki pages, issues or merge requests)" in (
+        assert "it now holds data (branches, tags, wiki pages, issues or merge requests)" in (
             result.message
         )
 
@@ -1806,6 +1822,32 @@ class TestDestIsEmptyChecksTheWiki:
         existing["empty_repo"] = True
         migrate.resolve(world.ctx, world.project)
         assert urls.count(self.WIKI) == 1
+        assert urls.count(f"{DST_URL}/g/app.git") == 1  # and the repository, once
+
+    def test_tags_only_project_is_data(self, world: World) -> None:
+        """Review (SEC2 round 2): GitLab's empty_repo means 'no branches', so a
+        project with tags only counted as empty and was overwritten."""
+        self._precreated(world)
+        world.dst_refs = {"refs/tags/keep-me": "e" * 40}
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "already contains data that gitbit did not import" in result.message
+
+    def test_unreadable_repository_is_data(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        existing = self._precreated(world)
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == f"{DST_URL}/g/app.git":
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with caplog.at_level(logging.WARNING):
+            assert migrate.dest_is_empty(world.ctx, world.project, existing) is False
+        assert "cannot read the repository of destination project g/app" in caplog.text
 
 
 class TestDownloadRetry:
@@ -3937,16 +3979,33 @@ class TestReimportKeepsDestinationChanges(_DestinationRecord):
         assert result.success, result.message
         assert world.dst.calls == ["import", "import"]
 
-    @pytest.mark.parametrize("confirmed", [True, False])
+    @pytest.mark.parametrize(
+        "empty_repo, repository_size, confirmed",
+        [
+            (True, 0, True),
+            (True, 5000, False),  # no branch, but tags (empty_repo means no branches)
+            (True, None, False),  # no statistics (they need an administrator's token)
+            (False, 0, False),
+        ],
+    )
     def test_ambiguous_destination_repository_needs_the_api(
-        self, world: World, mocker: Any, confirmed: bool
+        self,
+        world: World,
+        mocker: Any,
+        empty_repo: bool,
+        repository_size: Any,
+        confirmed: bool,
     ) -> None:
         """An empty source has no recorded repository refs; GitLab's ambiguous answer
         for the destination repository counts as 'none' only when the API says the
-        repository has no commits."""
+        repository has no branches (empty_repo) and holds nothing at all (its size
+        in the project statistics is 0)."""
         self._empty_source()
         self._fail_once("verify", mocker)
-        self._dest()["empty_repo"] = confirmed
+        self._dest()["empty_repo"] = empty_repo
+        stats = self._dest()["statistics"]
+        if repository_size is not None:
+            stats["repository_size"] = repository_size
         listed = migrate._ls.side_effect
 
         def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
@@ -4015,6 +4074,47 @@ class TestReimportKeepsDestinationChanges(_DestinationRecord):
         found = self.world.dst._find("g/app")
         assert found is not None
         return found
+
+    def test_tag_pushed_to_an_empty_import_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC2 round 2): GitLab's empty_repo means 'no branches', so a tag
+        pushed to gitbit's import of an empty source left it looking empty, and the
+        check was skipped (before 2b11cda) or the project overwritten as empty."""
+        self._empty_source()
+        self._fail_once("verify", mocker)
+        self._dest()["empty_repo"] = True  # GitLab created no repository
+        world.dst_refs["refs/tags/keep-me"] = "e" * 40  # pushed; still no branch
+        world.src_refs = {"refs/heads/main": "a" * 40}  # the source got its first commit
+        world.archive.repo_refs = dict(world.src_refs)
+        world.sp.update(empty_repo=False, default_branch="main")
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and "(refs/tags/keep-me)" in result.message
+        assert self._exports() == exports and world.dst.calls == ["import"]
+        assert world.dst_refs["refs/tags/keep-me"] == "e" * 40
+
+    def test_deleted_tag_on_an_import_that_looks_empty_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Only check_before_reimport sees this: a source with a tag and no branch,
+        imported; the tag deleted on the destination leaves it with no refs at all
+        (dest_is_empty), yet differing from what gitbit's import left there."""
+        self._empty_source()
+        world.src_refs = {"refs/tags/v1": "b" * 40}
+        world.archive.repo_refs = dict(world.src_refs)
+        world.dst_repo_missing = False
+        self._fail_once("verify", mocker)
+        assert self._data()["dest_refs"] == {"repo": {"refs/tags/v1": "b" * 40}}
+        self._dest()["empty_repo"] = True  # a tag but no branch
+        del world.dst_refs["refs/tags/v1"]  # deleted on the destination
+        world.src_refs["refs/heads/main"] = "a" * 40  # the source got its first commit
+        world.archive.repo_refs = dict(world.src_refs)
+        world.sp.update(empty_repo=False, default_branch="main")
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and "(refs/tags/v1 (deleted))" in result.message
+        assert self._exports() == exports and world.dst.calls == ["import"]
 
     def test_wiki_edited_on_an_otherwise_empty_destination_stops_the_reimport(
         self, world: World, mocker: Any

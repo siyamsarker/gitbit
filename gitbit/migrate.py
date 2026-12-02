@@ -9,9 +9,9 @@ failure (the failure is recorded; nothing is assumed to have worked):
   2. Snapshot  — every source ref (repo and wiki) and the newest project event
                  (every push, comment, issue/MR action creates an event).
   3. Guard     — an existing destination project is only overwritten when it
-                 is empty (no commits, wiki pages, issues or merge
-                 requests; e.g. created by the user beforehand with the
-                 same name and path), when
+                 is empty (no refs in its repository or wiki, no issues
+                 or merge requests; e.g. created by the user beforehand
+                 with the same name and path), when
                  the project's journal shows it is gitbit's own unfinished
                  import, or with --force-overwrite.
   4. Export    — schedule, wait, stream the archive to disk (kept as a
@@ -320,19 +320,22 @@ def _token_vars(ctx: MigrationContext) -> tuple[str, str]:
 
 
 def dest_is_empty(ctx: MigrationContext, target: MigrationProject, project: dict[str, Any]) -> bool:
-    """True if a destination project provably has no commits, wiki pages, issues or
-    merge requests. `project` is the destination project at target.target_path.
+    """True if a destination project provably holds nothing: no refs in its
+    repository or wiki (branches, tags or other refs outside exclude_refs), no
+    issues and no merge requests. `project` is the destination project at
+    target.target_path.
 
     It decides whether the project may be overwritten without --force-overwrite,
     so it fails closed: a list that cannot be read (count() None: HTTP 404)
-    is not an empty list, and the project then counts as holding data. The
-    wiki is read last, with git ls-remote as the parity step reads it
-    (_destination_refs, strict: a wiki repository GitLab has not created has no
-    refs, but GitLab's ambiguous not-found answer counts only when the API
-    confirms it), so it costs one request (two for that answer), and only for
-    a project the API calls empty. Any
-    ref there is data, whatever the project's 'wiki' setting: an import
-    replaces the wiki too. A wiki that cannot be read counts as holding data.
+    is not an empty list, and the project then counts as holding data.
+    GitLab's empty_repo only means "no branches", so the repository and then
+    the wiki are listed with git ls-remote as the parity step lists them
+    (_destination_refs, strict: a repository GitLab has not created has no
+    refs, but its ambiguous not-found answer counts only when the API confirms
+    it), and only for a project the API already calls empty: two requests
+    (more after that answer). Any ref is data, whatever the project's 'wiki'
+    setting: an import replaces the wiki too. A side that cannot be read
+    counts as holding data.
     """
     if not project.get("empty_repo"):
         return False
@@ -350,19 +353,23 @@ def dest_is_empty(ctx: MigrationContext, target: MigrationProject, project: dict
             return False
         if count:
             return False
-    try:
-        wiki = _destination_refs(ctx, target, "wiki", strict=True)
-    except OperationCancelled:
-        raise
-    except GitMirrorError as e:
-        logger.warning(
-            "gitbit cannot read the wiki of destination project %s (%s), so it cannot tell "
-            "whether the project is empty; it counts as holding data",
-            where,
-            _server_text(e),
-        )
-        return False
-    return not wiki
+    for kind in ("repo", "wiki"):
+        try:
+            refs = _destination_refs(ctx, target, kind, strict=True)
+        except OperationCancelled:
+            raise
+        except GitMirrorError as e:
+            logger.warning(
+                "gitbit cannot read the %s of destination project %s (%s), so it cannot "
+                "tell whether the project is empty; it counts as holding data",
+                "wiki" if kind == "wiki" else "repository",
+                where,
+                _server_text(e),
+            )
+            return False
+        if refs:
+            return False
+    return True
 
 
 def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
@@ -721,7 +728,7 @@ def _check_target_unchanged(
     elif str(now.get("id")) != str(approved.get("id")):
         change = f"it is now project ID {now.get('id')}, not {approved.get('id')}"
     elif plan.dest_is_empty and not dest_is_empty(ctx, project, now):
-        change = "it now holds data (commits, wiki pages, issues or merge requests)"
+        change = "it now holds data (branches, tags, wiki pages, issues or merge requests)"
     else:
         return
     raise MigrationError(
@@ -1291,13 +1298,33 @@ def _destination_refs(
 
 def _confirmed_none(ctx: MigrationContext, project: MigrationProject, kind: str) -> bool:
     """True if the destination API confirms that the project's wiki has no pages
-    ('wiki') or its repository no commits ('repo')."""
-    dest = ctx.dst.project(project.target_path)
+    ('wiki') or its repository holds nothing ('repo'): no branches (empty_repo,
+    _repo_confirmed_empty) and, since a repository with tags only has no
+    branches either, a repository_size of 0 in the project statistics
+    (_statistic_is_zero)."""
+    dest = ctx.dst.project(project.target_path, statistics=True)
     if dest is None:
         return False
     if kind == "wiki":
         return wiki_confirmed_empty(ctx.dst, dest)
-    return _repo_confirmed_empty(dest)
+    return _repo_confirmed_empty(dest) and _statistic_is_zero(dest, "repository_size")
+
+
+def _statistic_is_zero(dest: dict[str, Any], key: str) -> bool:
+    """True if the destination project's statistics give `key` as 0 bytes. Missing
+    statistics (they need an administrator's token), an invalid value
+    (statistics_size) or a size above 0 do not confirm anything; logged.
+    GitLab updates statistics asynchronously, so a just-changed project can
+    still show its old size."""
+    size = statistics_size(dest, (key,))
+    if size == 0:
+        return True
+    logger.warning(
+        "destination project %s: %s, so its API does not confirm that it is empty",
+        _server_text(dest.get("path_with_namespace", dest.get("id"))),
+        f"{key} is {size} bytes" if size is not None else f"no valid {key} in its statistics",
+    )
+    return False
 
 
 def _record_destination(
