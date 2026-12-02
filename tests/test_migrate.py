@@ -3403,8 +3403,9 @@ class TestResumeKeepsDestinationChanges:
             "git parity sync of g__app stopped by the deletion guard: "
             + refusal.removesuffix("; if these changes are intended, re-run with --allow-deletions")
             + ". The journal has no record of the destination's refs right after gitbit's "
-            "import (it was written by gitbit 0.6.0 or older, or only a later run saw that "
-            "import finish), so gitbit cannot tell whether they were changed on the "
+            "import (for example, gitbit 0.6.0 or older wrote it, only a later run saw that "
+            "import finish, or the destination could not be listed right after it), so "
+            "gitbit cannot tell whether they were changed on the "
             "destination since then, and the decision is yours. To replace the destination "
             "with the source project (this discards any such changes; it exports and imports "
             "again): gitbit migrate -c migrate.json --only g/app --force-overwrite"

@@ -1267,8 +1267,8 @@ def _check_destination_unchanged(
     again, which loses nothing.
 
     Returns False (keep the deletion guard) for a journal without recorded
-    refs (older than this check, or an import finished by a later run's
-    wait), with a warning.
+    refs (older than this check, an import finished by a later run's wait, or a
+    destination listing that failed right after the import), with a warning.
 
     Raises:
         _DestinationChanged: A ref was added or moved on the destination.
@@ -1392,8 +1392,9 @@ def parity_sync(
                 raise _GuardRefused(
                     f"git parity sync of {label} stopped by the deletion guard: {reason}. "
                     "The journal has no record of the destination's refs right after "
-                    "gitbit's import (it was written by gitbit 0.6.0 or older, or only a "
-                    "later run saw that import finish), so gitbit cannot tell whether they "
+                    "gitbit's import (for example, gitbit 0.6.0 or older wrote it, only a "
+                    "later run saw that import finish, or the destination could not be "
+                    "listed right after it), so gitbit cannot tell whether they "
                     "were changed on the destination since then, and the decision is yours. "
                     "To replace the destination with the source project (this discards any "
                     "such changes; it exports and imports again): "

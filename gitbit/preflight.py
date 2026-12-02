@@ -589,8 +589,8 @@ def _existing_data_finding(
     Fine (info) when the project's journal shows it is gitbit's own,
     unfinished import: migrate resumes it, and stops before the parity push if
     the destination's refs changed since the import. A warning when the import
-    finished but the journal has no record of the destination's refs (gitbit
-    0.6.0 or older): that push keeps the deletion guard, which still lets a few
+    finished but the journal has no record of the destination's refs (for example
+    a journal of gitbit 0.6.0 or older): that push keeps the deletion guard, which still lets a few
     deletions through; unless the source changed since the import (migrate
     then exports and imports again, info). Otherwise an error naming the exact
     command that replaces the destination's data (migrate.force_overwrite_command,

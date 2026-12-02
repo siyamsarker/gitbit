@@ -45,7 +45,8 @@ repository ("repo") and the wiki ("wiki") the parity step pushes. A rerun
 that resumes at the parity step pushes without the deletion guard only while
 every destination ref still holds a value gitbit wrote (migrate.
 _check_destination_unchanged). None: not recorded (an upload is pending, the
-import was finished by a later run's wait, or the journal is older than
+import was finished by a later run's wait, listing the destination right after
+the import failed, or the journal is older than
 this field); the parity push then keeps the deletion guard.
 
 A journal is only used for the migration it was written for: its source and
