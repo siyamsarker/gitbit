@@ -321,3 +321,115 @@ class TestBundleHeader:
         bundle_path, sha = bundle
         info = check_archive(str(_archive_with(tmp_path, bundle_path.read_bytes())))
         assert info.repo_refs == {"refs/heads/main": sha, "refs/tags/v1": sha}
+
+
+def _block(name: str, kind: bytes, size: int) -> bytes:
+    """One header block declaring `size` bytes of data of type `kind` (GNU format:
+    a size of 8 GiB or more is written in base-256)."""
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.size = size
+    return info.tobuf(format=tarfile.GNU_FORMAT)
+
+
+def _padded(data: bytes) -> bytes:
+    return data + b"\0" * (-len(data) % 512)
+
+
+def _pax(record: bytes, kind: bytes = tarfile.XHDTYPE) -> bytes:
+    return _block("pax", kind, len(record)) + _padded(record)
+
+
+def _record(keyword: str, value: str) -> bytes:
+    """One pax record: '<length> <keyword>=<value>\\n', the length counting itself."""
+    body = f" {keyword}={value}\n".encode()
+    length = len(body) + 1
+    while len(str(length)) + len(body) != length:
+        length += 1
+    return str(length).encode() + body
+
+
+_VERSION_MEMBER = _block("VERSION", tarfile.REGTYPE, 5) + _padded(b"0.2.4")
+
+
+def _write(tmp_path: Path, *parts: bytes) -> str:
+    """A gzip'd tar of `parts` then VERSION; the end blocks only when complete."""
+    path = tmp_path / "e.tar.gz"
+    path.write_bytes(gzip.compress(b"".join(parts) + _VERSION_MEMBER + b"\0" * 1024))
+    return str(path)
+
+
+class TestTarMetadataHeaders:
+    """Security audit (SEC1): tarfile reads a GNU long-name or long-link member
+    and a pax header whole into memory, whatever size its header declares, and
+    an old GNU sparse member's map without limit; chained metadata headers
+    recurse. A small gzip'd archive could make check_archive allocate gigabytes
+    or crash with RecursionError. Such headers are refused before tarfile
+    buffers them. The fixtures here are small: a refused header is never read."""
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+            tarfile.XHDTYPE,
+            tarfile.XGLTYPE,
+            tarfile.SOLARIS_XHDTYPE,
+        ],
+    )
+    def test_oversized_metadata_member_refused(self, tmp_path: Path, kind: bytes) -> None:
+        # 1 MiB of zeros gzips to about 1 KiB; the limit is 64 KiB.
+        path = _write(tmp_path, _block("meta", kind, 2**20) + b"\0" * 2**20)
+        with pytest.raises(MigrationError, match="tar metadata header of 1048576 bytes"):
+            check_archive(path)
+
+    def test_huge_declared_size_is_refused_before_it_is_read(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, _block("meta", tarfile.GNUTYPE_LONGNAME, 2**40))
+        with pytest.raises(MigrationError, match=f"tar metadata header of {2**40} bytes"):
+            check_archive(path)
+
+    def test_metadata_within_the_limit_is_read(self, tmp_path: Path) -> None:
+        long_name = ("d/" * 200 + "file").encode()
+        path = _write(
+            tmp_path,
+            _pax(_record("comment", "x" * 1000))
+            + _pax(_record("comment", "global"), tarfile.XGLTYPE)
+            + _block("././@LongLink", tarfile.GNUTYPE_LONGNAME, len(long_name) + 1)
+            + _padded(long_name + b"\0")
+            + _block("short", tarfile.REGTYPE, 1)
+            + _padded(b"x"),
+        )
+        info = check_archive(path)
+        assert info.version == "0.2.4" and info.members == 2  # the long-named file, VERSION
+
+    def test_old_gnu_sparse_member_refused(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, _block("sparse", tarfile.GNUTYPE_SPARSE, 0))
+        with pytest.raises(MigrationError, match="sparse member"):
+            check_archive(path)
+
+    @pytest.mark.parametrize(
+        "records",
+        [
+            [("GNU.sparse.major", "1"), ("GNU.sparse.minor", "0"), ("GNU.sparse.name", "f")],
+            [("GNU.sparse.map", "0,1")],
+            [("GNU.sparse.size", "1"), ("GNU.sparse.offset", "0"), ("GNU.sparse.numbytes", "1")],
+        ],
+    )
+    def test_pax_sparse_member_refused(self, tmp_path: Path, records: list) -> None:
+        """GNU sparse 1.0 reads its map from the member's data with no limit."""
+        pax = _pax(b"".join(_record(k, v) for k, v in records))
+        path = _write(tmp_path, pax + _block("f", tarfile.REGTYPE, 512) + b"\0" * 512)
+        with pytest.raises(MigrationError, match="sparse member"):
+            check_archive(path)
+
+    @pytest.mark.parametrize("count", [9, 3000])
+    def test_long_chain_of_metadata_headers_refused(self, tmp_path: Path, count: int) -> None:
+        """3000 chained pax headers made tarfile recurse until RecursionError."""
+        path = _write(tmp_path, _pax(_record("comment", "x")) * count)
+        with pytest.raises(MigrationError, match="more than 8 tar metadata headers in a row"):
+            check_archive(path)
+
+    def test_short_chains_are_counted_per_member(self, tmp_path: Path) -> None:
+        file_member = _block("other", tarfile.REGTYPE, 1) + _padded(b"x")
+        path = _write(tmp_path, (_pax(_record("comment", "x")) * 8 + file_member) * 3)
+        assert check_archive(path).members == 4
