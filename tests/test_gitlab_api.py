@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
@@ -863,7 +864,7 @@ class TestRedirects:
         assert req.method == "POST"
         assert req.headers["PRIVATE-TOKEN"] == "glpat-api-token-xyz"
         body = req.body.read() if hasattr(req.body, "read") else req.body
-        assert b"archive-bytes" in (body if isinstance(body, bytes) else body.to_string())
+        assert b"archive-bytes" in body
 
     @responses.activate
     def test_post_redirect_that_would_become_get_refused(self, client: GitLabClient) -> None:
@@ -1473,7 +1474,6 @@ class TestImport:
         assert result == {"id": 42}
         req = responses.calls[0].request
         body = req.body.read() if hasattr(req.body, "read") else req.body
-        body = body if isinstance(body, bytes) else body.to_string()
         assert f'name="{field}"'.encode() in body
         assert b"g/sub" in body
         assert b'name="overwrite"\r\n\r\ntrue' in body
@@ -1482,7 +1482,7 @@ class TestImport:
     @staticmethod
     def _fields(request: requests.PreparedRequest) -> bytes:
         body = request.body.read() if hasattr(request.body, "read") else request.body
-        return body if isinstance(body, bytes) else body.to_string()
+        return bytes(body)
 
     @responses.activate
     def test_name_is_sent_only_when_given(self, client: GitLabClient, tmp_path: Path) -> None:
@@ -1525,6 +1525,176 @@ class TestImport:
     def test_import_status(self, client: GitLabClient) -> None:
         responses.get(f"{API}/projects/42/import", json={"import_status": "finished"})
         assert client.import_status(42)["import_status"] == "finished"
+
+
+def _parse_multipart(content_type: str, body: bytes) -> list[tuple[str, Any, bytes]]:
+    """(name, filename, content) of each part, parsed by the standard library."""
+    import email.parser
+    import email.policy
+
+    message = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+        f"Content-Type: {content_type}\r\n\r\n".encode() + body
+    )
+    assert message.is_multipart() and not message.defects
+    return [
+        (
+            part.get_param("name", header="content-disposition"),
+            part.get_filename(),
+            part.get_payload(decode=True),
+        )
+        for part in message.iter_parts()
+    ]
+
+
+class TestMultipartBody:
+    """requests-toolbelt's MultipartEncoder (last release 2023) is replaced by
+    gitbit's own streaming multipart/form-data body (_MultipartBody)."""
+
+    FIELDS = [("namespace_path", "g/sub"), ("path", "app"), ("name", "App"), ("overwrite", "true")]
+
+    def _archive(self, tmp_path: Path, size: int = 300_000) -> tuple[str, bytes]:
+        data = os.urandom(size)
+        path = tmp_path / "g__app-20261202T101010.tar.gz"
+        path.write_bytes(data)
+        return str(path), data
+
+    @responses.activate
+    def test_body_parses_back_to_the_fields_and_the_file(
+        self, client: GitLabClient, tmp_path: Path
+    ) -> None:
+        archive, data = self._archive(tmp_path)
+        responses.post(f"{API}/projects/import", status=201, json={"id": 1})
+        client.import_project(
+            archive,
+            namespace="g/sub",
+            path="app",
+            name="App",
+            overwrite=True,
+            server_version=Version(19, 6),
+        )
+        request = responses.calls[0].request
+        body = request.body if isinstance(request.body, bytes) else request.body.read()
+        assert request.headers["Content-Length"] == str(len(body))
+        assert "Transfer-Encoding" not in request.headers
+        parts = _parse_multipart(request.headers["Content-Type"], body)
+        assert [(n, f, c.decode()) for n, f, c in parts[:-1]] == [
+            (name, None, value) for name, value in self.FIELDS
+        ]
+        assert parts[-1] == ("file", "g__app-20261202T101010.tar.gz", data)
+        assert request.headers["Content-Type"].startswith("multipart/form-data; boundary=")
+
+    def test_real_upload_has_a_content_length_and_streams_the_file(self, tmp_path: Path) -> None:
+        archive, data = self._archive(tmp_path, 3 * 1024 * 1024 + 17)
+        seen: dict[str, Any] = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                seen["headers"] = dict(self.headers)
+                seen["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b'{"id":5}')
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with servers.serve(Handler) as server:
+            client = GitLabClient(f"http://127.0.0.1:{server.server_port}", "glpat-upload")
+            created = client.import_project(
+                archive,
+                namespace="g",
+                path="app",
+                name=None,
+                overwrite=False,
+                server_version=Version(16, 0),
+            )
+        assert created == {"id": 5}
+        headers = {k.lower(): v for k, v in seen["headers"].items()}
+        assert "transfer-encoding" not in headers
+        assert int(headers["content-length"]) == len(seen["body"])
+        parts = _parse_multipart(headers["content-type"], seen["body"])
+        assert [(n, c) for n, _, c in parts[:-1]] == [
+            ("namespace", b"g"),
+            ("path", b"app"),
+            ("overwrite", b"false"),
+        ]
+        assert parts[-1] == ("file", os.path.basename(archive), data)
+
+    def test_reads_are_bounded_and_never_hold_the_archive(self, tmp_path: Path) -> None:
+        import io
+
+        from gitbit.gitlab_api import _MultipartBody
+
+        data = os.urandom(100_000)
+        sizes: list[int] = []
+
+        class Recording(io.BytesIO):
+            def read(self, size: Any = -1) -> bytes:
+                sizes.append(size)
+                return super().read(size)
+
+        body = _MultipartBody(self.FIELDS, "file", "a.tar.gz", Recording(data), len(data))
+        chunks = []
+        while chunk := body.read(8192):
+            assert len(chunk) <= 8192
+            chunks.append(chunk)
+        assert sum(map(len, chunks)) == len(body)
+        assert sizes and max(sizes) <= 8192 and -1 not in sizes
+        whole = _MultipartBody(self.FIELDS, "file", "a.tar.gz", io.BytesIO(data), len(data))
+        assert whole.read() == b"".join(chunks).replace(
+            body.content_type.split("=")[1].encode(), whole.content_type.split("=")[1].encode()
+        )
+
+    def test_boundary_is_random_and_never_in_a_field_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+
+        from gitbit import gitlab_api
+        from gitbit.gitlab_api import _MultipartBody
+
+        tokens = iter(["0" * 32, "a" * 32])
+        monkeypatch.setattr(gitlab_api.secrets, "token_hex", lambda n: next(tokens))
+        fields = [("name", "x" + "0" * 32)]
+        body = _MultipartBody(fields, "file", "a.tar.gz", io.BytesIO(b"z"), 1)
+        assert body.content_type == "multipart/form-data; boundary=" + "a" * 32
+        monkeypatch.undo()
+        boundaries = {
+            _MultipartBody(fields, "f", "a", io.BytesIO(b""), 0).content_type for _ in range(3)
+        }
+        assert len(boundaries) == 3
+        assert all(
+            re.fullmatch(r"multipart/form-data; boundary=[0-9a-f]{32}", b) for b in boundaries
+        )
+
+    def test_quotes_and_line_breaks_in_the_filename_are_escaped(self) -> None:
+        import io
+
+        from gitbit.gitlab_api import _MultipartBody
+
+        body = _MultipartBody([], "file", 'a"b\r\nc.tar.gz', io.BytesIO(b""), 0)
+        assert b'filename="a%22b%0D%0Ac.tar.gz"' in body.read()
+
+    def test_archive_that_changes_size_fails_the_upload(self, tmp_path: Path) -> None:
+        import io
+
+        from gitbit.gitlab_api import _MultipartBody
+
+        body = _MultipartBody([], "file", "a.tar.gz", io.BytesIO(b"short"), 10)
+        with pytest.raises(GitLabAPIError, match="changed size during the upload"):
+            while body.read(4):
+                pass
+        longer = _MultipartBody([], "file", "a.tar.gz", io.BytesIO(b"x" * 20), 10)
+        assert len(longer.read()) == len(longer)  # never more than Content-Length
+
+    def test_requests_toolbelt_is_not_used(self) -> None:
+        import sys
+
+        import gitbit.gitlab_api  # noqa: F401
+
+        assert "requests_toolbelt" not in sys.modules
 
 
 class TestProjectChanges:
