@@ -1626,6 +1626,24 @@ class TestDestIsEmptyFailsClosed:
         assert migrate.dest_is_empty(world.ctx, world.project, existing) is False
 
 
+def _ambiguous_wiki(mocker: Any, while_: Any = lambda: True) -> None:
+    """The destination wiki answers with GitLab's ambiguous not-found while `while_()`
+    is true (World's fake answers everything else)."""
+    listed = migrate._ls.side_effect
+
+    def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+        if url == f"{DST_URL}/g/app.wiki.git" and while_():
+            raise GitOperationError(
+                "Command failed (exit 128): git ls-remote -- https://new.example.com/g/"
+                "app.wiki.git\nstderr: remote: The project you were looking for could not "
+                "be found or you don't have permission to view it.\nfatal: repository "
+                "'https://new.example.com/g/app.wiki.git/' not found"
+            )
+        return listed(url, auth, timeout, **kw)
+
+    mocker.patch("gitbit.migrate._ls", side_effect=ls)
+
+
 class TestDestIsEmptyChecksTheWiki:
     """Review (SEC2 round 1): dest_is_empty looked at commits, issues and merge
     requests only, so a project someone created with wiki pages but no commits
@@ -1714,9 +1732,44 @@ class TestDestIsEmptyChecksTheWiki:
             return listed(url, auth, timeout, **kw)
 
         mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        existing = world.dst._find("g/app")
+        assert existing is not None
+        world.dst.set(existing, "wikis", [])  # the API confirms an ambiguous answer
         result = world.run()
         assert result.success, result.message
         assert world.dst.imports[0]["overwrite"] is True
+
+    @pytest.mark.parametrize(
+        "wikis, attrs, empty",
+        [
+            ([], {}, True),  # the API lists no pages
+            (None, {"wiki_access_level": "disabled"}, True),  # 404, wiki disabled
+            (None, {}, False),  # 404 for an enabled wiki: cannot tell
+            ([{"slug": "home"}], {}, False),  # the API lists pages git could not read
+        ],
+    )
+    def test_gitlabs_ambiguous_answer_needs_the_api(
+        self,
+        world: World,
+        mocker: Any,
+        caplog: pytest.LogCaptureFixture,
+        wikis: Any,
+        attrs: dict,
+        empty: bool,
+    ) -> None:
+        """Security review (SEC2 round 1): GitLab's 'could not be found or you don't
+        have permission' answer also comes for a wiki the token cannot read, so it
+        alone is no proof of an empty wiki (only RemoteNotFoundError is)."""
+        existing = self._precreated(world)
+        existing.update(attrs)
+        if wikis is not None:
+            world.dst.set(existing, "wikis", wikis)
+        _ambiguous_wiki(mocker)
+        with caplog.at_level(logging.WARNING):
+            assert migrate.dest_is_empty(world.ctx, world.project, existing) is empty
+        if not empty:
+            assert "cannot read the wiki of destination project g/app" in caplog.text
+            assert "its API does not confirm that it has none" in caplog.text
 
     def test_wiki_page_added_during_the_export_stops_the_upload(self, world: World) -> None:
         self._precreated(world)
@@ -3815,10 +3868,10 @@ class TestReimportKeepsDestinationChanges(_DestinationRecord):
         self._source_changes()
         real = migrate._destination_refs
 
-        def listing(ctx: Any, project: Any, kind: str) -> dict:
+        def listing(ctx: Any, project: Any, kind: str, **kw: Any) -> dict:
             if world.dst.calls.count("import") == 2:
                 raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
-            return real(ctx, project, kind)
+            return real(ctx, project, kind, **kw)
 
         mocker.patch("gitbit.migrate._destination_refs", side_effect=listing)
         result = world.run()
@@ -3849,6 +3902,76 @@ class TestReimportKeepsDestinationChanges(_DestinationRecord):
         self._source_changes()
         result = world.run()
         assert not result.success and "(wiki refs/heads/main)" in result.message
+
+    def test_ambiguous_destination_wiki_the_api_cannot_confirm_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Security review (SEC2 round 1): the source had no wiki, so nothing was
+        recorded for it; GitLab's ambiguous not-found also comes for a wiki the
+        token cannot read, so 'no refs' there could hide pages added since."""
+        self._fail_once("parity", mocker)
+        _ambiguous_wiki(mocker)
+        del world.dst.data[self._dest()["id"]]["wikis"]  # the API answers 404 too
+        self._source_changes()
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and self._exports() == exports
+        assert world.dst.calls == ["import"]
+        assert result.message == (
+            "GitLab answered 'not found' for the destination wiki of 'g/app', and its API "
+            "does not confirm that it has none (the token may lack access, or a proxy "
+            "answered), so gitbit cannot tell what is there. Exporting and importing the "
+            "project again would replace it, so gitbit stops before exporting. Check the "
+            "destination project. To replace it with the source project anyway (this "
+            f"discards whatever is there): {FORCE}"
+        )
+
+    def test_ambiguous_destination_wiki_the_api_confirms_imports_again(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        _ambiguous_wiki(mocker, while_=lambda: len(world.dst.imports) < 2)
+        assert world.dst.data[self._dest()["id"]]["wikis"] == []  # the import copied none
+        self._source_changes()
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"]
+
+    @pytest.mark.parametrize("confirmed", [True, False])
+    def test_ambiguous_destination_repository_needs_the_api(
+        self, world: World, mocker: Any, confirmed: bool
+    ) -> None:
+        """An empty source has no recorded repository refs; GitLab's ambiguous answer
+        for the destination repository counts as 'none' only when the API says the
+        repository has no commits."""
+        self._empty_source()
+        self._fail_once("verify", mocker)
+        self._dest()["empty_repo"] = confirmed
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == f"{DST_URL}/g/app.git" and len(world.dst.imports) < 2:
+                raise GitOperationError(
+                    "Command failed (exit 128)\nstderr: remote: The project you were looking "
+                    "for could not be found or you don't have permission to view it."
+                )
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        world.src_refs = {"refs/heads/main": "a" * 40}  # the source got its first commit
+        world.archive.repo_refs = dict(world.src_refs)
+        world.sp.update(empty_repo=False, default_branch="main")
+        result = world.run()
+        if confirmed:
+            assert world.dst.calls == ["import", "import"], result.message
+        else:
+            assert not result.success and world.dst.calls == ["import"]
+            assert result.message.startswith(
+                "GitLab answered 'not found' for the destination repository of 'g/app'"
+            )
+
+    def test_a_destination_gone_is_not_confirmed_empty(self, world: World) -> None:
+        assert migrate._confirmed_none(world.ctx, world.project, "wiki") is False
 
     def test_wiki_false_lists_no_destination_wiki(self, world: World, mocker: Any) -> None:
         world.project.wiki = False

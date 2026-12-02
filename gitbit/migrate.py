@@ -327,8 +327,10 @@ def dest_is_empty(ctx: MigrationContext, target: MigrationProject, project: dict
     so it fails closed: a list that cannot be read (count() None: HTTP 404)
     is not an empty list, and the project then counts as holding data. The
     wiki is read last, with git ls-remote as the parity step reads it
-    (_destination_refs: a wiki repository GitLab has not created has no refs),
-    so it costs one request, and only for a project the API calls empty. Any
+    (_destination_refs, strict: a wiki repository GitLab has not created has no
+    refs, but GitLab's ambiguous not-found answer counts only when the API
+    confirms it), so it costs one request (two for that answer), and only for
+    a project the API calls empty. Any
     ref there is data, whatever the project's 'wiki' setting: an import
     replaces the wiki too. A wiki that cannot be read counts as holding data.
     """
@@ -349,7 +351,7 @@ def dest_is_empty(ctx: MigrationContext, target: MigrationProject, project: dict
         if count:
             return False
     try:
-        wiki = _destination_refs(ctx, target, "wiki")
+        wiki = _destination_refs(ctx, target, "wiki", strict=True)
     except OperationCancelled:
         raise
     except GitMirrorError as e:
@@ -1236,12 +1238,29 @@ def _pushable(ctx: MigrationContext, refs: dict[str, str]) -> dict[str, str]:
     return {r: s for r, s in refs.items() if r.startswith("refs/") and not is_excluded(r, exclude)}
 
 
+class _Unconfirmed(MigrationError):
+    """_destination_refs(strict=True): GitLab's ambiguous not-found answer, which
+    the destination API does not confirm."""
+
+
 def _destination_refs(
-    ctx: MigrationContext, project: MigrationProject, kind: str
+    ctx: MigrationContext, project: MigrationProject, kind: str, *, strict: bool = False
 ) -> dict[str, str]:
     """_pushable() refs of the destination repository ('repo') or wiki ('wiki');
     a repository that does not exist (RemoteNotFoundError, or GitLab's ambiguous
-    not-found answer: git_ops.is_gitlab_not_found) has none."""
+    not-found answer: git_ops.is_gitlab_not_found) has none.
+
+    strict: for the decisions that a destination may be replaced (dest_is_empty,
+    check_before_reimport). GitLab gives its ambiguous answer ("could not be
+    found or you don't have permission") also for a repository the token
+    cannot read, so it means "none" only when the destination API confirms it:
+    a wiki without pages (wiki_confirmed_empty), a repository without commits
+    (_repo_confirmed_empty). The parity and record paths keep the permissive
+    reading: the parity push itself would fail on a repository it cannot write.
+
+    Raises:
+        _Unconfirmed: strict, and the API does not confirm the ambiguous answer.
+    """
     gl, g = ctx.cfg.gitlab.dest, ctx.cfg.global_config
     try:
         refs = _ls(
@@ -1258,8 +1277,27 @@ def _destination_refs(
         # (e.g. a wiki whose import made none): the parity push will create it.
         if not git_ops.is_gitlab_not_found(e):
             raise
+        if strict and not _confirmed_none(ctx, project, kind):
+            what = "wiki" if kind == "wiki" else "repository"
+            raise _Unconfirmed(
+                f"GitLab answered 'not found' for the destination {what} of "
+                f"'{project.target_path}', and its API does not confirm that it has none "
+                "(the token may lack access, or a proxy answered), so gitbit cannot tell "
+                "what is there"
+            ) from e
         refs = {}
     return _pushable(ctx, refs)
+
+
+def _confirmed_none(ctx: MigrationContext, project: MigrationProject, kind: str) -> bool:
+    """True if the destination API confirms that the project's wiki has no pages
+    ('wiki') or its repository no commits ('repo')."""
+    dest = ctx.dst.project(project.target_path)
+    if dest is None:
+        return False
+    if kind == "wiki":
+        return wiki_confirmed_empty(ctx.dst, dest)
+    return _repo_confirmed_empty(dest)
 
 
 def _record_destination(
@@ -1303,6 +1341,7 @@ def _destination_changes(
     snapshots: Iterable[Optional[dict[str, Any]]],
     *,
     deletions: bool,
+    strict: bool = False,
 ) -> tuple[list[str], dict[str, dict[str, str]]]:
     """Compare the destination's refs with what gitbit wrote there (the check shared
     by _check_destination_unchanged and check_before_reimport).
@@ -1312,7 +1351,7 @@ def _destination_changes(
     (journal.dest_refs) or one of the source `snapshots` (a parity push writes
     the source's values). With `deletions`, a recorded ref missing on the
     destination counts too, unless a snapshot has no such ref (the parity push
-    prunes refs the source no longer has).
+    prunes refs the source no longer has). `strict` is _destination_refs's.
 
     Returns the changed refs as named in messages ('wiki ' prefix for the wiki,
     ' (deleted)' suffix), and the destination's refs as listed, per kind.
@@ -1324,7 +1363,7 @@ def _destination_changes(
     for kind in kinds:
         recorded = record.get(kind) or {}
         expected = [_pushable(ctx, _snapshot_refs(s, kind)) for s in snaps]
-        now = found[kind] = _destination_refs(ctx, project, kind)
+        now = found[kind] = _destination_refs(ctx, project, kind, strict=strict)
         prefix = "wiki " if kind == "wiki" else ""
         changed += [
             prefix + ref
@@ -1405,7 +1444,9 @@ def check_before_reimport(
     that copied a newer source, after which the freeze check failed; the new
     export writes that value too). The repository is always listed, and the
     wiki when the project has one ('wiki': true): an empty side has no record
-    but can have gained refs.
+    but can have gained refs. GitLab's ambiguous not-found answer for either
+    means "no refs" only when its API confirms it (_destination_refs, strict);
+    otherwise the check refuses.
 
     Returns:
         None when there is nothing to compare: no import finished (an import
@@ -1416,7 +1457,8 @@ def check_before_reimport(
 
     Raises:
         ReimportRefused: A ref was added, moved or deleted on the destination,
-                         or the import finished but its refs were not recorded.
+                         the import finished but its refs were not recorded, or
+                         a side of the destination cannot be read for sure.
     """
     force = force_overwrite_command(ctx, project.source_path)
     if journal.dest_refs is None:
@@ -1433,9 +1475,22 @@ def check_before_reimport(
             f"replace it with the source project (this discards any changes made there): {force}"
         )
     kinds = ["repo", "wiki"] if project.wiki else ["repo"]
-    changed, found = _destination_changes(
-        ctx, project, journal, kinds, [journal.snapshot, asdict(current)], deletions=True
-    )
+    try:
+        changed, found = _destination_changes(
+            ctx,
+            project,
+            journal,
+            kinds,
+            [journal.snapshot, asdict(current)],
+            deletions=True,
+            strict=True,
+        )
+    except _Unconfirmed as e:
+        raise ReimportRefused(
+            f"{e}. Exporting and importing the project again would replace it, so gitbit "
+            "stops before exporting. Check the destination project. To replace it with the "
+            f"source project anyway (this discards whatever is there): {force}"
+        ) from e
     if changed:
         raise ReimportRefused(
             f"'{project.target_path}' changed on the destination since gitbit's import: "
