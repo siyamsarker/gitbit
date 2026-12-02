@@ -9,8 +9,9 @@ failure (the failure is recorded; nothing is assumed to have worked):
   2. Snapshot  — every source ref (repo and wiki) and the newest project event
                  (every push, comment, issue/MR action creates an event).
   3. Guard     — an existing destination project is only overwritten when it
-                 is empty (no commits, issues or merge requests; e.g. created
-                 by the user beforehand with the same name and path), when
+                 is empty (no commits, wiki pages, issues or merge
+                 requests; e.g. created by the user beforehand with the
+                 same name and path), when
                  the project's journal shows it is gitbit's own unfinished
                  import, or with --force-overwrite.
   4. Export    — schedule, wait, stream the archive to disk (kept as a
@@ -318,29 +319,48 @@ def _token_vars(ctx: MigrationContext) -> tuple[str, str]:
     return ctx.cfg.gitlab.source.token_env, ctx.cfg.gitlab.dest.token_env
 
 
-def dest_is_empty(dst: GitLabClient, project: dict[str, Any]) -> bool:
-    """True if a destination project provably has no commits, issues or merge requests.
+def dest_is_empty(ctx: MigrationContext, target: MigrationProject, project: dict[str, Any]) -> bool:
+    """True if a destination project provably has no commits, wiki pages, issues or
+    merge requests. `project` is the destination project at target.target_path.
 
     It decides whether the project may be overwritten without --force-overwrite,
     so it fails closed: a list that cannot be read (count() None: HTTP 404)
-    is not an empty list, and the project then counts as holding data.
+    is not an empty list, and the project then counts as holding data. The
+    wiki is read last, with git ls-remote as the parity step reads it
+    (_destination_refs: a wiki repository GitLab has not created has no refs),
+    so it costs one request, and only for a project the API calls empty. Any
+    ref there is data, whatever the project's 'wiki' setting: an import
+    replaces the wiki too. A wiki that cannot be read counts as holding data.
     """
     if not project.get("empty_repo"):
         return False
     pid = project["id"]
+    where = _server_text(project.get("path_with_namespace", pid))
     for resource in ("issues", "merge_requests"):
-        count = dst.count(f"/projects/{pid}/{resource}", {"state": "all", "scope": "all"})
+        count = ctx.dst.count(f"/projects/{pid}/{resource}", {"state": "all", "scope": "all"})
         if count is None:
             logger.warning(
                 "gitbit cannot list the %s of destination project %s (HTTP 404), so it "
                 "cannot tell whether the project is empty; it counts as holding data",
                 resource.replace("_", " "),
-                _server_text(project.get("path_with_namespace", pid)),
+                where,
             )
             return False
         if count:
             return False
-    return True
+    try:
+        wiki = _destination_refs(ctx, target, "wiki")
+    except OperationCancelled:
+        raise
+    except GitMirrorError as e:
+        logger.warning(
+            "gitbit cannot read the wiki of destination project %s (%s), so it cannot tell "
+            "whether the project is empty; it counts as holding data",
+            where,
+            _server_text(e),
+        )
+        return False
+    return not wiki
 
 
 def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
@@ -365,7 +385,7 @@ def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
         source=source, dest=dest, namespace=namespace, path=path, dest_namespace=dest_namespace
     )
     if dest is not None:
-        plan.dest_is_empty = dest_is_empty(ctx.dst, dest)
+        plan.dest_is_empty = dest_is_empty(ctx, project, dest)
     return plan
 
 
@@ -698,8 +718,8 @@ def _check_target_unchanged(
         change = "it no longer exists"
     elif str(now.get("id")) != str(approved.get("id")):
         change = f"it is now project ID {now.get('id')}, not {approved.get('id')}"
-    elif plan.dest_is_empty and not dest_is_empty(ctx.dst, now):
-        change = "it now holds data (commits, issues or merge requests)"
+    elif plan.dest_is_empty and not dest_is_empty(ctx, project, now):
+        change = "it now holds data (commits, wiki pages, issues or merge requests)"
     else:
         return
     raise MigrationError(
@@ -1373,8 +1393,8 @@ def check_before_reimport(
     """Before exporting and importing again over a destination that `journal` says is
     gitbit's own import (the caller checked journal.owns(), and that
     --force-overwrite was not given). Also for a destination that counts as
-    empty (dest_is_empty): that only looks at commits, issues and merge
-    requests, so it cannot tell that, say, a wiki page was edited.
+    empty (dest_is_empty): one whose recorded refs were all deleted since
+    (say, its wiki) still differs from what gitbit's import left there.
 
     A new import replaces the whole project, so every change made on the
     destination since gitbit's import would be lost. Only refs are compared

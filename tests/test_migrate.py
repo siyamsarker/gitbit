@@ -1587,7 +1587,7 @@ class TestOverwriteGuardBoundToTheUpload:
         self._during_download(world, lambda: world.dst.set(empty, "issues", [{}]))
         result = world.run()
         assert not result.success and world.dst.imports == []
-        assert "it now holds data (commits, issues or merge requests)" in result.message
+        assert "it now holds data (commits, wiki pages, issues or merge requests)" in result.message
         assert empty["id"] in world.dst.projects
 
     def test_unchanged_targets_are_overwritten(self, world: World) -> None:
@@ -1613,7 +1613,7 @@ class TestDestIsEmptyFailsClosed:
     ) -> None:
         existing = world.dst.add_project("g/app", name="App", empty_repo=True)
         del world.dst.data[existing["id"]][resource]  # GitLab answers 404
-        assert migrate.dest_is_empty(world.dst, existing) is False  # type: ignore[arg-type]
+        assert migrate.dest_is_empty(world.ctx, world.project, existing) is False
         assert f"cannot list the {resource.replace('_', ' ')}" in caplog.text
         result = world.run()
         assert not result.success and world.dst.imports == []
@@ -1621,9 +1621,138 @@ class TestDestIsEmptyFailsClosed:
 
     def test_lists_with_no_items_prove_it_empty(self, world: World) -> None:
         existing = world.dst.add_project("g/app", name="App", empty_repo=True)
-        assert migrate.dest_is_empty(world.dst, existing) is True  # type: ignore[arg-type]
+        assert migrate.dest_is_empty(world.ctx, world.project, existing) is True
         existing["empty_repo"] = False
-        assert migrate.dest_is_empty(world.dst, existing) is False  # type: ignore[arg-type]
+        assert migrate.dest_is_empty(world.ctx, world.project, existing) is False
+
+
+class TestDestIsEmptyChecksTheWiki:
+    """Review (SEC2 round 1): dest_is_empty looked at commits, issues and merge
+    requests only, so a project someone created with wiki pages but no commits
+    was overwritten, wiki and all, without --force-overwrite."""
+
+    WIKI = f"{DST_URL}/g/app.wiki.git"
+
+    def _precreated(self, world: World) -> dict:
+        return world.dst.add_project("g/app", name="App", empty_repo=True)
+
+    def _listed(self, mocker: Any) -> list[str]:
+        """Record every URL git ls-remote is run for (World's fake answers)."""
+        urls: list[str] = []
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            urls.append(url)
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        return urls
+
+    def test_wiki_pages_are_data(self, world: World) -> None:
+        self._precreated(world)
+        world.dst_wiki = {"refs/heads/main": "9" * 40}
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert result.message.startswith(
+            "destination project 'g/app' already contains data that gitbit did not import "
+            "(no matching journal); refusing to overwrite it. Only if that data may be "
+            "destroyed: gitbit migrate -c migrate.json --only g/app --force-overwrite"
+        )
+
+    def test_wiki_pages_are_data_for_preflight_too(self, world: World, mocker: Any) -> None:
+        from gitbit.preflight import run_preflight
+
+        mocker.patch("gitbit.preflight.git_ops.ensure_git_version")
+        mocker.patch("gitbit.preflight.git_ops.lfs_available", return_value=True)
+        mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=10**12))
+        self._precreated(world)
+        world.dst_wiki = {"refs/heads/main": "9" * 40}
+        findings = run_preflight(world.ctx, world.cfg.projects)
+        assert not [f for f in findings if "empty project" in f.message]
+        assert [f.message for f in findings if f.level == "error"] == [
+            "g/app already contains data that gitbit did not import (no matching journal); "
+            "refusing to overwrite it. Only if that data may be destroyed, run: gitbit "
+            "migrate -c migrate.json --only g/app --force-overwrite - this replaces the "
+            "destination's data with the source project's"
+        ]
+
+    def test_unreadable_wiki_is_data(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._precreated(world)
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == self.WIKI:
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with caplog.at_level(logging.WARNING):
+            result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "already contains data that gitbit did not import" in result.message
+        assert "cannot read the wiki of destination project g/app" in caplog.text
+        assert "timed out" in caplog.text
+
+    @pytest.mark.parametrize("answer", ["missing", "gitlab-not-found", "no-refs"])
+    def test_no_wiki_is_empty(self, world: World, mocker: Any, answer: str) -> None:
+        self._precreated(world)
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == self.WIKI and world.dst.imports == []:
+                if answer == "missing":
+                    raise RemoteNotFoundError("fatal: repository '…wiki.git/' not found")
+                if answer == "gitlab-not-found":
+                    raise GitOperationError(
+                        "Command failed (exit 128)\nstderr: remote: The project you were "
+                        "looking for could not be found or you don't have permission to "
+                        "view it.\nfatal: repository 'x' not found"
+                    )
+                return {}
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.imports[0]["overwrite"] is True
+
+    def test_wiki_page_added_during_the_export_stops_the_upload(self, world: World) -> None:
+        self._precreated(world)
+        original = world.src.download_export
+
+        def download(project_id: int, dest: str, **kw: Any) -> int:
+            world.dst_wiki = {"refs/heads/main": "9" * 40}
+            return original(project_id, dest, **kw)
+
+        world.src.download_export = download  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "it now holds data (commits, wiki pages, issues or merge requests)" in (
+            result.message
+        )
+
+    def test_an_interruption_while_reading_the_wiki_stops(self, world: World, mocker: Any) -> None:
+        from gitbit.exceptions import OperationCancelled
+
+        existing = self._precreated(world)
+        mocker.patch("gitbit.migrate._destination_refs", side_effect=OperationCancelled("stop"))
+        with pytest.raises(OperationCancelled):
+            migrate.dest_is_empty(world.ctx, world.project, existing)
+
+    def test_wiki_listed_only_for_a_destination_that_looks_empty(
+        self, world: World, mocker: Any
+    ) -> None:
+        urls = self._listed(mocker)
+        migrate.resolve(world.ctx, world.project)  # no destination
+        assert self.WIKI not in urls
+        existing = world.dst.add_project("g/app", name="App")  # it has commits
+        migrate.resolve(world.ctx, world.project)
+        assert self.WIKI not in urls
+        existing["empty_repo"] = True
+        migrate.resolve(world.ctx, world.project)
+        assert urls.count(self.WIKI) == 1
 
 
 class TestDownloadRetry:
