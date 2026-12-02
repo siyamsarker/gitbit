@@ -100,6 +100,7 @@ from requests_toolbelt.multipart.encoder import MultipartEncoder
 from urllib3.util import parse_url
 
 from . import cancel
+from .config import trusted_ca_bundle_path
 from .exceptions import DiskSpaceError, GitLabAPIError, UnsafePathError
 from .fsutil import open_nofollow, remove_stale_file, size_text
 from .redact import clean, register_secret, truncate
@@ -1164,16 +1165,27 @@ def client_for(
 ) -> GitLabClient:
     """Build a GitLabClient from a GitLabServerConfig, reading its token.
 
+    A configured ca_bundle must pass config.trusted_ca_bundle_path(), and the
+    client gets its resolved path: requests reads the file again for every
+    new connection, so nobody else may be able to change it.
+
     Raises:
-        GitLabAPIError: If the token environment variable is unset or empty.
+        GitLabAPIError: If the token environment variable is unset or empty,
+                        or the ca_bundle is missing or others could change it.
     """
     token = os.environ.get(server.token_env, "")
     if not token:
         raise GitLabAPIError(f"Environment variable '{server.token_env}' is not set or empty")
+    ca_bundle = None
+    if server.ca_bundle:
+        try:
+            ca_bundle = trusted_ca_bundle_path(server.ca_bundle)
+        except ValueError as e:
+            raise GitLabAPIError(f"ca_bundle of {server.url}: {e}") from e
     return GitLabClient(
         server.url,
         token,
-        ca_bundle=server.ca_bundle,
+        ca_bundle=ca_bundle,
         timeout=timeout,
         sleep=sleep,
         allowed_redirect_hosts=server.allowed_redirect_hosts,

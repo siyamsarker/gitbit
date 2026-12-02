@@ -332,6 +332,61 @@ class TestValidateConfig:
         ]
         assert "weakens" in issues[0].message
 
+    def test_ca_bundle_others_can_replace_is_error(
+        self, tmp_path: "Path", monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Security audit (SEC1): a ca_bundle in a folder others can write was
+        accepted (a known_hosts_file there was not), for both auth types."""
+        from gitbit.config import AuthConfig, RepoConfig
+
+        monkeypatch.setenv("TOK", "glpat-abcdef")
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        bundle = shared / "ca.pem"
+        bundle.write_text("")
+        repo = RepoConfig(
+            name="R",
+            source="https://x.example.com/r.git",
+            dest="git@y.com:r.git",
+            source_auth=AuthConfig(type="https", token_env="TOK", ca_bundle=str(bundle)),
+            dest_auth=AuthConfig(type="ssh", ca_bundle=str(bundle)),
+        )
+        cfg = self._cfg(tmp_path, repos=[repo])
+        assert validate_config(cfg) == []
+        shared.chmod(0o777)
+        try:
+            issues = validate_config(cfg)
+        finally:
+            shared.chmod(0o755)
+        assert [(i.severity, i.field, i.repo) for i in issues] == [
+            ("error", "source_auth.ca_bundle", "R"),
+            ("error", "dest_auth.ca_bundle", "R"),
+        ]
+        assert "of CA bundle" in issues[0].message and "writable" in issues[0].message
+        bundle.unlink()
+        issues = validate_config(cfg)
+        assert "CA bundle not found" in issues[0].message
+
+    def test_ca_bundle_and_token_problems_are_both_reported(
+        self, tmp_path: "Path", monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gitbit.config import AuthConfig, RepoConfig
+
+        monkeypatch.delenv("NOPE", raising=False)
+        repo = RepoConfig(
+            name="R",
+            source="https://x.example.com/r.git",
+            dest="https://y.example.com/r.git",
+            auth=AuthConfig(type="https", token_env="NOPE", ca_bundle=str(tmp_path / "no.pem")),
+        )
+        fields = [i.field for i in validate_config(self._cfg(tmp_path, repos=[repo]))]
+        assert fields == [
+            "source_auth.ca_bundle",
+            "source_auth.token_env",
+            "dest_auth.ca_bundle",
+            "dest_auth.token_env",
+        ]
+
     def test_ssh_key_path_ssh_would_expand_is_error(self, tmp_path: "Path") -> None:
         from gitbit.config import AuthConfig, RepoConfig
 
@@ -947,6 +1002,34 @@ class TestMigrationConfig:
         assert auth.type == "https" and auth.token_env == "B" and auth.username == "oauth2"
         assert cfg.global_config.parallel == 2
         assert cfg.global_config.mirrors_dir.endswith(os.path.join("migration", "mirrors"))
+
+    def test_server_ca_bundle_others_can_replace_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Security audit (SEC1): migrate.json's ca_bundle reaches requests (API)
+        and git (GIT_SSL_CAINFO); both refuse one in a folder others can write."""
+        from gitbit.auth import build_auth_env
+        from gitbit.config import load_migration_config
+        from gitbit.exceptions import AuthError, GitLabAPIError
+        from gitbit.gitlab_api import client_for
+
+        monkeypatch.setenv("A", "glpat-source")
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / "ca.pem").write_text("")
+        data = self._data()
+        data["gitlab"]["source"]["ca_bundle"] = str(shared / "ca.pem")
+        cfg = load_migration_config(self._write(tmp_path, data))
+        source = cfg.gitlab.source
+        shared.chmod(0o777)
+        try:
+            with pytest.raises(GitLabAPIError, match="directory .* of CA bundle"):
+                client_for(source)
+            with pytest.raises(AuthError, match="directory .* of CA bundle"):
+                build_auth_env(source.auth(), {}, url=source.git_url("g/a"))
+        finally:
+            shared.chmod(0o755)
+        assert client_for(source)._session.verify == str((shared / "ca.pem").resolve())
 
     def test_allowed_redirect_hosts(self, tmp_path: Path) -> None:
         from gitbit.config import load_migration_config

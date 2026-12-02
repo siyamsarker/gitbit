@@ -130,7 +130,7 @@ gitbit sync-all -c repos.json
 | `type` | (required) | `"https"`. |
 | `token_env` | (required) | The name of the environment variable that holds the token. Use a different variable for each server. |
 | `username` | `oauth2` | The user name sent with the token. GitLab accepts `oauth2` for personal access tokens. |
-| `ca_bundle` | none | A PEM file (a text file holding certificates) with the certificate of the certificate authority (CA) that signed the server's certificate. Use it for servers with an internal or self-signed certificate. Certificate checks are never turned off. |
+| `ca_bundle` | none | A PEM file (a text file holding certificates) with the certificate of the certificate authority (CA) that signed the server's certificate. Use it for servers with an internal or self-signed certificate. Certificate checks are never turned off. Like `known_hosts_file`, it must be a regular file owned by you or root that nobody else can write to, and every folder above it must be owned by you or root and not writable by others unless it is a sticky folder such as `/tmp`. Any path characters are allowed. |
 
 The URL of a side that uses a token must start with `https://` (or set `allow_insecure_http`, see above).
 
@@ -143,6 +143,7 @@ The URL of a side that uses a token must start with `https://` (or set `allow_in
 - a `token_env` variable that is not set or is empty, for both sides,
 - a `private_key` that does not exist or has a path ssh would misread,
 - a `known_hosts_file` that is missing or that others could change,
+- a `ca_bundle` that is missing or that others could change, for both sides,
 - a `mirrors_dir` that does not exist yet (a warning; it is created on the first run).
 
 It exits with `0` when there are no errors. Warnings do not change the exit code.
@@ -206,7 +207,7 @@ The `gitlab` block is required. `global` is optional.
 | `url` | (required) | The server's address, such as `https://gitlab.example.com`, without `/api/v4`. |
 | `token_env` | (required) | The environment variable holding an administrator's personal access token with the `api` scope. |
 | `username` | `oauth2` | The user name sent with the token for git. |
-| `ca_bundle` | none | A PEM file with the CA that signed this server's certificate. Used for both the API and git. |
+| `ca_bundle` | none | A PEM file with the CA that signed this server's certificate. Used for both the API and git. The same rules as in `repos.json` apply: a file and folders nobody else can write to. Otherwise `preflight`, `migrate` and `verify` stop with `ca_bundle of <server>: ...`. |
 | `allowed_redirect_hosts` | `[]` | Other hosts the API may redirect a download to, typically the object storage that holds export files, such as `["minio.internal"]`. Bare host names or IPv4 addresses only (no scheme, port or path). The token is never sent there. Any other redirect to another host fails with an error naming the host. |
 | `allow_insecure_http` | `false` | Allow an `http://` URL. The API token then travels unencrypted. git never gets a token over `http://`, so git steps work only for projects anyone can read. |
 

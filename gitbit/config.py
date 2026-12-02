@@ -61,7 +61,7 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -265,7 +265,10 @@ class AuthConfig(BaseModel):
                      'oauth2' (the default) for personal access tokens.
         ca_bundle:   Path to a PEM CA bundle used to verify the server's TLS
                      certificate (internal CA / self-signed). TLS verification
-                     is never disabled. ~ and $ENVVAR are expanded.
+                     is never disabled. ~ and $ENVVAR are expanded. Like
+                     known_hosts_file, it must be a file nobody else can
+                     change (trusted_ca_bundle_path()); validate_config()
+                     reports violations and auth.build_auth_env() refuses them.
         ssh_host_key_policy: ssh StrictHostKeyChecking value. 'accept-new'
                      trusts a host key the first time it is seen and rejects
                      changed keys; 'yes' accepts only keys that are already
@@ -621,7 +624,10 @@ def validate_config(cfg: Config) -> list[ValidationIssue]:
          must pass known_hosts_problem() (exists, regular file, owned by
          the user or root, not group/world-writable); an explicit
          'accept-new' policy next to it is a warning (weakened pinning).
-      Checks 3 and 4 run for both the source and the destination auth.
+      5. ca_bundle trusted (error): a configured ca_bundle must pass
+         trusted_ca_bundle_path() (exists, regular file, owned by the user
+         or root, neither it nor a folder above it writable by others).
+      Checks 3 to 5 run for both the source and the destination auth.
 
     Unsafe source/dest URLs (embedded credentials, see remote_url_problem)
     are not checked here: RepoConfig refuses them, so load_config() already
@@ -688,6 +694,25 @@ def _check_auth(
     """Validate one auth block for a repo; returns the issues found."""
     if auth is None:
         return []  # No auth block; git uses ambient credentials — nothing to check.
+    issues: list[ValidationIssue] = []
+    if auth.ca_bundle:
+        # Checked exactly as build_auth_env() and gitlab_api.client_for() will.
+        try:
+            trusted_ca_bundle_path(auth.ca_bundle)
+        except ValueError as e:
+            issues.append(
+                ValidationIssue(
+                    field=f"{field_name}.ca_bundle",
+                    message=str(e),
+                    severity="error",
+                    repo=repo_name,
+                )
+            )
+    return issues + _check_credentials(auth, field_name, repo_name)
+
+
+def _check_credentials(auth: AuthConfig, field_name: str, repo_name: str) -> list[ValidationIssue]:
+    """The token, key and known_hosts checks of _check_auth()."""
     if auth.type == "https":
         if not auth.token_env:
             return [
@@ -790,36 +815,61 @@ def trusted_known_hosts_path(path: str) -> str:
     Raises:
         ValueError: With a human-readable reason when the file is unacceptable.
     """
+    return _trusted_file(path, "SSH known_hosts file", _check_ssh_path_characters)
+
+
+def trusted_ca_bundle_path(path: str) -> str:
+    """Resolve a ca_bundle and check that nobody else can change it.
+
+    The CA bundle decides which servers receive the tokens, and requests, git
+    and git-lfs open it again by path for every new TLS connection. The rules
+    are trusted_known_hosts_path()'s without its ssh character allowlist
+    (requests and git take the path as it is): the RESOLVED path is
+    returned, every ancestor directory must be owned by the current user or
+    root and not group- or world-writable unless sticky, and the file must be
+    a regular file owned by the current user or root and not group- or
+    world-writable.
+
+    Raises:
+        ValueError: With a human-readable reason when the file is unacceptable.
+    """
+    return _trusted_file(path, "CA bundle")
+
+
+def _trusted_file(
+    path: str, what: str, check_characters: Optional[Callable[[Path, str], None]] = None
+) -> str:
+    """The rules of trusted_known_hosts_path() and trusted_ca_bundle_path() for a
+    file named `what` in messages; check_characters(resolved, what) runs right
+    after the path is resolved. Returns the resolved path; raises ValueError."""
     uid = os.getuid()
     try:
         real = Path(path).resolve(strict=True)
         st = real.stat()
     except (OSError, RuntimeError):  # RuntimeError: symlink loop on older Pythons
-        raise ValueError(f"SSH known_hosts file not found: {path}")
-    _check_ssh_path_characters(real, "SSH known_hosts file")
+        raise ValueError(f"{what} not found: {path}")
+    if check_characters is not None:
+        check_characters(real, what)
     for directory in reversed(real.parents):  # "/" first
         dst = directory.stat()
         if dst.st_uid not in (uid, 0):
             raise ValueError(
-                f"directory {directory} of SSH known_hosts file {path} is owned by uid "
+                f"directory {directory} of {what} {path} is owned by uid "
                 f"{dst.st_uid}, not by the current user or root"
             )
         if dst.st_mode & 0o022 and not dst.st_mode & stat.S_ISVTX:
             raise ValueError(
-                f"directory {directory} of SSH known_hosts file {path} is group- or "
+                f"directory {directory} of {what} {path} is group- or "
                 "world-writable without the sticky bit (others could replace the file)"
             )
     if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"SSH known_hosts file is not a regular file: {path}")
+        raise ValueError(f"{what} is not a regular file: {path}")
     if st.st_uid not in (uid, 0):
         raise ValueError(
-            f"SSH known_hosts file {path} is owned by uid {st.st_uid}, "
-            "not by the current user or root"
+            f"{what} {path} is owned by uid {st.st_uid}, not by the current user or root"
         )
     if st.st_mode & 0o022:
-        raise ValueError(
-            f"SSH known_hosts file {path} is group- or world-writable; run chmod go-w on it"
-        )
+        raise ValueError(f"{what} {path} is group- or world-writable; run chmod go-w on it")
     return str(real)
 
 
@@ -890,7 +940,9 @@ class GitLabServerConfig(BaseModel):
                    access token with the 'api' scope. Used for the REST API and,
                    through the credential helper, for git over HTTPS.
         username:  HTTPS username sent with the token for git. Default 'oauth2'.
-        ca_bundle: Optional PEM CA bundle for servers with an internal CA.
+        ca_bundle: Optional PEM CA bundle for servers with an internal CA; it
+                   must pass trusted_ca_bundle_path() when gitlab_api.client_for()
+                   and auth.build_auth_env() use it.
         allowed_redirect_hosts: Hostnames (no scheme, port or path) the API
                    client may follow a GET redirect to on another origin,
                    typically the object storage GitLab sends export downloads

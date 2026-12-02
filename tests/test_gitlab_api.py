@@ -1552,19 +1552,48 @@ class TestClientFor:
         with pytest.raises(GitLabAPIError, match="NOPE"):
             client_for(SimpleNamespace(url=BASE, token_env="NOPE", ca_bundle=None))
 
-    def test_builds_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_builds_client(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setenv("TOK", "glpat-client-for")
+        bundle = tmp_path / "ca.pem"
+        bundle.write_text("")
+        link = tmp_path / "link.pem"
+        link.symlink_to(bundle)
         c = client_for(
             SimpleNamespace(
                 url=BASE,
                 token_env="TOK",
-                ca_bundle="/ca.pem",
+                ca_bundle=str(link),
                 allowed_redirect_hosts=["minio.internal"],
             )
         )
         assert c.api == API
-        assert c._session.verify == "/ca.pem"
+        assert c._session.verify == str(bundle.resolve())  # the file that was checked
         assert c._redirect_hosts == frozenset({"minio.internal"})
+
+    @pytest.mark.parametrize("problem", ["folder", "file", "missing"])
+    def test_untrusted_ca_bundle_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, problem: str
+    ) -> None:
+        """Security audit (SEC1): a CA bundle others can replace lets them pick
+        which server receives the admin token."""
+        monkeypatch.setenv("TOK", "glpat-client-for")
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        bundle = shared / "ca.pem"
+        if problem != "missing":
+            bundle.write_text("")
+        if problem == "folder":
+            shared.chmod(0o777)
+        elif problem == "file":
+            bundle.chmod(0o666)
+        server = SimpleNamespace(
+            url=BASE, token_env="TOK", ca_bundle=str(bundle), allowed_redirect_hosts=[]
+        )
+        try:
+            with pytest.raises(GitLabAPIError, match=f"ca_bundle of {BASE}: .*CA bundle"):
+                client_for(server)
+        finally:
+            shared.chmod(0o700)
 
 
 class TestNoSignedUrlInMessages:

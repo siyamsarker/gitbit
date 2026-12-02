@@ -22,7 +22,7 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 ## Connections
 
-**TLS certificates are always checked**, for git, git-lfs and the GitLab API. There is no option to turn this off. For a server with an internal or self-signed certificate, point `ca_bundle` at the PEM file of the CA that signed it.
+**TLS certificates are always checked**, for git, git-lfs and the GitLab API. There is no option to turn this off. For a server with an internal or self-signed certificate, point `ca_bundle` at the PEM file of the CA that signed it. That file decides which servers receive your tokens, and git and the API client read it again for every connection. So, as for `known_hosts_file`, Gitbit refuses a `ca_bundle` that someone else could change: the file must be owned by you or root and not writable by your group or everyone, and so must every folder above it (a sticky folder such as `/tmp` is fine). Gitbit resolves symbolic links and uses the real path of the file it checked. `gitbit validate` reports a `ca_bundle` that breaks these rules; the mirroring commands then stop that repository, and `preflight`, `migrate` and `verify` stop before they connect.
 
 **Your git config cannot weaken this.** Before each network step to an `https://` or `http://` remote, Gitbit asks git which settings apply to that exact URL. It stops the repository if anything would turn certificate checks off, change TLS in another way (for example `http.sslCAInfo` or `http.sslCert`), add headers or cookies, or rewrite the URL (`url.<base>.insteadOf`). Proxy, timeout and similar settings are fine.
 

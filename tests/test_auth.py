@@ -266,10 +266,14 @@ class TestBuildAuthEnv:
         )
         assert result["GIT_CONFIG_KEY_0"] == "http.sslVerify"
 
-    def test_ca_bundle_sets_git_ssl_cainfo(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_ca_bundle_sets_git_ssl_cainfo(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        if not ancestors_trusted(tmp_path / "x"):
+            pytest.skip("this machine's temp directory has untrusted ancestors")
         monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
-        auth = AuthConfig(type="https", token_env="MY_TOKEN", ca_bundle="/etc/ca.pem")
-        assert build_auth_env(auth, {}, url=URL)["GIT_SSL_CAINFO"] == "/etc/ca.pem"
+        bundle = tmp_path / "ca.pem"
+        bundle.write_text("")
+        auth = AuthConfig(type="https", token_env="MY_TOKEN", ca_bundle=str(bundle))
+        assert build_auth_env(auth, {}, url=URL)["GIT_SSL_CAINFO"] == str(bundle.resolve())
         assert "GIT_SSL_CAINFO" not in build_auth_env(None, {})
 
     def test_https_missing_token_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -761,6 +765,100 @@ class TestKnownHostsFileTrust:
         uid = os.getuid()
         monkeypatch.setattr("gitbit.config.os.getuid", lambda: uid + 4242)
         build_auth_env(self._auth(hosts), {})
+
+
+class TestCaBundleTrust:
+    """Security audit (SEC1): the CA bundle decides which servers receive the
+    tokens, and git, git-lfs and requests read it again for every connection.
+    Like known_hosts_file, it is refused when anyone but the user or root
+    could change it or a folder above it."""
+
+    @pytest.fixture(autouse=True)
+    def _needs_trusted_tmp(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        if not ancestors_trusted(tmp_path / "x"):
+            pytest.skip("this machine's temp directory has untrusted ancestors")
+        monkeypatch.setenv("MY_TOKEN", "glpat-abcdef")
+
+    def _auth(self, path, kind: str = "https") -> AuthConfig:
+        token = "MY_TOKEN" if kind == "https" else None
+        return AuthConfig(type=kind, token_env=token, ca_bundle=str(path))
+
+    def _bundle(self, tmp_path):
+        d = tmp_path / "certs"
+        d.mkdir(mode=0o700)
+        f = d / "ca.pem"
+        f.write_text("")
+        f.chmod(0o644)
+        return f
+
+    def test_resolved_path_is_passed(self, tmp_path) -> None:
+        bundle = self._bundle(tmp_path)
+        link = tmp_path / "link.pem"
+        link.symlink_to(bundle)
+        env = build_auth_env(self._auth(link), {}, url=URL)
+        assert env["GIT_SSL_CAINFO"] == str(bundle.resolve())
+
+    @pytest.mark.parametrize("kind", ["https", "ssh"])
+    def test_writable_folder_without_sticky_bit_refused(self, tmp_path, kind: str) -> None:
+        bundle = self._bundle(tmp_path)
+        bundle.parent.chmod(0o777)
+        try:
+            with pytest.raises(AuthError, match="directory .* of CA bundle .*-writable"):
+                build_auth_env(self._auth(bundle, kind), {}, url=URL)
+            bundle.parent.chmod(0o1777)  # sticky, like /tmp: others cannot replace the file
+            build_auth_env(self._auth(bundle, kind), {}, url=URL)
+        finally:
+            bundle.parent.chmod(0o700)
+
+    @pytest.mark.parametrize("mode", [0o620, 0o602, 0o666])
+    def test_group_or_world_writable_file_refused(self, tmp_path, mode: int) -> None:
+        bundle = self._bundle(tmp_path)
+        bundle.chmod(mode)
+        with pytest.raises(AuthError, match="CA bundle .* is group- or world-writable"):
+            build_auth_env(self._auth(bundle), {}, url=URL)
+
+    def test_file_owned_by_another_user_refused(self, tmp_path, monkeypatch) -> None:
+        import os
+        from pathlib import Path
+
+        bundle = self._bundle(tmp_path).resolve()
+        real_stat = Path.stat
+
+        def stat_with_foreign_leaf(self, *args, **kwargs):
+            result = real_stat(self, *args, **kwargs)
+            if self != bundle:
+                return result
+            fields = list(result[:10])
+            fields[4] = result.st_uid + 4242
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(Path, "stat", stat_with_foreign_leaf)
+        with pytest.raises(AuthError, match="CA bundle .* is owned by uid"):
+            build_auth_env(self._auth(bundle), {}, url=URL)
+
+    def test_folder_owned_by_another_user_refused(self, tmp_path, monkeypatch) -> None:
+        bundle = self._bundle(tmp_path)
+        uid = bundle.stat().st_uid
+        monkeypatch.setattr("gitbit.config.os.getuid", lambda: uid + 4242)
+        with pytest.raises(AuthError, match="directory .* of CA bundle .* is owned by uid"):
+            build_auth_env(self._auth(bundle), {}, url=URL)
+
+    @pytest.mark.parametrize("kind", ["missing", "directory"])
+    def test_missing_or_not_a_file_refused(self, tmp_path, kind: str) -> None:
+        target = tmp_path / "ca.pem"
+        if kind == "directory":
+            target.mkdir()
+        with pytest.raises(AuthError, match="CA bundle"):
+            build_auth_env(self._auth(target), {}, url=URL)
+
+    def test_path_characters_ssh_refuses_are_fine(self, tmp_path) -> None:
+        """No ssh character allowlist: git and requests take the path as it is."""
+        d = tmp_path / "my certs %h"
+        d.mkdir(mode=0o700)
+        bundle = d / "ca.pem"
+        bundle.write_text("")
+        env = build_auth_env(self._auth(bundle), {}, url=URL)
+        assert env["GIT_SSL_CAINFO"] == str(bundle.resolve())
 
 
 class TestChildEnv:
