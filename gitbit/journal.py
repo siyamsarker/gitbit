@@ -47,12 +47,14 @@ every destination ref still holds a value gitbit wrote (migrate.
 _check_destination_unchanged). A rerun that would export and import again
 over that import (the source changed) first needs the same, deleted refs
 included (migrate.check_before_reimport); once that check passed, `dest_refs`
-holds what it found, so a rerun after a new export or import that did not
-finish checks again. None: not recorded (an upload is pending, the
-import was finished by a later run's wait, listing the destination right after
-the import failed, or the journal is older than this field); the parity push
-then keeps the deletion guard, and a new export over a finished import is
-refused.
+holds what it found, through the new upload, so a rerun after a new export or
+import that did not finish checks again; if only a later run sees that import
+finish, it checks against this record plus the new snapshot. The listing right
+after a finished import replaces it. None: not recorded (a first or forced
+import was finished by a later run's wait or is still pending, listing the
+destination right after the import failed, or the journal is older than this
+field); the parity push then keeps the deletion guard, and a new export over a
+finished import is refused.
 
 A journal is only used for the migration it was written for: its source and
 target paths and both server URLs must match the configuration (mismatch()),

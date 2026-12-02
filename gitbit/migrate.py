@@ -732,7 +732,12 @@ def import_project(
 
     Once the upload is accepted, the journal records the new
     project's ID and created_at, so a failed or interrupted wait leaves the
-    destination recognisable as gitbit's own import. If GitLab's import of
+    destination recognisable as gitbit's own import. journal.dest_refs is left
+    as it is: the result of check_before_reimport for the project this upload
+    replaces, or None (a new or empty destination, or --force-overwrite). A
+    failed import leaves that project as it was, and a later run that sees the
+    import finish checks the destination against it plus the new snapshot,
+    whose values the new import wrote (_check_destination_unchanged). If GitLab's import of
     the upload failed, the upload - a project at '<target path>-<hex>'
     holding a copy of the repository - is deleted when it is provably
     gitbit's own (_discard_failed_upload); what happened is added to the
@@ -792,7 +797,6 @@ def import_project(
     pid = int(created["id"])
     journal.record_import(created)
     journal.uploads.append(pid)
-    journal.dest_refs = None  # recorded again once this import finished
     journal.complete("import_started")
     _save(ctx, journal)
     try:
@@ -1243,7 +1247,9 @@ def _record_destination(
 ) -> None:
     """Record in the journal the destination refs gitbit's import just wrote, for
     each side the parity step pushes (a source without commits has no
-    destination repository: GitLab creates none)."""
+    destination repository: GitLab creates none). The record kept through the
+    upload is dropped first, so a listing that fails leaves no record."""
+    journal.dest_refs = None
     journal.dest_refs = {kind: _destination_refs(ctx, project, kind) for kind, _ in _pushed(snap)}
     _save(ctx, journal)
 
@@ -1906,6 +1912,14 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
             f"{no_record}if that import finished, the rerun may push with {guard}, or, if the "
             "source changed, stop before exporting again and name that command"
         )
+    elif journal.imported and journal.uploads:
+        # The upload followed a passed check_before_reimport, whose record was kept.
+        hint += (
+            f"{own}, so --force-overwrite is not needed; the rerun stops before the git parity "
+            "step if refs were added or moved on the destination since gitbit last checked "
+            "them, or before exporting or importing again if refs were added, moved or "
+            "deleted there"
+        )
     elif no_record and stage == "freeze":
         hint += (
             f"{no_record}the rerun stops before exporting again and names the "
@@ -2032,6 +2046,9 @@ def migrate_project(
             # The destination is not gitbit's import: start over (an export
             # archive of the unchanged source may still be re-used).
             journal.imported = {}
+            # A record of an earlier destination never applies to this one: a
+            # first import (new or empty destination) uploads with none.
+            journal.dest_refs = None
             journal.dest_precreated = plan.dest is not None
             journal.dest_name = _expected_name(plan)
             journal.stages = [s for s in journal.stages if s in ("snapshot", "export")]

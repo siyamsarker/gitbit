@@ -3617,6 +3617,86 @@ class TestReimportKeepsDestinationChanges(_DestinationRecord):
         assert result.success, result.message
         assert self._exports() == exports + 1
 
+    def test_a_failed_new_import_keeps_the_check(self, world: World, mocker: Any) -> None:
+        """Review (SEC2 round 1): the upload cleared the record, so after a failed
+        new import (GitLab keeps the original project; the upload is deleted) the
+        next retry imported again without a check."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        result = world.run()
+        assert not result.success and world.dst.calls == ["import", "import", "delete"]
+        assert self._data()["dest_refs"] is not None
+        world.dst.import_statuses = [{"import_status": "finished"}]
+        world.dst_refs[self.USER_REF] = "e" * 40  # someone pushes meanwhile
+        result = world.run()
+        assert not result.success and f"({self.USER_REF})" in result.message
+        assert world.dst.calls == ["import", "import", "delete"]  # nothing imported
+        del world.dst_refs[self.USER_REF]
+        assert world.run().success
+        assert world.dst.calls == ["import", "import", "delete", "import"]
+
+    def _pending_checked_upload(self, mocker: Any) -> RepoResult:
+        """A re-import whose check passed, with GitLab still importing the upload."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        still = mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("x"))
+        result = self.world.run()
+        mocker.stop(still)
+        assert self._data()["uploads"] and self._data()["dest_refs"] is not None
+        return result
+
+    def test_an_upload_a_later_run_saw_finish_keeps_the_check(
+        self, world: World, mocker: Any
+    ) -> None:
+        """The record kept through the upload describes the project before it; the
+        finished import holds the new snapshot's values, which are allowed too."""
+        self._pending_checked_upload(mocker)
+        result = world.run()  # waits for the upload, then resumes at the parity step
+        assert result.success, result.message
+        assert self._allow_deletions() == [True]  # checked, so no guard needed
+
+    def test_an_upload_a_later_run_saw_finish_then_a_change_is_refused(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._pending_checked_upload(mocker)
+        world.dst_refs[self.USER_REF] = "e" * 40  # pushed after the new import finished
+        result = world.run()
+        assert not result.success and f"({self.USER_REF})" in result.message
+        assert world.sync.call_count == 0
+
+    def test_hint_with_a_pending_checked_upload_names_both_stops(
+        self, world: World, mocker: Any
+    ) -> None:
+        assert self._pending_checked_upload(mocker).message == (
+            "x; to retry: gitbit migrate -c migrate.json --retry-failed - it waits for the "
+            "import GitLab may still be running (or imports again if it failed). The "
+            "destination is gitbit's own import (journal), so --force-overwrite is not "
+            "needed; the rerun stops before the git parity step if refs were added or moved "
+            "on the destination since gitbit last checked them, or before exporting or "
+            "importing again if refs were added, moved or deleted there"
+        )
+
+    def test_a_failed_listing_after_a_new_import_leaves_no_old_record(
+        self, world: World, mocker: Any
+    ) -> None:
+        """The record kept through the upload describes the project before it: once
+        the new import finished, only a new listing replaces it."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        real = migrate._destination_refs
+
+        def listing(ctx: Any, project: Any, kind: str) -> dict:
+            if world.dst.calls.count("import") == 2:
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return real(ctx, project, kind)
+
+        mocker.patch("gitbit.migrate._destination_refs", side_effect=listing)
+        result = world.run()
+        assert not result.success and "timed out" in result.message
+        data = self._data()
+        assert data["stages"][-1] == "import" and data["dest_refs"] is None
+
     def test_changed_wiki_stops_the_reimport(self, world: World, mocker: Any) -> None:
         world.src_wiki = {"refs/heads/main": "d" * 40}
         world.archive.wiki_refs = dict(world.src_wiki)
