@@ -43,11 +43,13 @@ from .compat import check_compatibility
 from .config import MigrationProject
 from .exceptions import GitMirrorError, OperationCancelled
 from .fsutil import size_text
-from .journal import load_journal
+from .journal import Journal, load_journal
 from .migrate import (
     ARCHIVE_SUFFIX,
     MigrationContext,
     ProjectPlan,
+    ReimportRefused,
+    check_before_reimport,
     force_overwrite_command,
     is_upload_path,
     resolve,
@@ -566,44 +568,105 @@ def _leftover_findings(
     return out
 
 
-def _source_changed(
-    ctx: MigrationContext, project: MigrationProject, recorded: Optional[dict[str, Any]]
-) -> bool:
-    """True if the source's snapshot now differs from the journal's: migrate then
-    exports and imports again instead of resuming at the git parity step. A
-    source that cannot be read counts as unchanged (the caller then warns)."""
+def _reimport_finding(
+    ctx: MigrationContext, project: MigrationProject, journal: Journal, unfinished: str
+) -> Optional[Finding]:
+    """For gitbit's own unfinished import: what migrate's check before a new export
+    over it (migrate.check_before_reimport) will say, or None if migrate does
+    not export again (it resumes at the git parity step) or has nothing to check.
+
+    Only a journal whose import finished, or whose last check's result is
+    recorded (dest_refs after a new export that did not finish), costs requests:
+    the source snapshot, and the destination's refs if migrate would export
+    again. A source that cannot be read counts as unchanged (logged; migrate
+    then fails at its own snapshot).
+
+    An error with migrate's own message when refs changed or no record exists
+    (it blocks migrate); a warning if the destination's refs cannot be listed
+    (migrate checks them again); otherwise info: the project is exported and
+    imported again, which replaces the destination's data.
+    """
+    if not (journal.done("import") or journal.dest_refs is not None):
+        return None
     try:
-        return asdict(snapshot(ctx, project)) != recorded
+        current = snapshot(ctx, project)
     except OperationCancelled:
         raise
     except GitMirrorError as e:
         logger.warning("[%s] Cannot take the source snapshot: %s", project.name, e)
-        return False
+        return None
+    if journal.done("import") and asdict(current) == journal.snapshot:
+        return None  # resumed at the parity step
+    again = (
+        unfinished + "resumes it: the source changed since gitbit's import, so it exports "
+        "and imports the project again, which replaces the destination's data."
+    )
+    try:
+        check_before_reimport(ctx, project, current, journal)
+    except ReimportRefused as e:
+        return Finding("error", project.name, str(e))
+    except OperationCancelled:
+        raise
+    except GitMirrorError as e:
+        return Finding(
+            "warning",
+            project.name,
+            f"{again} Gitbit could not list the destination's refs to check that nobody "
+            f"changed them ({e}); migrate checks them before it exports",
+        )
+    return Finding(
+        "info",
+        project.name,
+        f"{again} No branch, tag or other ref changed there since that import; issues, "
+        "merge requests and other data are not compared",
+    )
+
+
+def _own_unfinished(ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan) -> bool:
+    """True if the project's journal shows the destination is gitbit's own unfinished
+    import (a local file read). migrate checks such a destination before importing
+    again even when it counts as empty (migrate.check_before_reimport), so its
+    finding comes from _existing_data_finding."""
+    journal = load_journal(ctx.work_dir, project.name)
+    return journal is not None and journal.owns(plan.dest) and journal.status != "succeeded"
 
 
 def _existing_data_finding(
     ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
 ) -> Finding:
-    """The destination holds data and --force-overwrite was not given.
+    """The destination holds data, or is gitbit's own unfinished import
+    (_own_unfinished), and --force-overwrite was not given.
 
-    Fine (info) when the project's journal shows it is gitbit's own,
-    unfinished import: migrate resumes it, and stops before the parity push if
+    Info when gitbit's upload may still be importing (the project at the target
+    path is that upload, or gitbit's own import an overwrite upload replaces):
+    migrate waits for it first. Fine (info) when the project's journal shows it
+    is gitbit's own, unfinished import: migrate resumes it, and stops before the parity push if
     the destination's refs changed since the import. When the import finished
-    and the source changed since (_source_changed, the only case that reads
-    the source), migrate exports and imports again instead (info, saying it
-    replaces the destination's data). A warning when the import finished but
-    the journal has no record of the destination's refs (for example a 0.6.0
-    journal): that push keeps the deletion guard, which still lets a few
-    deletions through. Otherwise an error naming the exact
-    command that replaces the destination's data (migrate.force_overwrite_command,
-    with the config path as given).
+    and the source changed since, migrate exports and imports again instead,
+    after checking the destination (_reimport_finding, the only case that
+    reads the source or lists the destination): an error with migrate's own
+    refusal when refs changed there or the journal has no record of them,
+    else info saying it replaces the destination's data. A warning when the
+    import finished but the journal has no record of the destination's refs
+    (for example a 0.6.0 journal) and the source is unchanged: that push
+    keeps the deletion guard, which still lets a few deletions through. When
+    no import finished, info: migrate imports again. Otherwise an error naming
+    the exact command that replaces the destination's data
+    (migrate.force_overwrite_command, with the config path as given).
     """
     force = (
         f"run: {force_overwrite_command(ctx, project.source_path)} - this replaces the "
         "destination's data with the source project's"
     )
     journal = load_journal(ctx.work_dir, project.name)
-    if journal is not None and plan.dest is not None and int(plan.dest["id"]) in journal.uploads:
+    # An overwrite upload is imported into a temporary project, so the target path
+    # still shows the project it replaces (gitbit's own): migrate waits for it first.
+    if (
+        journal is not None
+        and plan.dest is not None
+        and journal.uploads
+        and (int(plan.dest["id"]) in journal.uploads or journal.owns(plan.dest))
+    ):
         return Finding(
             "info",
             project.name,
@@ -617,15 +680,10 @@ def _existing_data_finding(
                 f"{journal.status} at {journal.failed_stage or 'an unknown stage'}); migrate "
             )
             # Only a finished import resumes at the parity step, and only while the
-            # source is unchanged; the snapshot is taken for such journals alone.
-            if journal.done("import") and _source_changed(ctx, project, journal.snapshot):
-                return Finding(
-                    "info",
-                    project.name,
-                    unfinished + "resumes it: the source changed since gitbit's import, so it "
-                    "exports and imports the project again, which replaces the destination's "
-                    "data, including any changes made there since that import",
-                )
+            # source is unchanged; otherwise migrate checks the destination first.
+            reimport = _reimport_finding(ctx, project, journal, unfinished)
+            if reimport is not None:
+                return reimport
             if journal.done("import") and journal.dest_refs is None:
                 # migrate._check_destination_unchanged cannot check this destination.
                 return Finding(
@@ -636,11 +694,18 @@ def _existing_data_finding(
                     "the deletion guard, which can still delete or reset a few branches or "
                     "tags changed on the destination since then",
                 )
+            if journal.done("import"):
+                return Finding(
+                    "info",
+                    project.name,
+                    unfinished + "resumes it, and stops before the git parity step if refs were "
+                    "added or moved on the destination since gitbit's import",
+                )
+            # No import finished: nothing to compare the destination with.
             return Finding(
                 "info",
                 project.name,
-                unfinished + "resumes it, and stops before the git parity step if refs were "
-                "added or moved on the destination since gitbit's import",
+                unfinished + "imports the project again, which replaces the destination's data",
             )
         return Finding(
             "error",
@@ -678,7 +743,7 @@ def _project_checks(
     if plan.dest is None:
         out.append(Finding("info", project.name, f"will create {project.target_path}"))
         out.extend(_name_clash(ctx, project, plan))
-    elif plan.dest_is_empty:
+    elif plan.dest_is_empty and (ctx.force_overwrite or not _own_unfinished(ctx, project, plan)):
         out.append(
             Finding("info", project.name, f"will overwrite empty project {project.target_path}")
         )

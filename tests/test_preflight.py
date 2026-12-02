@@ -221,8 +221,9 @@ class TestProject:
     CHANGED = (
         "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
         "resumes it: the source changed since gitbit's import, so it exports and imports "
-        "the project again, which replaces the destination's data, including any changes "
-        "made there since that import"
+        "the project again, which replaces the destination's data. No branch, tag or other "
+        "ref changed there since that import; issues, merge requests and other data are "
+        "not compared"
     )
 
     def _failed_at_parity(self, world: World) -> None:
@@ -243,13 +244,18 @@ class TestProject:
     def _own(self, world: World, level: str) -> list[str]:
         return [m for m in messages(run(world), level) if "holds gitbit" in m]
 
-    def test_no_guard_warning_when_the_source_changed_since_the_import(self, world: World) -> None:
+    def test_no_record_and_a_changed_source_is_an_error(self, world: World) -> None:
         """Review (SEC1 round 1): migrate re-exports and re-imports when the source
-        changed, so the parity-resume warning did not apply."""
+        changed, so the parity-resume warning did not apply. SEC2: without a record
+        of the destination's refs migrate refuses that re-import; preflight says so,
+        as an error that blocks migrate."""
+        from tests.test_migrate import NO_RECORD
+
         self._journal_without_recorded_refs(world)
         world.src_refs["refs/heads/main"] = "e" * 40
-        assert self._own(world, "warning") == []
-        assert self._own(world, "info") == [self.CHANGED]
+        findings = run(world)
+        assert [m for m in messages(findings, "warning") if "holds gitbit" in m] == []
+        assert messages(findings, "error") == [NO_RECORD]
 
     def test_recorded_refs_and_a_changed_source_say_it_exports_again(self, world: World) -> None:
         """Review (SEC1 round 2): with recorded refs the line said the rerun stops
@@ -259,6 +265,167 @@ class TestProject:
         world.src_refs["refs/heads/main"] = "e" * 40
         assert self._own(world, "warning") == []
         assert self._own(world, "info") == [self.CHANGED]
+
+    @pytest.mark.parametrize("change", ["added", "deleted"])
+    def test_destination_change_and_a_changed_source_is_an_error(
+        self, world: World, change: str
+    ) -> None:
+        """SEC2: migrate refuses to export and import again over a destination whose
+        refs changed since gitbit's import; preflight blocks with the same advice."""
+        from tests.test_migrate import FORCE
+
+        self._failed_at_parity(world)
+        if change == "added":
+            world.dst_refs["refs/heads/dst-user"] = "e" * 40
+            ref = "refs/heads/dst-user"
+        else:
+            del world.dst_refs["refs/tags/v1"]
+            ref = "refs/tags/v1 (deleted)"
+        world.src_refs["refs/heads/main"] = "e" * 40
+        findings = run(world)
+        assert [m for m in messages(findings, "info") if "holds gitbit" in m] == []
+        assert messages(findings, "error") == [
+            "'g/app' changed on the destination since gitbit's import: 1 ref(s) added, moved "
+            f"or deleted there ({ref}). The source changed too, so the rerun would export and "
+            "import the project again, which replaces the destination's data, those changes "
+            "included; gitbit stops before exporting. Find out who changed the project. To "
+            f"replace it with the source project anyway (this discards those changes): {FORCE}"
+        ]
+        assert world.src.calls.count("schedule") == 1  # preflight exports nothing
+
+    def test_wiki_edited_on_an_otherwise_empty_destination_is_an_error(self, world: World) -> None:
+        """Review (SEC2 round 1): gitbit's own import that counts as empty (no
+        commits, issues or merge requests) said 'will overwrite empty project',
+        although migrate checks it like any import of its own."""
+        world.src_refs = {}
+        world.archive.repo_refs = {}
+        world.dst_repo_missing = True
+        world.sp.update(empty_repo=True, default_branch=None)
+        for resource in ("issues", "merge_requests"):
+            world.src.set(world.sp, resource, [])
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._failed_at_parity(world)
+        dest = world.dst._find("g/app")
+        assert dest is not None
+        dest["empty_repo"] = True  # GitLab created no repository
+        world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+        world.src_wiki["refs/heads/main"] = "8" * 40  # the source changes too
+        findings = run(world)
+        assert not [m for m in messages(findings, "info") if "empty project" in m]
+        errors = messages(findings, "error")
+        assert len(errors) == 1 and "(wiki refs/heads/main)" in errors[0]
+
+    @pytest.mark.parametrize("forced", [False, True])
+    def test_pending_overwrite_upload_says_migrate_waits(
+        self, world: World, mocker: Any, forced: bool
+    ) -> None:
+        """Review (SEC2 round 1): an overwrite upload is imported into a temporary
+        project, so the target path still shows the project it replaces, and the
+        line said migrate imports again; migrate first waits for the upload."""
+        from gitbit import migrate
+
+        self._failed_at_parity(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        world.archive.repo_refs = dict(world.src_refs)
+        world.ctx.force_overwrite = forced
+        still = mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("x"))
+        assert not world.run().success
+        mocker.stop(still)
+        world.ctx.force_overwrite = False
+        listed = mocker.patch("gitbit.migrate._destination_refs")
+        assert [m for m in messages(run(world), "info") if "g/app " in m[:6]] == [
+            "g/app may still be importing gitbit's earlier upload; migrate waits for it"
+        ]
+        assert listed.call_count == 0
+
+    def test_destination_change_with_an_unchanged_source_is_left_to_the_resume_check(
+        self, world: World, mocker: Any
+    ) -> None:
+        """The source is unchanged: migrate resumes at the git parity step, which
+        has its own check; preflight lists nothing on the destination."""
+        from gitbit import migrate
+
+        self._failed_at_parity(world)
+        world.dst_refs["refs/heads/dst-user"] = "e" * 40
+        spy = mocker.patch("gitbit.migrate._destination_refs", wraps=migrate._destination_refs)
+        assert self._own(world, "info") == [
+            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+            "resumes it, and stops before the git parity step if refs were added or moved on "
+            "the destination since gitbit's import"
+        ]
+        assert spy.call_count == 0
+
+    def test_destination_listed_only_for_a_finished_import_and_a_changed_source(
+        self, world: World, mocker: Any
+    ) -> None:
+        from gitbit import migrate
+
+        spy = mocker.patch("gitbit.migrate._destination_refs", wraps=migrate._destination_refs)
+        run(world)  # no journal
+        self._failed_at_parity(world)
+        spy.reset_mock()
+        run(world)  # source unchanged
+        assert spy.call_count == 0
+        world.src_refs["refs/heads/main"] = "e" * 40
+        run(world)
+        assert sorted(c.args[2] for c in spy.call_args_list) == ["repo", "wiki"]
+
+    def test_unreadable_destination_is_a_warning(self, world: World, mocker: Any) -> None:
+        from gitbit.exceptions import GitOperationError
+
+        self._failed_at_parity(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        mocker.patch("gitbit.migrate._destination_refs", side_effect=GitOperationError("timed out"))
+        assert self._own(world, "warning") == [
+            "g/app holds gitbit's own unfinished import (journal: failed at parity); migrate "
+            "resumes it: the source changed since gitbit's import, so it exports and imports "
+            "the project again, which replaces the destination's data. Gitbit could not list "
+            "the destination's refs to check that nobody changed them (timed out); migrate "
+            "checks them before it exports"
+        ]
+
+    def test_an_interruption_while_listing_the_destination_stops_preflight(
+        self, world: World, mocker: Any
+    ) -> None:
+        from gitbit.exceptions import OperationCancelled
+
+        self._failed_at_parity(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        mocker.patch("gitbit.migrate._destination_refs", side_effect=OperationCancelled("stop"))
+        with pytest.raises(OperationCancelled):
+            run(world)
+
+    def test_cut_off_reexport_is_checked_like_migrate(self, world: World) -> None:
+        """After a re-export cut off, migrate checks the destination against what its
+        last check found (journal.dest_refs) whether the source changed again or not."""
+        self._failed_at_parity(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        world.archive.repo_refs = dict(world.src_refs)
+        world.src.export_statuses = ["started", "failed"]
+        assert not world.run().success  # checked, then the new export failed
+        world.src.export_statuses = ["finished"]
+        assert [m.split("; migrate ")[1] for m in self._own(world, "info")] == [
+            self.CHANGED.split("; migrate ")[1]
+        ]
+        world.dst_refs["refs/heads/dst-user"] = "e" * 40
+        errors = messages(run(world), "error")
+        assert len(errors) == 1 and "(refs/heads/dst-user)" in errors[0]
+
+    def test_import_that_did_not_finish_says_the_import_replaces_the_data(
+        self, world: World, mocker: Any
+    ) -> None:
+        from gitbit import migrate
+
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        assert not world.run().success  # GitLab's failed import is at the target path
+        spy = mocker.patch("gitbit.preflight.snapshot", wraps=migrate.snapshot)
+        assert self._own(world, "info") == [
+            "g/app holds gitbit's own unfinished import (journal: failed at import); migrate "
+            "imports the project again, which replaces the destination's data"
+        ]
+        assert spy.call_count == 0
 
     def test_source_snapshot_only_for_an_unfinished_finished_import(
         self, world: World, mocker: Any

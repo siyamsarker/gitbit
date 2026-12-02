@@ -69,8 +69,13 @@ class World:
         self.dst.namespaces.add("g")
         # The exported archive carries the source project's name (project.json).
         self.dst.archive_project_name = "App"
-        # Import copies the source project data, like a real GitLab import.
+        # Import copies the source project data, like a real GitLab import. An
+        # overwrite imports into a temporary project, so the refs at the target
+        # path change only when it finishes and is swapped in (a failed one
+        # leaves the existing project as it was).
         original_import = self.dst.import_project
+        original_finish = self.dst.finish_import
+        pending_refs: dict[int, dict[str, str]] = {}
 
         def import_and_copy(archive: str, **kw: Any) -> dict:
             created = original_import(archive, **kw)
@@ -78,10 +83,18 @@ class World:
                 {k: self.sp[k] for k in ("description", "default_branch")}
             )
             self.dst.data[created["id"]] = copy.deepcopy(self.src.data[self.sp["id"]])
-            self.dst_refs.update(self.src_refs)
+            if kw.get("overwrite"):
+                pending_refs[created["id"]] = dict(self.src_refs)
+            else:
+                self.dst_refs.update(self.src_refs)
             return created
 
+        def finish_and_copy(project_id: int) -> None:
+            original_finish(project_id)
+            self.dst_refs.update(pending_refs.pop(project_id, {}))
+
         self.dst.import_project = import_and_copy  # type: ignore[method-assign]
+        self.dst.finish_import = finish_and_copy  # type: ignore[method-assign]
 
         self.src_refs = dict(REFS)
         self.dst_refs: dict[str, str] = {}
@@ -1587,7 +1600,10 @@ class TestOverwriteGuardBoundToTheUpload:
         self._during_download(world, lambda: world.dst.set(empty, "issues", [{}]))
         result = world.run()
         assert not result.success and world.dst.imports == []
-        assert "it now holds data (commits, issues or merge requests)" in result.message
+        assert (
+            "it now holds data (branches, tags, wiki pages, issues or merge requests)"
+            in result.message
+        )
         assert empty["id"] in world.dst.projects
 
     def test_unchanged_targets_are_overwritten(self, world: World) -> None:
@@ -1613,7 +1629,7 @@ class TestDestIsEmptyFailsClosed:
     ) -> None:
         existing = world.dst.add_project("g/app", name="App", empty_repo=True)
         del world.dst.data[existing["id"]][resource]  # GitLab answers 404
-        assert migrate.dest_is_empty(world.dst, existing) is False  # type: ignore[arg-type]
+        assert migrate.dest_is_empty(world.ctx, world.project, existing) is False
         assert f"cannot list the {resource.replace('_', ' ')}" in caplog.text
         result = world.run()
         assert not result.success and world.dst.imports == []
@@ -1621,9 +1637,234 @@ class TestDestIsEmptyFailsClosed:
 
     def test_lists_with_no_items_prove_it_empty(self, world: World) -> None:
         existing = world.dst.add_project("g/app", name="App", empty_repo=True)
-        assert migrate.dest_is_empty(world.dst, existing) is True  # type: ignore[arg-type]
+        assert migrate.dest_is_empty(world.ctx, world.project, existing) is True
         existing["empty_repo"] = False
-        assert migrate.dest_is_empty(world.dst, existing) is False  # type: ignore[arg-type]
+        assert migrate.dest_is_empty(world.ctx, world.project, existing) is False
+
+
+def _ambiguous_wiki(mocker: Any, while_: Any = lambda: True) -> None:
+    """The destination wiki answers with GitLab's ambiguous not-found while `while_()`
+    is true (World's fake answers everything else)."""
+    listed = migrate._ls.side_effect
+
+    def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+        if url == f"{DST_URL}/g/app.wiki.git" and while_():
+            raise GitOperationError(
+                "Command failed (exit 128): git ls-remote -- https://new.example.com/g/"
+                "app.wiki.git\nstderr: remote: The project you were looking for could not "
+                "be found or you don't have permission to view it.\nfatal: repository "
+                "'https://new.example.com/g/app.wiki.git/' not found"
+            )
+        return listed(url, auth, timeout, **kw)
+
+    mocker.patch("gitbit.migrate._ls", side_effect=ls)
+
+
+class TestDestIsEmptyChecksTheWiki:
+    """Review (SEC2 round 1): dest_is_empty looked at commits, issues and merge
+    requests only, so a project someone created with wiki pages but no commits
+    was overwritten, wiki and all, without --force-overwrite."""
+
+    WIKI = f"{DST_URL}/g/app.wiki.git"
+
+    def _precreated(self, world: World) -> dict:
+        return world.dst.add_project("g/app", name="App", empty_repo=True)
+
+    def _listed(self, mocker: Any) -> list[str]:
+        """Record every URL git ls-remote is run for (World's fake answers)."""
+        urls: list[str] = []
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            urls.append(url)
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        return urls
+
+    def test_wiki_pages_are_data(self, world: World) -> None:
+        self._precreated(world)
+        world.dst_wiki = {"refs/heads/main": "9" * 40}
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert result.message.startswith(
+            "destination project 'g/app' already contains data that gitbit did not import "
+            "(no matching journal); refusing to overwrite it. Only if that data may be "
+            "destroyed: gitbit migrate -c migrate.json --only g/app --force-overwrite"
+        )
+
+    def test_wiki_pages_are_data_for_preflight_too(self, world: World, mocker: Any) -> None:
+        from gitbit.preflight import run_preflight
+
+        mocker.patch("gitbit.preflight.git_ops.ensure_git_version")
+        mocker.patch("gitbit.preflight.git_ops.lfs_available", return_value=True)
+        mocker.patch("gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=10**12))
+        self._precreated(world)
+        world.dst_wiki = {"refs/heads/main": "9" * 40}
+        findings = run_preflight(world.ctx, world.cfg.projects)
+        assert not [f for f in findings if "empty project" in f.message]
+        assert [f.message for f in findings if f.level == "error"] == [
+            "g/app already contains data that gitbit did not import (no matching journal); "
+            "refusing to overwrite it. Only if that data may be destroyed, run: gitbit "
+            "migrate -c migrate.json --only g/app --force-overwrite - this replaces the "
+            "destination's data with the source project's"
+        ]
+
+    def test_unreadable_wiki_is_data(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._precreated(world)
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == self.WIKI:
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with caplog.at_level(logging.WARNING):
+            result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "already contains data that gitbit did not import" in result.message
+        assert "cannot read the wiki of destination project g/app" in caplog.text
+        assert "timed out" in caplog.text
+
+    @pytest.mark.parametrize("answer", ["missing", "gitlab-not-found", "no-refs"])
+    def test_no_wiki_is_empty(self, world: World, mocker: Any, answer: str) -> None:
+        self._precreated(world)
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == self.WIKI and world.dst.imports == []:
+                if answer == "missing":
+                    raise RemoteNotFoundError("fatal: repository '…wiki.git/' not found")
+                if answer == "gitlab-not-found":
+                    raise GitOperationError(
+                        "Command failed (exit 128)\nstderr: remote: The project you were "
+                        "looking for could not be found or you don't have permission to "
+                        "view it.\nfatal: repository 'x' not found"
+                    )
+                return {}
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        existing = world.dst._find("g/app")
+        assert existing is not None
+        world.dst.set(existing, "wikis", [])  # the API confirms an ambiguous answer
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.imports[0]["overwrite"] is True
+
+    DISABLED = {"wiki_access_level": "disabled"}
+
+    @pytest.mark.parametrize(
+        "wikis, attrs, wiki_size, empty",
+        [
+            ([], {}, None, True),  # the API lists no pages
+            ([{"slug": "home"}], {}, 0, False),  # the API lists pages git could not read
+            (None, {}, 0, False),  # 404 for an enabled wiki: cannot tell
+            # 404 because the wiki feature is disabled, which keeps an existing wiki
+            # repository: only the statistics can show there is none.
+            (None, DISABLED, 0, True),
+            (None, DISABLED, 4096, False),
+            (None, DISABLED, None, False),  # no statistics (non-administrator token)
+            (None, DISABLED, "0", False),  # not a number
+        ],
+    )
+    def test_gitlabs_ambiguous_answer_needs_the_api(
+        self,
+        world: World,
+        mocker: Any,
+        caplog: pytest.LogCaptureFixture,
+        wikis: Any,
+        attrs: dict,
+        wiki_size: Any,
+        empty: bool,
+    ) -> None:
+        """Security review (SEC2 rounds 1 and 2): GitLab's 'could not be found or you
+        don't have permission' answer also comes for a wiki the token cannot read,
+        so it alone is no proof of an empty wiki (only RemoteNotFoundError is)."""
+        existing = self._precreated(world)
+        existing.update(attrs)
+        if wikis is not None:
+            world.dst.set(existing, "wikis", wikis)
+        if wiki_size is not None:
+            existing["statistics"]["wiki_size"] = wiki_size
+        _ambiguous_wiki(mocker)
+        with caplog.at_level(logging.WARNING):
+            assert migrate.dest_is_empty(world.ctx, world.project, existing) is empty
+        if not empty:
+            assert "cannot read the wiki of destination project g/app" in caplog.text
+            assert "its API does not confirm that it has none" in caplog.text
+        if attrs and not empty:  # why the statistics did not confirm it
+            reason = (
+                f"wiki_size is {wiki_size} bytes"
+                if isinstance(wiki_size, int)
+                else "no valid wiki_size in its statistics"
+            )
+            assert f"destination project g/app: {reason}" in caplog.text
+
+    def test_wiki_page_added_during_the_export_stops_the_upload(self, world: World) -> None:
+        self._precreated(world)
+        original = world.src.download_export
+
+        def download(project_id: int, dest: str, **kw: Any) -> int:
+            world.dst_wiki = {"refs/heads/main": "9" * 40}
+            return original(project_id, dest, **kw)
+
+        world.src.download_export = download  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "it now holds data (branches, tags, wiki pages, issues or merge requests)" in (
+            result.message
+        )
+
+    def test_an_interruption_while_reading_the_wiki_stops(self, world: World, mocker: Any) -> None:
+        from gitbit.exceptions import OperationCancelled
+
+        existing = self._precreated(world)
+        mocker.patch("gitbit.migrate._destination_refs", side_effect=OperationCancelled("stop"))
+        with pytest.raises(OperationCancelled):
+            migrate.dest_is_empty(world.ctx, world.project, existing)
+
+    def test_wiki_listed_only_for_a_destination_that_looks_empty(
+        self, world: World, mocker: Any
+    ) -> None:
+        urls = self._listed(mocker)
+        migrate.resolve(world.ctx, world.project)  # no destination
+        assert self.WIKI not in urls
+        existing = world.dst.add_project("g/app", name="App")  # it has commits
+        migrate.resolve(world.ctx, world.project)
+        assert self.WIKI not in urls
+        existing["empty_repo"] = True
+        migrate.resolve(world.ctx, world.project)
+        assert urls.count(self.WIKI) == 1
+        assert urls.count(f"{DST_URL}/g/app.git") == 1  # and the repository, once
+
+    def test_tags_only_project_is_data(self, world: World) -> None:
+        """Review (SEC2 round 2): GitLab's empty_repo means 'no branches', so a
+        project with tags only counted as empty and was overwritten."""
+        self._precreated(world)
+        world.dst_refs = {"refs/tags/keep-me": "e" * 40}
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "already contains data that gitbit did not import" in result.message
+
+    def test_unreadable_repository_is_data(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        existing = self._precreated(world)
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == f"{DST_URL}/g/app.git":
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        with caplog.at_level(logging.WARNING):
+            assert migrate.dest_is_empty(world.ctx, world.project, existing) is False
+        assert "cannot read the repository of destination project g/app" in caplog.text
 
 
 class TestDownloadRetry:
@@ -3116,13 +3357,9 @@ class TestKeepExports:
         assert migrate.project_archives(str(tmp_path), name) == [files[i] for i in mine]
 
 
-class TestResumeKeepsDestinationChanges:
-    """Security audit (SEC1): a plain --retry-failed after a failure after the
-    import resumed at the git parity step and pushed with the deletion guard
-    off, so branches and tags added or moved on the destination since gitbit's
-    import were deleted or rewound. The journal now records the destination's
-    refs right after the import; a resume at the parity step pushes unguarded
-    only while every destination ref still holds a value gitbit wrote."""
+class _DestinationRecord:
+    """Helpers for the tests of the destination refs the journal records after
+    gitbit's import (migrate._check_destination_unchanged, check_before_reimport)."""
 
     USER_REF = "refs/heads/dst-user"
 
@@ -3169,6 +3406,20 @@ class TestResumeKeepsDestinationChanges:
 
     def _allow_deletions(self) -> list[Any]:
         return [c.kwargs["allow_deletions"] for c in self.world.sync.call_args_list]
+
+    def _drop_recorded_refs(self) -> None:
+        data = json.loads(self._journal_file().read_text())
+        del data["dest_refs"]  # as gitbit 0.6.0 wrote it
+        self._journal_file().write_text(json.dumps(data))
+
+
+class TestResumeKeepsDestinationChanges(_DestinationRecord):
+    """Security audit (SEC1): a plain --retry-failed after a failure after the
+    import resumed at the git parity step and pushed with the deletion guard
+    off, so branches and tags added or moved on the destination since gitbit's
+    import were deleted or rewound. The journal now records the destination's
+    refs right after the import; a resume at the parity step pushes unguarded
+    only while every destination ref still holds a value gitbit wrote."""
 
     def test_recorded_after_the_import(self, world: World) -> None:
         assert world.run().success
@@ -3250,6 +3501,41 @@ class TestResumeKeepsDestinationChanges:
         result = world.run()
         assert not result.success and world.sync.call_count == 0
         assert "wiki refs/heads/main" in result.message
+
+    @pytest.mark.parametrize("confirmed", [True, False])
+    def test_ambiguous_destination_wiki_needs_the_api_before_the_resume(
+        self, world: World, mocker: Any, confirmed: bool
+    ) -> None:
+        """Review (SEC2 round 2): GitLab's ambiguous not-found (also a proxy's or a
+        passing server error's answer) made the destination wiki look empty, and
+        the resumed push, which may work a moment later, forced and pruned wiki
+        refs changed on the destination."""
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._fail_once("parity", mocker)
+        _ambiguous_wiki(mocker, while_=lambda: world.sync.call_count == 0)
+        dest = world.dst._find("g/app")
+        assert dest is not None
+        if not confirmed:
+            world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+            del world.dst.data[dest["id"]]["wikis"]  # the API answers 404 too
+        result = world.run()
+        if confirmed:  # the API says the wiki has no pages: nothing to keep there
+            assert result.success, result.message
+            assert self._allow_deletions() == [True, True]  # repository and wiki
+        else:
+            assert not result.success and world.sync.call_count == 0
+            assert result.message == (
+                "GitLab answered 'not found' for the destination wiki of 'g/app', and its "
+                "API does not confirm that it has none (the token may lack access, or a "
+                "proxy answered), so gitbit cannot tell what is there. Resuming the git "
+                "parity step could delete or reset refs changed there since gitbit's "
+                "import, so gitbit stops. Check the destination project. To replace it "
+                "with the source project anyway (this discards whatever is there; it "
+                "exports and imports again): gitbit migrate -c migrate.json --only g/app "
+                "--force-overwrite"
+            )
 
     def test_empty_source_lists_no_destination_repository(self, world: World, mocker: Any) -> None:
         """GitLab creates no repository when it imports a project without commits."""
@@ -3344,47 +3630,6 @@ class TestResumeKeepsDestinationChanges:
             "destination since that import" in result.message
         )
 
-    def _drop_recorded_refs(self) -> None:
-        data = json.loads(self._journal_file().read_text())
-        del data["dest_refs"]  # as gitbit 0.6.0 wrote it
-        self._journal_file().write_text(json.dumps(data))
-
-    def test_retry_hint_without_recorded_refs_says_the_guard_stays_on(
-        self, world: World, mocker: Any
-    ) -> None:
-        """Review (SEC1 round 1): the hint promised the rerun stops on destination
-        changes, which it cannot check without recorded refs."""
-        self._fail_once("parity", mocker)
-        self._drop_recorded_refs()
-        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
-        result = world.run()
-        assert result.message == (
-            "git parity sync of g__app failed: boom; to retry: gitbit migrate -c migrate.json "
-            "--retry-failed - it resumes at the git parity step if the source is unchanged, "
-            "else exports and imports again. The destination is gitbit's own import (journal), "
-            "but the journal has no record of its refs after that import, so the rerun pushes "
-            "with the deletion guard on; if the guard stops it, the message names the "
-            "--force-overwrite command"
-        )
-
-    def test_retry_hint_while_gitlab_still_imports_says_the_guard_may_stay_on(
-        self, world: World, mocker: Any
-    ) -> None:
-        """Review (SEC1 round 2): with an upload whose import was not seen to end,
-        the next run waits for it (_settle_uploads) and resumes at the parity step
-        without recorded refs, so it cannot stop on destination changes."""
-        mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("busy"))
-        result = world.run()
-        data = json.loads(self._journal_file().read_text())
-        assert data["uploads"] and data["dest_refs"] is None
-        assert result.message == (
-            "busy; to retry: gitbit migrate -c migrate.json --retry-failed - it waits for the "
-            "import GitLab may still be running (or imports again if it failed). The "
-            "destination is gitbit's own import (journal), but the journal has no record of "
-            "its refs after that import, so the rerun may push with the deletion guard on; if "
-            "the guard stops it, the message names the --force-overwrite command"
-        )
-
     def test_guarded_resume_refused_names_force_overwrite_not_allow_deletions(
         self, world: World, mocker: Any
     ) -> None:
@@ -3447,3 +3692,624 @@ class TestResumeKeepsDestinationChanges:
         self._fail_once("parity", mocker)
         self._edit_journal(dest_refs=bad)
         assert journal.load_journal(world.cfg.global_config.work_dir, "g__app") is None
+
+
+FORCE = "gitbit migrate -c migrate.json --only g/app --force-overwrite"
+
+NO_RECORD = (
+    "'g/app' is gitbit's own import, and the source changed since, so the rerun would export "
+    "and import the project again, which replaces the destination's data. The journal has no "
+    "record of the destination's refs right after that import (for example, gitbit 0.6.0 or "
+    "older wrote it, only a later run saw that import finish, or the destination could not "
+    "be listed right after it), so gitbit cannot tell whether anyone changed the project on "
+    "the destination since then, and stops before exporting. Check the destination project. "
+    f"To replace it with the source project (this discards any changes made there): {FORCE}"
+)
+
+
+class TestReimportKeepsDestinationChanges(_DestinationRecord):
+    """Security (SEC2): after a failure after the import, someone changed the
+    destination and the source changed too. A plain --retry-failed then saw a
+    new source snapshot, exported and imported again over gitbit's own import,
+    and so replaced everything done on the destination since that import, with
+    no --force-overwrite. Before any new export over gitbit's own import, the
+    destination's refs are now checked like before a resumed parity push, and
+    a deleted ref counts too."""
+
+    def _source_changes(self) -> None:
+        world = self.world
+        world.src_refs["refs/heads/main"] = "e" * 40
+        world.archive.repo_refs = dict(world.src_refs)  # a new export has the new commit
+
+    def _exports(self) -> int:
+        return self.world.src.calls.count("schedule")
+
+    def _data(self) -> dict:
+        return json.loads(self._journal_file().read_text())
+
+    def _changed(self, change: str) -> str:
+        """Change the destination after gitbit's import; return the ref as named."""
+        refs = self.world.dst_refs
+        if change == "added":
+            refs[self.USER_REF] = "e" * 40
+            return self.USER_REF
+        if change == "moved":
+            refs["refs/tags/v1"] = "9" * 40
+            return "refs/tags/v1"
+        del refs["refs/tags/v1"]
+        return "refs/tags/v1 (deleted)"
+
+    @pytest.mark.parametrize("change", ["added", "moved", "deleted"])
+    @pytest.mark.parametrize("at", ["parity", "verify"])
+    def test_destination_change_then_a_source_change_stops_before_the_export(
+        self, world: World, mocker: Any, at: str, change: str
+    ) -> None:
+        self._fail_once(at, mocker)
+        before = self._data()
+        ref = self._changed(change)
+        self._source_changes()
+        exports = self._exports()
+        result = world.run()
+        assert not result.success
+        assert self._exports() == exports and world.dst.calls == ["import"]
+        assert world.sync.call_count == 0
+        assert result.message == (
+            "'g/app' changed on the destination since gitbit's import: 1 ref(s) added, moved "
+            f"or deleted there ({ref}). The source changed too, so the rerun would export and "
+            "import the project again, which replaces the destination's data, those changes "
+            "included; gitbit stops before exporting. Find out who changed the project. To "
+            f"replace it with the source project anyway (this discards those changes): {FORCE}"
+        )
+        data = self._data()  # the journal still knows the import and its refs
+        assert data["status"] == "failed" and data["failed_stage"] == "export"
+        for key in ("stages", "dest_refs", "snapshot", "imported", "archive"):
+            assert data[key] == before[key], key
+        assert not world.run().success and self._exports() == exports  # refused again
+        world.ctx.force_overwrite = True
+        result = world.run()
+        assert result.success, result.message
+        assert self._exports() == exports + 1 and world.dst.calls == ["import", "import"]
+        assert self.USER_REF not in world.dst_refs
+
+    def test_unchanged_destination_then_a_source_change_imports_again(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        exports = self._exports()
+        result = world.run()
+        assert result.success, result.message
+        assert self._exports() == exports + 1
+        assert world.dst.calls == ["import", "import"]
+        assert world.dst.imports[1]["overwrite"] is True
+
+    def test_refs_gitbit_wrote_do_not_stop_the_reimport(self, world: World, mocker: Any) -> None:
+        """A parity push writes the source's values: the old snapshot's (cut off
+        halfway), or a newer source's (the freeze check then failed). The new
+        export writes the current source's values too, so a ref holding one of
+        them, or missing where the current source has none, loses nothing.
+        GitLab's internal refs (exclude_refs) never count."""
+        self._fail_once("parity", mocker)
+        recorded = {"refs/heads/main": "0" * 40, "refs/tags/v1": "b" * 40}
+        self._edit_journal(dest_refs={"repo": recorded})
+        world.dst_refs.update({"refs/heads/main": "a" * 40, "refs/heads/new": "d" * 40})
+        world.dst_refs["refs/merge-requests/9/head"] = "f" * 40
+        del world.dst_refs["refs/tags/v1"]  # the source deleted it; the push pruned it
+        world.src_refs["refs/heads/new"] = "d" * 40
+        del world.src_refs["refs/tags/v1"]
+        world.archive.repo_refs = dict(world.src_refs)
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"]
+
+    def test_no_record_then_a_source_change_stops_before_the_export(
+        self, world: World, mocker: Any
+    ) -> None:
+        """A 0.6.0 journal, an import only a later run saw finish, or a failed
+        listing right after the import: gitbit cannot tell whether the
+        destination changed, so it does not replace it."""
+        self._fail_once("parity", mocker)
+        self._drop_recorded_refs()
+        self._source_changes()
+        exports = self._exports()
+        result = world.run()
+        assert not result.success
+        assert self._exports() == exports and world.dst.calls == ["import"]
+        assert result.message == NO_RECORD
+        assert self._data()["stages"][-1] == "import"  # kept for the next run
+        assert world.run().message == NO_RECORD
+        world.ctx.force_overwrite = True
+        assert world.run().success
+        assert world.dst.calls == ["import", "import"]
+
+    def test_no_record_and_an_unchanged_source_resume_with_the_guard_as_before(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        self._drop_recorded_refs()
+        result = world.run()
+        assert result.success, result.message
+        assert self._allow_deletions() == [False] and world.dst.calls == ["import"]
+
+    def test_import_a_later_run_saw_finish_then_a_source_change_is_refused(
+        self, world: World, mocker: Any
+    ) -> None:
+        """The upload is waited for as before (_settle_uploads); its import then
+        finished without a record of the destination's refs."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        world.ctx.force_overwrite = True
+        still = mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("x"))
+        assert not world.run().success  # the forced re-import's upload is pending
+        mocker.stop(still)
+        world.ctx.force_overwrite = False
+        world.src_refs["refs/heads/main"] = "7" * 40  # the source changes again
+        world.archive.repo_refs = dict(world.src_refs)
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and result.message == NO_RECORD
+        assert self._exports() == exports and world.dst.calls == ["import", "import"]
+        assert self._data()["uploads"] == []
+
+    def test_pending_upload_that_failed_is_imported_again_as_before(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        still = mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("x"))
+        assert not world.run().success  # the re-import's upload is pending
+        mocker.stop(still)
+        assert self._data()["uploads"]
+        world.dst.import_statuses = [
+            {"import_status": "failed", "import_error": "boom"},  # the pending upload
+            {"import_status": "finished"},
+        ]
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import", "delete", "import"]
+
+    def test_a_cut_off_reexport_is_checked_again(self, world: World, mocker: Any) -> None:
+        """The check passed and the new export failed: the next run checks the
+        destination against what this check found, not against nothing."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        world.src.export_statuses = ["started", "failed"]
+        result = world.run()
+        assert not result.success and "export of g/app failed" in result.message
+        data = self._data()
+        assert "import" not in data["stages"]
+        assert data["dest_refs"]["repo"] == {"refs/heads/main": "a" * 40, "refs/tags/v1": "b" * 40}
+        assert "the rerun stops before exporting or importing again if refs were added" in (
+            result.message
+        )
+        world.src.export_statuses = ["finished"]
+        world.dst_refs[self.USER_REF] = "e" * 40
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and f"({self.USER_REF})" in result.message
+        assert self._exports() == exports
+        del world.dst_refs[self.USER_REF]
+        result = world.run()
+        assert result.success, result.message
+        assert self._exports() == exports + 1
+
+    def test_a_failed_new_import_keeps_the_check(self, world: World, mocker: Any) -> None:
+        """Review (SEC2 round 1): the upload cleared the record, so after a failed
+        new import (GitLab keeps the original project; the upload is deleted) the
+        next retry imported again without a check."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        result = world.run()
+        assert not result.success and world.dst.calls == ["import", "import", "delete"]
+        assert self._data()["dest_refs"] is not None
+        world.dst.import_statuses = [{"import_status": "finished"}]
+        world.dst_refs[self.USER_REF] = "e" * 40  # someone pushes meanwhile
+        result = world.run()
+        assert not result.success and f"({self.USER_REF})" in result.message
+        assert world.dst.calls == ["import", "import", "delete"]  # nothing imported
+        del world.dst_refs[self.USER_REF]
+        assert world.run().success
+        assert world.dst.calls == ["import", "import", "delete", "import"]
+
+    def _pending_checked_upload(self, mocker: Any) -> RepoResult:
+        """A re-import whose check passed, with GitLab still importing the upload."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        still = mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("x"))
+        result = self.world.run()
+        mocker.stop(still)
+        assert self._data()["uploads"] and self._data()["dest_refs"] is not None
+        return result
+
+    def test_an_upload_a_later_run_saw_finish_keeps_the_check(
+        self, world: World, mocker: Any
+    ) -> None:
+        """The record kept through the upload describes the project before it; the
+        finished import holds the new snapshot's values, which are allowed too."""
+        self._pending_checked_upload(mocker)
+        result = world.run()  # waits for the upload, then resumes at the parity step
+        assert result.success, result.message
+        assert self._allow_deletions() == [True]  # checked, so no guard needed
+
+    def test_an_upload_a_later_run_saw_finish_then_a_change_is_refused(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._pending_checked_upload(mocker)
+        world.dst_refs[self.USER_REF] = "e" * 40  # pushed after the new import finished
+        result = world.run()
+        assert not result.success and f"({self.USER_REF})" in result.message
+        assert world.sync.call_count == 0
+
+    def test_hint_with_a_pending_checked_upload_names_both_stops(
+        self, world: World, mocker: Any
+    ) -> None:
+        assert self._pending_checked_upload(mocker).message == (
+            "x; to retry: gitbit migrate -c migrate.json --retry-failed - it waits for the "
+            "import GitLab may still be running (or imports again if it failed). The "
+            "destination is gitbit's own import (journal), so --force-overwrite is not "
+            "needed; the rerun stops before the git parity step if refs were added or moved "
+            "on the destination since gitbit last checked them, or before exporting or "
+            "importing again if refs were added, moved or deleted there"
+        )
+
+    def test_a_failed_listing_after_a_new_import_leaves_no_old_record(
+        self, world: World, mocker: Any
+    ) -> None:
+        """The record kept through the upload describes the project before it: once
+        the new import finished, only a new listing replaces it."""
+        self._fail_once("parity", mocker)
+        self._source_changes()
+        real = migrate._destination_refs
+
+        def listing(ctx: Any, project: Any, kind: str, **kw: Any) -> dict:
+            if world.dst.calls.count("import") == 2:
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return real(ctx, project, kind, **kw)
+
+        mocker.patch("gitbit.migrate._destination_refs", side_effect=listing)
+        result = world.run()
+        assert not result.success and "timed out" in result.message
+        data = self._data()
+        assert data["stages"][-1] == "import" and data["dest_refs"] is None
+
+    def test_changed_wiki_stops_the_reimport(self, world: World, mocker: Any) -> None:
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._fail_once("parity", mocker)
+        world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+        self._source_changes()
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and self._exports() == exports
+        assert "(wiki refs/heads/main)" in result.message
+
+    def test_wiki_pages_added_after_an_import_without_a_wiki_stop_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """The source had no wiki, so nothing was recorded for it; a new
+        export would still replace the destination's wiki."""
+        self._fail_once("parity", mocker)
+        assert "wiki" not in self._data()["dest_refs"]
+        world.dst_wiki = {"refs/heads/main": "9" * 40}
+        self._source_changes()
+        result = world.run()
+        assert not result.success and "(wiki refs/heads/main)" in result.message
+
+    def test_ambiguous_destination_wiki_the_api_cannot_confirm_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Security review (SEC2 round 1): the source had no wiki, so nothing was
+        recorded for it; GitLab's ambiguous not-found also comes for a wiki the
+        token cannot read, so 'no refs' there could hide pages added since."""
+        self._fail_once("parity", mocker)
+        _ambiguous_wiki(mocker)
+        del world.dst.data[self._dest()["id"]]["wikis"]  # the API answers 404 too
+        self._source_changes()
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and self._exports() == exports
+        assert world.dst.calls == ["import"]
+        assert result.message == (
+            "GitLab answered 'not found' for the destination wiki of 'g/app', and its API "
+            "does not confirm that it has none (the token may lack access, or a proxy "
+            "answered), so gitbit cannot tell what is there. Exporting and importing the "
+            "project again would replace it, so gitbit stops before exporting. Check the "
+            "destination project. To replace it with the source project anyway (this "
+            f"discards whatever is there): {FORCE}"
+        )
+
+    def test_ambiguous_destination_wiki_the_api_confirms_imports_again(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        _ambiguous_wiki(mocker, while_=lambda: len(world.dst.imports) < 2)
+        assert world.dst.data[self._dest()["id"]]["wikis"] == []  # the import copied none
+        self._source_changes()
+        result = world.run()
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"]
+
+    @pytest.mark.parametrize(
+        "empty_repo, repository_size, confirmed",
+        [
+            (True, 0, True),
+            (True, 5000, False),  # no branch, but tags (empty_repo means no branches)
+            (True, None, False),  # no statistics (they need an administrator's token)
+            (False, 0, False),
+        ],
+    )
+    def test_ambiguous_destination_repository_needs_the_api(
+        self,
+        world: World,
+        mocker: Any,
+        empty_repo: bool,
+        repository_size: Any,
+        confirmed: bool,
+    ) -> None:
+        """An empty source has no recorded repository refs; GitLab's ambiguous answer
+        for the destination repository counts as 'none' only when the API says the
+        repository has no branches (empty_repo) and holds nothing at all (its size
+        in the project statistics is 0)."""
+        self._empty_source()
+        self._fail_once("verify", mocker)
+        self._dest()["empty_repo"] = empty_repo
+        stats = self._dest()["statistics"]
+        if repository_size is not None:
+            stats["repository_size"] = repository_size
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == f"{DST_URL}/g/app.git" and len(world.dst.imports) < 2:
+                raise GitOperationError(
+                    "Command failed (exit 128)\nstderr: remote: The project you were looking "
+                    "for could not be found or you don't have permission to view it."
+                )
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        world.src_refs = {"refs/heads/main": "a" * 40}  # the source got its first commit
+        world.archive.repo_refs = dict(world.src_refs)
+        world.sp.update(empty_repo=False, default_branch="main")
+        result = world.run()
+        if confirmed:
+            assert world.dst.calls == ["import", "import"], result.message
+        else:
+            assert not result.success and world.dst.calls == ["import"]
+            assert result.message.startswith(
+                "GitLab answered 'not found' for the destination repository of 'g/app'"
+            )
+
+    def test_a_destination_gone_is_not_confirmed_empty(self, world: World) -> None:
+        assert migrate._confirmed_none(world.ctx, world.project, "wiki") is False
+
+    def test_wiki_false_lists_no_destination_wiki(self, world: World, mocker: Any) -> None:
+        world.project.wiki = False
+        self._fail_once("parity", mocker)
+        world.dst_wiki = {"refs/heads/main": "9" * 40}
+        self._source_changes()
+        assert world.run().success
+
+    def test_empty_source_then_a_push_to_the_destination_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """GitLab creates no repository for a source without commits, so the
+        record has no repository refs; refs pushed there later are not gitbit's.
+        The project has no issues or merge requests either: only the push makes
+        the destination hold data."""
+        self._empty_source()
+        self._fail_once("verify", mocker)
+        assert self._data()["dest_refs"] == {}
+        self._dest()["empty_repo"] = True  # GitLab created no repository
+        world.dst_refs[self.USER_REF] = "e" * 40  # someone pushed to the destination
+        self._dest()["empty_repo"] = False  # as GitLab reports it after that push
+        world.src_refs = {"refs/heads/main": "a" * 40}  # the source got its first commit
+        world.archive.repo_refs = dict(world.src_refs)
+        world.sp.update(empty_repo=False, default_branch="main")
+        result = world.run()
+        assert not result.success and f"({self.USER_REF})" in result.message
+        assert world.dst.calls == ["import"]
+
+    def _empty_source(self) -> None:
+        """A source project without commits, issues or merge requests."""
+        world = self.world
+        world.src_refs = {}
+        world.archive.repo_refs = {}
+        world.dst_repo_missing = True
+        world.sp.update(empty_repo=True, default_branch=None)
+        for resource in ("issues", "merge_requests"):
+            world.src.set(world.sp, resource, [])
+
+    def _dest(self) -> dict:
+        """The destination project itself (FakeGitLab.project() returns a copy)."""
+        found = self.world.dst._find("g/app")
+        assert found is not None
+        return found
+
+    def test_tag_pushed_to_an_empty_import_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC2 round 2): GitLab's empty_repo means 'no branches', so a tag
+        pushed to gitbit's import of an empty source left it looking empty, and the
+        check was skipped (before 2b11cda) or the project overwritten as empty."""
+        self._empty_source()
+        self._fail_once("verify", mocker)
+        self._dest()["empty_repo"] = True  # GitLab created no repository
+        world.dst_refs["refs/tags/keep-me"] = "e" * 40  # pushed; still no branch
+        world.src_refs = {"refs/heads/main": "a" * 40}  # the source got its first commit
+        world.archive.repo_refs = dict(world.src_refs)
+        world.sp.update(empty_repo=False, default_branch="main")
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and "(refs/tags/keep-me)" in result.message
+        assert self._exports() == exports and world.dst.calls == ["import"]
+        assert world.dst_refs["refs/tags/keep-me"] == "e" * 40
+
+    def test_deleted_tag_on_an_import_that_looks_empty_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Only check_before_reimport sees this: a source with a tag and no branch,
+        imported; the tag deleted on the destination leaves it with no refs at all
+        (dest_is_empty), yet differing from what gitbit's import left there."""
+        self._empty_source()
+        world.src_refs = {"refs/tags/v1": "b" * 40}
+        world.archive.repo_refs = dict(world.src_refs)
+        world.dst_repo_missing = False
+        self._fail_once("verify", mocker)
+        assert self._data()["dest_refs"] == {"repo": {"refs/tags/v1": "b" * 40}}
+        self._dest()["empty_repo"] = True  # a tag but no branch
+        del world.dst_refs["refs/tags/v1"]  # deleted on the destination
+        world.src_refs["refs/heads/main"] = "a" * 40  # the source got its first commit
+        world.archive.repo_refs = dict(world.src_refs)
+        world.sp.update(empty_repo=False, default_branch="main")
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and "(refs/tags/v1 (deleted))" in result.message
+        assert self._exports() == exports and world.dst.calls == ["import"]
+
+    def test_wiki_edited_on_an_otherwise_empty_destination_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC2 round 1): the check was skipped for a destination that
+        counted as empty (no commits, issues or merge requests), although its
+        wiki held pages the parity step pushed and someone edited since."""
+        self._empty_source()
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._fail_once("verify", mocker)
+        self._dest()["empty_repo"] = True  # GitLab created no repository
+        world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+        world.src_wiki["refs/heads/main"] = "8" * 40  # the source changes too
+        world.archive.wiki_refs = dict(world.src_wiki)
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and "(wiki refs/heads/main)" in result.message
+        assert self._exports() == exports and world.dst.calls == ["import"]
+        assert world.dst_wiki["refs/heads/main"] == "9" * 40
+
+    def test_listing_error_fails_without_forgetting_the_import(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        before = self._data()
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == f"{DST_URL}/g/app.git":
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        self._source_changes()
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and "timed out" in result.message
+        assert self._exports() == exports
+        assert self._data()["dest_refs"] == before["dest_refs"]
+        assert self._data()["stages"] == before["stages"]
+
+    # Retry hints (_retry_hint) for each journal state.
+
+    def test_hint_with_recorded_refs_names_both_stops(self, world: World) -> None:
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        assert world.run().message == (
+            "git parity sync of g__app failed: boom; to retry: gitbit migrate -c migrate.json "
+            "--retry-failed - it resumes at the git parity step if the source is unchanged, "
+            "else exports and imports again. The destination is gitbit's own import (journal), "
+            "so --force-overwrite is not needed; the rerun stops before the git parity step if "
+            "refs were added or moved on the destination since that import, or before "
+            "exporting again if refs were added, moved or deleted there"
+        )
+
+    def test_hint_without_recorded_refs_names_the_refusal_too(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        self._drop_recorded_refs()
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        assert world.run().message == (
+            "git parity sync of g__app failed: boom; to retry: gitbit migrate -c migrate.json "
+            "--retry-failed - it resumes at the git parity step if the source is unchanged, "
+            "else exports and imports again. The destination is gitbit's own import (journal), "
+            "but the journal has no record of its refs after that import, so if the source is "
+            "unchanged, the rerun pushes with the deletion guard on (if the guard stops it, "
+            "the message names the --force-overwrite command), and if the source changed, it "
+            "stops before exporting again and names that command"
+        )
+
+    def test_hint_with_a_pending_upload_names_both_outcomes(
+        self, world: World, mocker: Any
+    ) -> None:
+        mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("busy"))
+        result = world.run()
+        data = self._data()
+        assert data["uploads"] and data["dest_refs"] is None
+        assert result.message == (
+            "busy; to retry: gitbit migrate -c migrate.json --retry-failed - it waits for the "
+            "import GitLab may still be running (or imports again if it failed). The "
+            "destination is gitbit's own import (journal), but the journal has no record of "
+            "its refs after that import, so if that import finished, the rerun may push with "
+            "the deletion guard on (if the guard stops it, the message names the "
+            "--force-overwrite command), or, if the source changed, stop before exporting "
+            "again and name that command"
+        )
+
+    def _source_pushed_during_parity(self) -> None:
+        """The source changes while the parity step runs (the push copies it), so
+        verify passes and the freeze check fails."""
+        world = self.world
+
+        def push(repo: Any, mirrors_dir: str, **kw: Any) -> RepoResult:
+            for refs in (world.src_refs, world.dst_refs):
+                refs["refs/heads/main"] = "e" * 40
+            return RepoResult(repo.name, True, "ok")
+
+        world.sync.side_effect = push
+
+    def test_hint_after_a_failed_freeze_check_names_only_the_export_stop(
+        self, world: World
+    ) -> None:
+        self._source_pushed_during_parity()
+        result = world.run()
+        assert "source modified during migration" in result.message
+        assert result.message.endswith(
+            "it exports and imports the project again (the source changed). The destination "
+            "is gitbit's own import (journal), so --force-overwrite is not needed; the rerun "
+            "stops before exporting again if refs were added, moved or deleted on the "
+            "destination since that import"
+        )
+        world.archive.repo_refs = dict(world.src_refs)
+        result = world.run()  # the parity push wrote the newer source's value: gitbit's
+        assert result.success, result.message
+        assert world.dst.calls == ["import", "import"]
+
+    def test_hint_after_a_failed_freeze_check_without_a_record_names_the_refusal(
+        self, world: World, mocker: Any
+    ) -> None:
+        self._fail_once("parity", mocker)
+        self._drop_recorded_refs()
+        self._source_pushed_during_parity()
+        result = world.run()  # resumed with the guard on, then the freeze check failed
+        assert "source modified during migration" in result.message
+        assert result.message.endswith(
+            "it exports and imports the project again (the source changed). The destination "
+            "is gitbit's own import (journal), but the journal has no record of its refs "
+            "after that import, so the rerun stops before exporting again and names the "
+            "--force-overwrite command"
+        )
+        assert world.run().message == NO_RECORD
+
+    def test_hint_after_an_import_that_did_not_finish_says_it_replaces_the_data(
+        self, world: World
+    ) -> None:
+        world.dst.import_statuses = [{"import_status": "failed", "import_error": "boom"}]
+        result = world.run()
+        assert not result.success
+        assert result.message.endswith(
+            "to retry: gitbit migrate -c migrate.json --retry-failed - it imports the export "
+            "archive again if it is unchanged and recent, else exports and imports the project "
+            "again. The destination is gitbit's own import (journal), so --force-overwrite is "
+            "not needed; the new import replaces its data"
+        )
