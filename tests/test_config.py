@@ -1031,8 +1031,28 @@ class TestMigrationConfig:
                 {"source_path": "h/a", "dest_path": "g/a"},
             ]
         )
-        with pytest.raises(ConfigError, match="Duplicate project target path: g/a"):
+        with pytest.raises(ConfigError, match="Duplicate project target path.*: g/a, g/a"):
             load_migration_config(self._write(tmp_path, dup_dst))
+
+    def test_target_paths_differing_in_case_are_duplicates(self, tmp_path: Path) -> None:
+        """Security audit (SEC1): GitLab paths are case-insensitive, so 'g/App' and
+        'g/app' are one project; run in parallel, the later import replaced the
+        project the other had finished."""
+        from gitbit.config import load_migration_config
+
+        data = self._data(
+            projects=[
+                {"source_path": "g/app", "dest_path": "g/App"},
+                {"source_path": "g/other", "dest_path": "g/app"},
+                {"source_path": "g/x", "dest_path": "h/x"},
+            ]
+        )
+        with pytest.raises(
+            ConfigError,
+            match=r"Duplicate project target path \(compared ignoring case: GitLab paths are "
+            r"case-insensitive\): g/App, g/app$",
+        ):
+            load_migration_config(self._write(tmp_path, data))
 
     def test_missing_and_invalid_files(self, tmp_path: Path) -> None:
         from gitbit.config import load_migration_config

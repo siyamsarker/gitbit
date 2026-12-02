@@ -219,7 +219,7 @@ The `gitlab` block is required. `global` is optional.
 | `lfs` | `false` | Must be `true` if the project stores Git LFS files; otherwise the project fails before anything is exported. Needs git-lfs. |
 | `wiki` | `true` | Also copy and verify the project's wiki. |
 
-Paths have at least two parts (`group/project`) and use letters, digits and `_ . -`; each part starts with a letter, digit or `_`, and `..` is not allowed. Each project may appear only once, and two projects may not share a `dest_path`.
+Paths have at least two parts (`group/project`) and use letters, digits and `_ . -`; each part starts with a letter, digit or `_`, and `..` is not allowed. Each project may appear only once, and two projects may not share a destination path (`dest_path`, or `source_path` when `dest_path` is not set). Destination paths are compared ignoring upper and lower case, as GitLab does: `group/App` and `group/app` are the same project.
 
 `--only` and `--exclude` take the project's `source_path` (not its `dest_path`), for example `--only group/app`. In logs, state and file names a project is called by its `source_path` with `/` replaced by `__` (`group__app`).
 

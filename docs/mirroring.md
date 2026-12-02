@@ -208,6 +208,8 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 These changes are on the `main` branch and not yet in a release. If you run 0.6.0, you will notice them when you update:
 
 - **A `migrate` retry no longer removes changes pushed to the destination.** When a project failed after its import and someone then pushed branches or tags to the destination, the retry used to delete or reset them during the git sync. It now stops with `changed on the destination since gitbit's import` and names the `--force-overwrite` command. A journal written by 0.6.0 has no record to compare with: for such a project, `preflight` warns and the git sync keeps the safety net on. See [Retrying](gitlab-migration.md#retrying).
+- **`migrate` no longer replaces a project that appears during the export.** A new project is now imported without GitLab's overwrite option, so GitLab refuses the import if someone created a project at that path meanwhile. A project Gitbit was allowed to replace is looked up again right before the upload. Either way the project fails with a message that says what changed, and nothing is imported.
+- **Destination paths that differ only in case are refused.** `migrate.json` with `dest_path` values such as `group/App` and `group/app` now fails with `Duplicate project target path`. GitLab treats them as one project.
 
 ## Upgrading from 0.5.0
 

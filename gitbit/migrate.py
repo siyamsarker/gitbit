@@ -19,9 +19,13 @@ failure (the failure is recorded; nothing is assumed to have worked):
                  export still running on the source (e.g. from an
                  interrupted run) is waited for and never used; this run's
                  own export is scheduled after it ends (_schedule_export).
-  5. Import    — upload with overwrite=true (with a unique temporary name
-                 when overwriting, see temporary_name(): the finished project
-                 takes the existing project's name), wait, and fail on any
+  5. Import    — upload; overwrite=true only over the existing project the
+                 guard approved, after looking it up again
+                 (_check_target_unchanged), with a unique temporary name (see
+                 temporary_name(): the finished project takes the existing
+                 project's name). A new project is uploaded with
+                 overwrite=false, so GitLab refuses a path someone took
+                 meanwhile. Then wait, and fail on any
                  failed relation reported by GitLab. A failed upload that is
                  provably gitbit's own is deleted (_discard_failed_upload).
   6. Parity    — mirror the repo (and wiki) from source to destination with
@@ -656,6 +660,35 @@ def check_export(archive: str, snap: Snapshot, scheduled_at: Optional[float]) ->
             )
 
 
+def _check_target_unchanged(
+    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+) -> None:
+    """Right before an overwrite upload: the project at the target path must still
+    be the one the overwrite guard approved at resolve time (plan.dest), and an
+    empty one must still be empty. The export can take hours; a project another
+    user or tool put there meanwhile is never replaced implicitly. This narrows
+    the window to the upload itself; it cannot close it.
+
+    Raises:
+        MigrationError: The target path now holds another project or none, or the
+                        approved empty project now holds data.
+    """
+    now = ctx.dst.project(project.target_path)
+    approved = plan.dest or {}
+    if now is None:
+        change = "it no longer exists"
+    elif str(now.get("id")) != str(approved.get("id")):
+        change = f"it is now project ID {now.get('id')}, not {approved.get('id')}"
+    elif plan.dest_is_empty and not dest_is_empty(ctx.dst, now):
+        change = "it now holds data (commits, issues or merge requests)"
+    else:
+        return
+    raise MigrationError(
+        f"'{project.target_path}' changed on the destination while gitbit exported the "
+        f"project ({_server_text(change)}); nothing was imported. A rerun checks it again"
+    )
+
+
 def import_project(
     ctx: MigrationContext,
     project: MigrationProject,
@@ -665,9 +698,13 @@ def import_project(
 ) -> dict[str, Any]:
     """Import the archive into the destination and wait; return the new project.
 
-    A new project is given the source project's name. An existing
-    destination project (e.g. created empty by the user beforehand, or
-    gitbit's own earlier import) is overwritten with a unique temporary
+    A new project is given the source project's name and sent with
+    overwrite=false: if someone created a project at the target path after
+    resolve(), GitLab refuses the upload (an HTTP 4xx answer; tests/
+    fake_gitlab.py models it as HTTP 400), and the error says so. An
+    existing destination project (e.g. created empty by the user beforehand,
+    or gitbit's own earlier import) is looked up again first
+    (_check_target_unchanged), then overwritten with a unique temporary
     name (temporary_name()): GitLab refuses the existing project's own name,
     and before 19.6 fails an upload without a name in its import job (see
     GitLabClient.import_project). The finished project takes the existing
@@ -683,6 +720,7 @@ def import_project(
     error.
     """
     if plan.dest is not None:
+        _check_target_unchanged(ctx, project, plan)
         name = temporary_name(plan.path)
         # Logged so a project GitLab leaves under this name can be traced to this run.
         logger.info(
@@ -699,11 +737,21 @@ def import_project(
             namespace=plan.namespace,
             path=plan.path,
             name=name,
-            overwrite=True,
+            # Only over the project the guard approved: on the create path GitLab
+            # itself refuses a path someone took after resolve().
+            overwrite=plan.dest is not None,
             server_version=ctx.dst_version,
         )
     except GitLabAPIError as e:
         force = force_overwrite_command(ctx, project.source_path)
+        refused = e.status is not None and 400 <= e.status < 500  # nothing was imported
+        if plan.dest is None and refused and ctx.dst.project(project.target_path):
+            raise MigrationError(
+                f"'{project.target_path}' was created on the destination while gitbit "
+                f"exported the project (it did not exist when this run checked it), so "
+                f"GitLab refused the import ({e}); nothing was imported. Check that project: "
+                "a rerun refuses it if it holds data"
+            ) from e
         if plan.dest is None:
             raise MigrationError(
                 f"import upload failed: {e}. The server may still have started the import: "

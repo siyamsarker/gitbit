@@ -1000,6 +1000,11 @@ class GitLabPair(BaseModel):
 # never collide with gitbit's own '.partial' / '.wikis' directories.
 _PROJECT_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
 
+# A-Z -> a-z only. GitLab paths are ASCII and case-insensitive, so two target
+# paths that differ only in case name one project (migrate.same_path; this
+# module cannot import migrate, which imports it).
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
 
 class MigrationProject(BaseModel):
     """One project to migrate.
@@ -1132,7 +1137,8 @@ def load_migration_config(path: str) -> MigrationConfig:
         ConfigError: If the file is missing, is not valid JSON, fails schema
                      validation, or lists the same source or destination
                      project twice (source names are compared ignoring case:
-                     they are directory names).
+                     they are directory names; destination paths ignoring
+                     ASCII case, as GitLab compares them).
     """
     try:
         with open(path) as f:
@@ -1151,8 +1157,15 @@ def load_migration_config(path: str) -> MigrationConfig:
             "Duplicate project name (compared ignoring case: names are directory names): "
             + "; ".join(", ".join(group) for group in names)
         )
-    targets = [p.target_path for p in cfg.projects]
-    dupes = sorted({t for t in targets if targets.count(t) > 1})
+    targets: dict[str, list[str]] = {}
+    for project in cfg.projects:
+        targets.setdefault(project.target_path.translate(_ASCII_LOWER), []).append(
+            project.target_path
+        )
+    dupes = sorted(sorted(group) for group in targets.values() if len(group) > 1)
     if dupes:
-        raise ConfigError(f"Duplicate project target path: {', '.join(dupes)}")
+        raise ConfigError(
+            "Duplicate project target path (compared ignoring case: GitLab paths are "
+            "case-insensitive): " + "; ".join(", ".join(group) for group in dupes)
+        )
     return cfg

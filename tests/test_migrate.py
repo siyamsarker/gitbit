@@ -163,7 +163,9 @@ class TestHappyPath:
         assert world.src.calls == ["schedule", "download"]
         imported = world.dst.imports[0]
         assert imported["namespace"] == "g" and imported["path"] == "app"
-        assert imported["name"] == "App" and imported["overwrite"] is True
+        # A new project is created with overwrite=false: GitLab then refuses a path
+        # someone took after gitbit checked it (security audit SEC1).
+        assert imported["name"] == "App" and imported["overwrite"] is False
         assert imported["server_version"] == Version(16, 10, 0)
         report = json.loads((tmp_path / "work" / "reports" / "g__app.json").read_text())
         assert report["ok"] is True
@@ -1509,6 +1511,94 @@ class TestAfterImport:
         result = world.run()
         assert not result.success
         assert "import upload failed" in result.message and "--force-overwrite" in result.message
+
+
+class TestOverwriteGuardBoundToTheUpload:
+    """Security audit (SEC1): the overwrite guard ran once, at resolve time, but
+    every upload was sent with overwrite=true. A project that appeared at the
+    target path while gitbit exported was replaced without --force-overwrite."""
+
+    def _during_download(self, world: World, change: Any) -> None:
+        original = world.src.download_export
+
+        def download(project_id: int, dest: str, **kw: Any) -> int:
+            change()
+            return original(project_id, dest, **kw)
+
+        world.src.download_export = download  # type: ignore[method-assign]
+
+    def _theirs(self, world: World, name: str = "Theirs") -> dict:
+        theirs = world.dst.add_project("g/app", name=name)
+        world.dst.set(theirs, "issues", [{}] * 3)
+        return theirs
+
+    @pytest.mark.parametrize("name", ["Theirs", "App"])
+    def test_project_created_at_the_target_meanwhile_is_kept(self, world: World, name: str) -> None:
+        theirs: dict = {}
+        self._during_download(world, lambda: theirs.update(self._theirs(world, name)))
+        result = world.run()
+        assert not result.success
+        assert world.dst.imports[0]["overwrite"] is False
+        assert theirs["id"] in world.dst.projects  # not replaced
+        assert world.dst.project("g/app")["id"] == theirs["id"]
+        assert (
+            "'g/app' was created on the destination while gitbit exported the project"
+            in result.message
+        )
+        assert "nothing was imported" in result.message
+        # The retry finds it and refuses it as data gitbit did not import.
+        result = world.run()
+        assert not result.success and "did not import" in result.message
+        assert "--only g/app --force-overwrite" in result.message
+
+    def test_refused_create_without_a_project_at_the_target_keeps_the_old_message(
+        self, world: World
+    ) -> None:
+        def refuse(archive: str, **kw: Any) -> dict:
+            raise GitLabAPIError("POST /projects/import returned HTTP 400: bad", status=400)
+
+        world.dst.import_project = refuse  # type: ignore[method-assign]
+        result = world.run()
+        assert not result.success and "import upload failed" in result.message
+        assert "was created on the destination" not in result.message
+
+    def test_replaced_target_is_not_overwritten(self, world: World) -> None:
+        empty = world.dst.add_project("g/app", name="App", empty_repo=True)
+
+        def replace() -> None:
+            del world.dst.projects[empty["id"]]
+            self._theirs(world)
+
+        self._during_download(world, replace)
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "'g/app' changed on the destination while gitbit exported" in result.message
+        assert f"it is now project ID {empty['id'] + 1}, not {empty['id']}" in result.message
+
+    def test_deleted_target_is_not_overwritten(self, world: World) -> None:
+        empty = world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._during_download(world, lambda: world.dst.projects.pop(empty["id"]))
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "it no longer exists" in result.message
+
+    def test_empty_target_that_got_data_is_not_overwritten(self, world: World) -> None:
+        empty = world.dst.add_project("g/app", name="App", empty_repo=True)
+        self._during_download(world, lambda: world.dst.set(empty, "issues", [{}]))
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "it now holds data (commits, issues or merge requests)" in result.message
+        assert empty["id"] in world.dst.projects
+
+    def test_unchanged_targets_are_overwritten(self, world: World) -> None:
+        """The empty project approved at resolve time, and a project with data under
+        --force-overwrite, are still overwritten."""
+        world.dst.add_project("g/app", name="App", empty_repo=True)
+        assert world.run().success
+        assert world.dst.imports[0]["overwrite"] is True
+        world.ctx.force_overwrite = True
+        assert world.run().success
+        assert world.dst.imports[1]["overwrite"] is True
 
 
 class TestDownloadRetry:

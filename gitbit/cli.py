@@ -1244,7 +1244,7 @@ def migrate_cmd(
 
     \b
     Runs pre-flight first and stops on any error. Then, per project:
-      export -> download + integrity check -> import (overwrite=true)
+      export -> download + integrity check -> import
       -> git parity sync (repo + wiki, LFS) -> verify -> freeze check.
     The source must be frozen (no pushes or edits) while this runs.
     """
