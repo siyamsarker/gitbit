@@ -622,10 +622,20 @@ def _reimport_finding(
     )
 
 
+def _own_unfinished(ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan) -> bool:
+    """True if the project's journal shows the destination is gitbit's own unfinished
+    import (a local file read). migrate checks such a destination before importing
+    again even when it counts as empty (migrate.check_before_reimport), so its
+    finding comes from _existing_data_finding."""
+    journal = load_journal(ctx.work_dir, project.name)
+    return journal is not None and journal.owns(plan.dest) and journal.status != "succeeded"
+
+
 def _existing_data_finding(
     ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
 ) -> Finding:
-    """The destination holds data and --force-overwrite was not given.
+    """The destination holds data, or is gitbit's own unfinished import
+    (_own_unfinished), and --force-overwrite was not given.
 
     Fine (info) when the project's journal shows it is gitbit's own,
     unfinished import: migrate resumes it, and stops before the parity push if
@@ -724,7 +734,7 @@ def _project_checks(
     if plan.dest is None:
         out.append(Finding("info", project.name, f"will create {project.target_path}"))
         out.extend(_name_clash(ctx, project, plan))
-    elif plan.dest_is_empty:
+    elif plan.dest_is_empty and (ctx.force_overwrite or not _own_unfinished(ctx, project, plan)):
         out.append(
             Finding("info", project.name, f"will overwrite empty project {project.target_path}")
         )

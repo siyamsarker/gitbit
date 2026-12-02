@@ -3652,21 +3652,58 @@ class TestReimportKeepsDestinationChanges(_DestinationRecord):
         self, world: World, mocker: Any
     ) -> None:
         """GitLab creates no repository for a source without commits, so the
-        record has no repository refs; refs pushed there later are not gitbit's."""
-        world.src_refs = {}
-        world.archive.repo_refs = {}
-        world.dst_repo_missing = True
-        world.sp.update(empty_repo=True, default_branch=None)
+        record has no repository refs; refs pushed there later are not gitbit's.
+        The project has no issues or merge requests either: only the push makes
+        the destination hold data."""
+        self._empty_source()
         self._fail_once("verify", mocker)
         assert self._data()["dest_refs"] == {}
+        self._dest()["empty_repo"] = True  # GitLab created no repository
         world.dst_refs[self.USER_REF] = "e" * 40  # someone pushed to the destination
-        world.dst.project("g/app")["empty_repo"] = False
+        self._dest()["empty_repo"] = False  # as GitLab reports it after that push
         world.src_refs = {"refs/heads/main": "a" * 40}  # the source got its first commit
         world.archive.repo_refs = dict(world.src_refs)
         world.sp.update(empty_repo=False, default_branch="main")
         result = world.run()
         assert not result.success and f"({self.USER_REF})" in result.message
         assert world.dst.calls == ["import"]
+
+    def _empty_source(self) -> None:
+        """A source project without commits, issues or merge requests."""
+        world = self.world
+        world.src_refs = {}
+        world.archive.repo_refs = {}
+        world.dst_repo_missing = True
+        world.sp.update(empty_repo=True, default_branch=None)
+        for resource in ("issues", "merge_requests"):
+            world.src.set(world.sp, resource, [])
+
+    def _dest(self) -> dict:
+        """The destination project itself (FakeGitLab.project() returns a copy)."""
+        found = self.world.dst._find("g/app")
+        assert found is not None
+        return found
+
+    def test_wiki_edited_on_an_otherwise_empty_destination_stops_the_reimport(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC2 round 1): the check was skipped for a destination that
+        counted as empty (no commits, issues or merge requests), although its
+        wiki held pages the parity step pushed and someone edited since."""
+        self._empty_source()
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._fail_once("verify", mocker)
+        self._dest()["empty_repo"] = True  # GitLab created no repository
+        world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+        world.src_wiki["refs/heads/main"] = "8" * 40  # the source changes too
+        world.archive.wiki_refs = dict(world.src_wiki)
+        exports = self._exports()
+        result = world.run()
+        assert not result.success and "(wiki refs/heads/main)" in result.message
+        assert self._exports() == exports and world.dst.calls == ["import"]
+        assert world.dst_wiki["refs/heads/main"] == "9" * 40
 
     def test_listing_error_fails_without_forgetting_the_import(
         self, world: World, mocker: Any

@@ -293,6 +293,30 @@ class TestProject:
         ]
         assert world.src.calls.count("schedule") == 1  # preflight exports nothing
 
+    def test_wiki_edited_on_an_otherwise_empty_destination_is_an_error(self, world: World) -> None:
+        """Review (SEC2 round 1): gitbit's own import that counts as empty (no
+        commits, issues or merge requests) said 'will overwrite empty project',
+        although migrate checks it like any import of its own."""
+        world.src_refs = {}
+        world.archive.repo_refs = {}
+        world.dst_repo_missing = True
+        world.sp.update(empty_repo=True, default_branch=None)
+        for resource in ("issues", "merge_requests"):
+            world.src.set(world.sp, resource, [])
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        world.dst_wiki = dict(world.src_wiki)
+        self._failed_at_parity(world)
+        dest = world.dst._find("g/app")
+        assert dest is not None
+        dest["empty_repo"] = True  # GitLab created no repository
+        world.dst_wiki["refs/heads/main"] = "9" * 40  # a page edited on the destination
+        world.src_wiki["refs/heads/main"] = "8" * 40  # the source changes too
+        findings = run(world)
+        assert not [m for m in messages(findings, "info") if "empty project" in m]
+        errors = messages(findings, "error")
+        assert len(errors) == 1 and "(wiki refs/heads/main)" in errors[0]
+
     def test_destination_change_with_an_unchanged_source_is_left_to_the_resume_check(
         self, world: World, mocker: Any
     ) -> None:

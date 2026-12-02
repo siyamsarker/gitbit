@@ -1365,8 +1365,10 @@ def check_before_reimport(
     ctx: MigrationContext, project: MigrationProject, current: Snapshot, journal: Journal
 ) -> Optional[dict[str, dict[str, str]]]:
     """Before exporting and importing again over a destination that `journal` says is
-    gitbit's own import (the caller checked journal.owns(), and that neither
-    --force-overwrite was given nor the destination is provably empty).
+    gitbit's own import (the caller checked journal.owns(), and that
+    --force-overwrite was not given). Also for a destination that counts as
+    empty (dest_is_empty): that only looks at commits, issues and merge
+    requests, so it cannot tell that, say, a wiki page was edited.
 
     A new import replaces the whole project, so every change made on the
     destination since gitbit's import would be lost. Only refs are compared
@@ -2048,11 +2050,12 @@ def migrate_project(
         before = snapshot(ctx, project)
         changed = journal.snapshot != asdict(before)
         checked = None
-        if owned and not plan.dest_is_empty and not ctx.force_overwrite:
+        if owned and not ctx.force_overwrite:
             if changed or not journal.done("import"):
                 # Export and import again over gitbit's own import: only if nothing
-                # changed on the destination since. Before restart(), so a refusal
-                # keeps the journal's record for the next run.
+                # changed on the destination since, even if it counts as empty
+                # (dest_is_empty does not see every change, e.g. an edited wiki).
+                # Before restart(), so a refusal keeps the journal's record.
                 stage = "export"
                 checked = check_before_reimport(ctx, project, before, journal)
                 stage = "snapshot"
