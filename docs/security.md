@@ -50,7 +50,7 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 ## Output from servers
 
-Text that comes from GitLab or from git (error messages, `remote:` lines, issue titles in reports) is cleaned before it reaches your terminal, the log, the results file or a report. Terminal control sequences, which could recolour or rewrite your screen, and invisible characters, which could disguise text, are removed. Very long server messages are shortened.
+Text that comes from GitLab or from git (error messages, `remote:` lines, issue titles in reports) is cleaned before it reaches your terminal, the log, the results file or a report. Terminal control sequences, which could recolour or rewrite your screen, and invisible characters, which could disguise text, are removed. Very long server messages are shortened. In the log and on the screen, every line of an entry after the first is indented, so a server cannot add a line that looks like a log entry of its own (for another project, say); `gitbit logs` shows such lines with the entry they belong to.
 
 ## Protection against mass deletion
 

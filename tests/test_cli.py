@@ -1507,6 +1507,29 @@ class TestLogHelpers:
         assert len(lines) == 1
         assert "new entry" in lines[0]
 
+    def test_read_log_lines_drops_the_continuation_of_old_entries(self, tmp_path):
+        from datetime import datetime
+
+        from gitbit.cli import _read_log_lines
+
+        old_log, log_file = tmp_path / "gitbit.log.1", tmp_path / "gitbit.log"
+        old_log.write_text(
+            "2026-05-08T10:30:00 INFO     sync-all     [RepoA] old entry\n    old, line 2\n",
+            encoding="utf-8",
+        )
+        log_file.write_text(
+            "    continued from a file the rotation removed\n"
+            "2026-05-10T10:30:00 INFO     sync-all     [RepoA] new entry\n    new, line 2\n",
+            encoding="utf-8",
+        )
+        with patch("gitbit.cli._log_files", return_value=[old_log, log_file]):
+            lines = _read_log_lines(datetime(2026, 5, 9))
+        assert lines == [
+            "    continued from a file the rotation removed",
+            "2026-05-10T10:30:00 INFO     sync-all     [RepoA] new entry",
+            "    new, line 2",
+        ]
+
     def test_read_log_lines_oserror_returns_empty(self, tmp_path):
         from gitbit.cli import _read_log_lines
 
@@ -1614,6 +1637,89 @@ class TestLogsCmd:
             result = CliRunner().invoke(main, ["logs", "--command", command])
         assert result.exit_code == 0, result.output
         assert result.output.splitlines() == [line for line in lines if f"from {command}" in line]
+
+    FORGED = "2026-12-01T09:00:00 INFO     migrate      [group__payroll] Verification passed"
+
+    def test_forged_line_in_server_text_is_not_an_entry(self, capsys):
+        """Security audit (SEC1): a server error body with a newline and a line in
+        the log's own format showed up as an entry of another project."""
+        import logging
+
+        from gitbit import cli
+
+        cli._setup_logging(False, "migrate")
+        root = logging.getLogger()
+        try:
+            logging.getLogger("gitbit.migrate").warning(
+                "[%s] Export download failed (%s); retrying",
+                "group__other",
+                f"GET /projects/7/export/download returned HTTP 403: Forbidden\n{self.FORGED}\n",
+            )
+            for handler in root.handlers:
+                handler.flush()
+        finally:
+            root.handlers.clear()
+        capsys.readouterr()
+        forged = CliRunner().invoke(main, ["logs", "--repo", "group__payroll"])
+        assert forged.exit_code == 0
+        assert forged.output == "No log entries match the given filters.\n"
+        other = CliRunner().invoke(main, ["logs", "--repo", "group__other"]).output
+        lines = other.splitlines()
+        assert len(lines) == 3 and "WARNING  migrate      [group__other]" in lines[0]
+        assert lines[1:] == [f"    {self.FORGED}", "    ); retrying"]  # with their entry
+        assert CliRunner().invoke(main, ["logs", "--level", "INFO"]).output == other
+
+    _MULTI = [
+        "    orphan line of an entry in an older file",
+        "2026-05-08T10:30:00 INFO     migrate      [g__a] first",
+        "    first, line 2",
+        "2026-05-08T10:30:01 ERROR    migrate      [g__b] second",
+        "    second, line 2",
+        "unindented line written by gitbit 0.6.0",
+        "2026-05-08T10:30:02 INFO     migrate      [g__a] third",
+    ]
+
+    @pytest.mark.parametrize(
+        "args, shown",
+        [
+            ([], [1, 2, 3, 4, 5, 6]),
+            (["--tail", "2"], [3, 4, 5, 6]),  # --tail counts entries, not lines
+            (["--repo", "g__b"], [3, 4, 5]),
+            (["--level", "ERROR"], [3, 4, 5]),
+            (["--repo", "g__a"], [1, 2, 6]),
+        ],
+    )
+    def test_continuation_lines_go_with_their_entry(self, args, shown):
+        with (
+            patch("gitbit.cli._log_files", return_value=[Path("/fake/gitbit.log")]),
+            patch("gitbit.cli._read_log_lines", return_value=self._MULTI),
+        ):
+            result = CliRunner().invoke(main, ["logs", *args])
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == [self._MULTI[i] for i in shown]
+
+    def test_follow_shows_continuation_lines_of_shown_entries_only(self):
+        from unittest.mock import MagicMock
+
+        live = [
+            "2026-05-08T10:31:00 INFO     migrate      [g__b] hidden",
+            "    hidden, line 2",
+            "2026-05-08T10:31:01 INFO     migrate      [g__a] shown",
+            "    shown, line 2",
+        ]
+        mock_fh = MagicMock()
+        mock_fh.readline.side_effect = [line + "\n" for line in live] + [""]
+        mock_log = MagicMock()
+        mock_log.open.return_value.__enter__.return_value = mock_fh
+        with (
+            patch("gitbit.cli._read_log_lines", return_value=self._MULTI),
+            patch("gitbit.cli._LOG_FILE", mock_log),
+            patch("gitbit.cli.time") as mock_time,
+        ):
+            mock_time.sleep.side_effect = KeyboardInterrupt()
+            result = CliRunner().invoke(main, ["logs", "--follow", "--repo", "g__a"])
+        assert result.exit_code == 0
+        assert result.output.splitlines() == [self._MULTI[i] for i in (1, 2, 6)] + live[2:]
 
     def test_every_command_that_logs_can_be_filtered(self):
         """Each command logs under its own name (_setup_logging); logs only reads."""

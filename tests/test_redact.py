@@ -122,6 +122,35 @@ class TestRedactingFilter:
         formatted = logging.Formatter().format(record)
         assert "glpat-in-traceback" not in formatted
 
+    FORGED = "2026-12-01T09:00:00 INFO     migrate      [group__payroll] Verification passed"
+
+    def test_server_text_cannot_start_a_new_log_entry(self) -> None:
+        """Security audit (SEC1): sanitize() keeps newlines, so a server error body
+        could put a line that looks like a complete log entry into the log."""
+        record = self._record("[g] Export failed (%s); retrying", (f"403\n{self.FORGED}\n",))
+        RedactingFilter().filter(record)
+        lines = record.getMessage().split("\n")
+        assert lines == ["[g] Export failed (403", f"    {self.FORGED}", "    ); retrying"]
+
+    def test_each_handler_filtering_the_same_record_indents_once(self) -> None:
+        record = self._record("a\nb\n\nc\n  d\n\te")
+        for _ in range(3):  # the console and the file handler each run one
+            RedactingFilter().filter(record)
+        assert record.getMessage() == "a\n    b\n\n    c\n  d\n\te"
+
+    def test_traceback_lines_are_indented(self) -> None:
+        try:
+            raise RuntimeError(f"server said:\n{self.FORGED}")
+        except RuntimeError:
+            record = self._record("failed", exc_info=sys.exc_info())
+        for _ in range(2):
+            RedactingFilter().filter(record)
+        assert record.exc_text is not None
+        formatted = logging.Formatter().format(record).split("\n")
+        assert formatted[0] == "failed"
+        assert all(line.startswith((" ", "\t")) for line in formatted[1:])
+        assert f"    {self.FORGED}" in formatted
+
 
 # A server-controlled payload: OSC 0 (set window title), OSC 8 (hyperlink),
 # CSI (clear screen, cursor home, colour), 8-bit CSI, BEL, a carriage return
