@@ -3417,6 +3417,26 @@ class TestResumeKeepsDestinationChanges:
         data = json.loads(self._journal_file().read_text())
         assert data["status"] == "failed" and data["failed_stage"] == "parity"
 
+    def test_guarded_resume_refused_logs_no_allow_deletions_advice(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Review (SEC1 round 2): sync.py's own log line said 're-run with
+        --allow-deletions' before migrate's --force-overwrite advice. The real
+        sync_repo runs here; its git step raises the guard's refusal."""
+        from gitbit import sync
+        from tests.test_sync import _guard_error
+
+        self._fail_once("parity", mocker)
+        self._drop_recorded_refs()
+        mocker.patch("gitbit.sync.git_ops.clone_mirror", side_effect=_guard_error())
+        world.sync.side_effect = sync.sync_repo
+        with caplog.at_level(logging.INFO):
+            result = world.run()
+        assert not result.success and "stopped by the deletion guard" in result.message
+        assert world.sync.call_args.kwargs["guard_advice"] is False
+        assert "refusing to push to x" in caplog.text  # sync's log line is there
+        assert not [r for r in caplog.records if "--allow-deletions" in r.getMessage()]
+
     @pytest.mark.parametrize(
         "bad", [["x"], {"repo": ["x"]}, {"repo": {"refs/heads/a": 1}}, "x", {"repo": None}]
     )

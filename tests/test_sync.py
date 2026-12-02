@@ -362,6 +362,28 @@ class TestDeletionGuardResult:
         assert not result.success and result.deletion_guard
         assert result.message.endswith("re-run with --allow-deletions")
 
+    @pytest.mark.parametrize("step", ["fetch_mirror", "push_mirror"])
+    def test_log_line_without_the_advice_for_migrate(
+        self, mocker, tmp_path: Path, caplog, step: str
+    ) -> None:
+        """Review (SEC1 round 2): migrate's parity sync logged git_ops's
+        're-run with --allow-deletions' (an option migrate does not have) before
+        its own --force-overwrite advice."""
+        (tmp_path / "TestRepo").mkdir()
+        mocker.patch("gitbit.sync.git_ops.fetch_mirror")
+        mocker.patch("gitbit.sync.git_ops.check_lfsconfig")
+        mocker.patch(f"gitbit.sync.git_ops.{step}", side_effect=_guard_error())
+        result = sync_repo(
+            _make_repo(), str(tmp_path), timeout=60, dry_run=False, guard_advice=False
+        )
+        assert result.deletion_guard
+        assert result.message.endswith("re-run with --allow-deletions")  # migrate strips it
+        assert "refusing to push to x" in caplog.text
+        assert "--allow-deletions" not in caplog.text
+        caplog.clear()
+        sync_repo(_make_repo(), str(tmp_path), timeout=60, dry_run=False)
+        assert "re-run with --allow-deletions" in caplog.text  # the mirroring commands
+
     def test_other_failures_are_not_marked(self, mocker, tmp_path: Path) -> None:
         (tmp_path / "TestRepo").mkdir()
         mocker.patch("gitbit.sync.git_ops.push_mirror", side_effect=GitOperationError("p"))

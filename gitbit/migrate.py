@@ -1379,6 +1379,7 @@ def parity_sync(
             allow_deletions=unguarded,
             git_follow_redirects=g.git_follow_redirects,
             stage_names=("Git parity fetch", "Git parity push"),
+            guard_advice=False,  # migrate has no --allow-deletions (see below)
         )
         if not result.success:
             if result.interrupted:

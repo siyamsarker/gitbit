@@ -261,6 +261,14 @@ def _refuse_untracked_lfs(local_dir: str) -> None:
         )
 
 
+def _logged(error: GitMirrorError, guard_advice: bool) -> str:
+    """The text a failed step logs: the error's, without the deletion guard's
+    '--allow-deletions' advice when guard_advice is False (migrate, which has no
+    such option and gives its own advice). RepoResult.message keeps it whole."""
+    text = str(error)
+    return text if guard_advice else text.removesuffix(git_ops.ALLOW_DELETIONS_ADVICE)
+
+
 def import_repo(
     repo: RepoConfig,
     mirrors_dir: str,
@@ -271,6 +279,7 @@ def import_repo(
     allow_deletions: bool = False,
     git_follow_redirects: bool = False,
     stage: str = "Import",
+    guard_advice: bool = True,
 ) -> RepoResult:
     """Fetch a source repository into a local bare mirror.
 
@@ -304,6 +313,8 @@ def import_repo(
         allow_deletions: Skip the deletion guard (git_ops.fetch_mirror).
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
         stage:       Names the step in the failure log line ('<stage> failed: ...').
+        guard_advice: False leaves the deletion guard's --allow-deletions advice
+                     out of that log line (migrate; see _logged).
 
     Returns:
         RepoResult(success=True) on completion.
@@ -346,7 +357,7 @@ def import_repo(
         return RepoResult(name=repo.name, success=True, message="import ok")
 
     except GitMirrorError as e:
-        logger.error("[%s] %s failed: %s", repo.name, stage, e)
+        logger.error("[%s] %s failed: %s", repo.name, stage, _logged(e, guard_advice))
         return RepoResult(
             name=repo.name,
             success=False,
@@ -367,6 +378,7 @@ def export_repo(
     git_follow_redirects: bool = False,
     stage: str = "Export",
     lfs_checked: bool = False,
+    guard_advice: bool = True,
 ) -> RepoResult:
     """Push a local mirror to the destination repository.
 
@@ -397,6 +409,7 @@ def export_repo(
         allow_deletions: Skip the deletion guard (git_ops.push_mirror).
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
         stage:       Names the step in the failure log line ('<stage> failed: ...').
+        guard_advice: As for import_repo.
         lfs_checked: The LFS usage check already ran on this unchanged mirror
                      (sync_repo, right after import_repo): skip the second git grep.
 
@@ -446,7 +459,7 @@ def export_repo(
         return RepoResult(name=repo.name, success=True, message="export ok")
 
     except GitMirrorError as e:
-        logger.error("[%s] %s failed: %s", repo.name, stage, e)
+        logger.error("[%s] %s failed: %s", repo.name, stage, _logged(e, guard_advice))
         return RepoResult(
             name=repo.name,
             success=False,
@@ -466,6 +479,7 @@ def sync_repo(
     allow_deletions: bool = False,
     git_follow_redirects: bool = False,
     stage_names: tuple[str, str] = ("Import", "Export"),
+    guard_advice: bool = True,
 ) -> RepoResult:
     """Run a complete import → export cycle for a single repository.
 
@@ -485,6 +499,7 @@ def sync_repo(
         git_follow_redirects: Let git follow HTTP redirects (see GlobalConfig).
         stage_names: How the failure log lines name the fetch and the push
                      (migrate: 'Git parity fetch', 'Git parity push').
+        guard_advice: Passed to import_repo and export_repo.
 
     Returns:
         The export RepoResult on success.
@@ -499,6 +514,7 @@ def sync_repo(
         allow_deletions=allow_deletions,
         git_follow_redirects=git_follow_redirects,
         stage=stage_names[0],
+        guard_advice=guard_advice,
     )
     if not result.success:
         # Short-circuit: skip export when import failed. The import result
@@ -514,6 +530,7 @@ def sync_repo(
         git_follow_redirects=git_follow_redirects,
         stage=stage_names[1],
         lfs_checked=True,  # import_repo just checked this mirror
+        guard_advice=guard_advice,
     )
 
 
