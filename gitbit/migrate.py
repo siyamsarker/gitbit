@@ -1768,11 +1768,18 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
             ". If that import failed, the destination still holds data gitbit did not import; "
             f"then run: {force}"
         )
-    if journal.imported and journal.done("import") and journal.dest_refs is None:
-        # _check_destination_unchanged cannot check this destination.
+    if (
+        journal.imported
+        and journal.dest_refs is None
+        and (journal.done("import") or journal.uploads)
+    ):
+        # _check_destination_unchanged cannot check this destination: the import is
+        # done, or an upload's import may finish before the next run sees it
+        # (_settle_uploads), which then resumes at the parity step.
+        pushes = "may push" if journal.uploads else "pushes"
         hint += (
             ". The destination is gitbit's own import (journal), but the journal has no "
-            "record of its refs after that import, so the rerun pushes with the deletion "
+            f"record of its refs after that import, so the rerun {pushes} with the deletion "
             "guard on; if the guard stops it, the message names the --force-overwrite command"
         )
     elif journal.imported:

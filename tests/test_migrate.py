@@ -3367,6 +3367,24 @@ class TestResumeKeepsDestinationChanges:
             "--force-overwrite command"
         )
 
+    def test_retry_hint_while_gitlab_still_imports_says_the_guard_may_stay_on(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC1 round 2): with an upload whose import was not seen to end,
+        the next run waits for it (_settle_uploads) and resumes at the parity step
+        without recorded refs, so it cannot stop on destination changes."""
+        mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("busy"))
+        result = world.run()
+        data = json.loads(self._journal_file().read_text())
+        assert data["uploads"] and data["dest_refs"] is None
+        assert result.message == (
+            "busy; to retry: gitbit migrate -c migrate.json --retry-failed - it waits for the "
+            "import GitLab may still be running (or imports again if it failed). The "
+            "destination is gitbit's own import (journal), but the journal has no record of "
+            "its refs after that import, so the rerun may push with the deletion guard on; if "
+            "the guard stops it, the message names the --force-overwrite command"
+        )
+
     def test_guarded_resume_refused_names_force_overwrite_not_allow_deletions(
         self, world: World, mocker: Any
     ) -> None:
