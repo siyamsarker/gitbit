@@ -106,7 +106,7 @@ gitbit migrate -c migrate.json --retry-failed
 
 ## Importing into a project you created first
 
-A common way to work: you create an **empty** project on the new server with the same path, to choose its visibility or settings, and let Gitbit fill it. Gitbit allows this because the project is empty (no commits, issues or merge requests). The finished project keeps the name you gave it.
+A common way to work: you create an **empty** project on the new server with the same path, to choose its visibility or settings, and let Gitbit fill it. Gitbit allows this because the project is empty (no commits, issues or merge requests). The finished project keeps the name you gave it. Gitbit must be able to see that it is empty: if GitLab answers the project's issue or merge request list with "not found" (HTTP 404), Gitbit cannot tell, logs a warning, and treats the project as holding data.
 
 What happens behind the scenes, in plain words:
 

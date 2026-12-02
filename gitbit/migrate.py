@@ -315,13 +315,28 @@ def _token_vars(ctx: MigrationContext) -> tuple[str, str]:
 
 
 def dest_is_empty(dst: GitLabClient, project: dict[str, Any]) -> bool:
-    """True if a destination project has no commits, issues or merge requests."""
+    """True if a destination project provably has no commits, issues or merge requests.
+
+    It decides whether the project may be overwritten without --force-overwrite,
+    so it fails closed: a list that cannot be read (count() None: HTTP 404)
+    is not an empty list, and the project then counts as holding data.
+    """
+    if not project.get("empty_repo"):
+        return False
     pid = project["id"]
-    return (
-        bool(project.get("empty_repo"))
-        and not dst.count(f"/projects/{pid}/issues", {"state": "all", "scope": "all"})
-        and not dst.count(f"/projects/{pid}/merge_requests", {"state": "all", "scope": "all"})
-    )
+    for resource in ("issues", "merge_requests"):
+        count = dst.count(f"/projects/{pid}/{resource}", {"state": "all", "scope": "all"})
+        if count is None:
+            logger.warning(
+                "gitbit cannot list the %s of destination project %s (HTTP 404), so it "
+                "cannot tell whether the project is empty; it counts as holding data",
+                resource.replace("_", " "),
+                _server_text(project.get("path_with_namespace", pid)),
+            )
+            return False
+        if count:
+            return False
+    return True
 
 
 def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:

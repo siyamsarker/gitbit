@@ -820,8 +820,11 @@ class GitLabClient:
     def count(self, path: str, params: Optional[dict[str, Any]] = None) -> Optional[int]:
         """Return the number of items of a list endpoint, or None if it does not exist.
 
+        None (HTTP 404) means the list could not be read, never zero items.
         Uses the X-Total header when GitLab provides it; GitLab omits it for
-        very large collections, in which case every page is counted.
+        very large collections, in which case every page is counted. An
+        X-Total that is not a plain number of at most 12 ASCII digits (as
+        paginate() reads it) raises GitLabAPIError.
         """
         resp = self._request(
             "GET", path, params=dict(params or {}, per_page=1, page=1), allow_404=True
@@ -829,9 +832,12 @@ class GitLabClient:
         if resp is None:
             return None
         total = resp.headers.get("X-Total", "")
-        if total.isdigit():
-            return int(total)
-        return sum(1 for _ in self.paginate(path, params))
+        if not total:
+            return sum(1 for _ in self.paginate(path, params))
+        # isascii(): str.isdigit() also accepts e.g. '²', which int() rejects.
+        if not (total.isascii() and total.isdigit() and len(total) <= 12):
+            raise GitLabAPIError(f"GET {path}: invalid X-Total header (not a plain number)")
+        return int(total)
 
     # ------------------------------------------------------------------
     # Instance

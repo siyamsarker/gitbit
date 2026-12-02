@@ -1601,6 +1601,31 @@ class TestOverwriteGuardBoundToTheUpload:
         assert world.dst.imports[1]["overwrite"] is True
 
 
+class TestDestIsEmptyFailsClosed:
+    """Security audit (SEC1, needs-validation lead): dest_is_empty read a 404 from
+    the issue or merge request list (count() None) as 'no issues', so an
+    existing project whose lists could not be read was overwritten without
+    --force-overwrite. Only lists that answer with zero items prove it empty."""
+
+    @pytest.mark.parametrize("resource", ["issues", "merge_requests"])
+    def test_unlisted_records_are_not_provably_empty(
+        self, world: World, resource: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        existing = world.dst.add_project("g/app", name="App", empty_repo=True)
+        del world.dst.data[existing["id"]][resource]  # GitLab answers 404
+        assert migrate.dest_is_empty(world.dst, existing) is False  # type: ignore[arg-type]
+        assert f"cannot list the {resource.replace('_', ' ')}" in caplog.text
+        result = world.run()
+        assert not result.success and world.dst.imports == []
+        assert "gitbit migrate -c migrate.json --only g/app --force-overwrite" in result.message
+
+    def test_lists_with_no_items_prove_it_empty(self, world: World) -> None:
+        existing = world.dst.add_project("g/app", name="App", empty_repo=True)
+        assert migrate.dest_is_empty(world.dst, existing) is True  # type: ignore[arg-type]
+        existing["empty_repo"] = False
+        assert migrate.dest_is_empty(world.dst, existing) is False  # type: ignore[arg-type]
+
+
 class TestDownloadRetry:
     def test_download_retried(self, world: World) -> None:
         attempts = {"n": 0}

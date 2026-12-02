@@ -1037,6 +1037,18 @@ class TestPagination:
         responses.get(f"{API}/projects/1/secure_files", status=404)
         assert client.count("/projects/1/secure_files") is None
 
+    @pytest.mark.parametrize("total", ["²", "١٢", "-1", "+1", " 12", "1e3", "0x10", "1" * 13])
+    @responses.activate
+    def test_count_refuses_an_x_total_that_is_not_a_plain_number(
+        self, client: GitLabClient, total: str
+    ) -> None:
+        """Security audit (SEC1): str.isdigit() accepts '²' and other Unicode
+        digits, which int() then rejects with a bare ValueError; X-Total is read
+        like paginate() reads it: ASCII digits, at most 12."""
+        responses.get(f"{API}/projects/1/issues", json=[{}], headers={"X-Total": total})
+        with pytest.raises(GitLabAPIError, match="GET /projects/1/issues: invalid X-Total"):
+            client.count("/projects/1/issues")
+
 
 class TestExport:
     @responses.activate
