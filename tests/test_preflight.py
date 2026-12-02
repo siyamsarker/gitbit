@@ -317,6 +317,29 @@ class TestProject:
         errors = messages(findings, "error")
         assert len(errors) == 1 and "(wiki refs/heads/main)" in errors[0]
 
+    @pytest.mark.parametrize("forced", [False, True])
+    def test_pending_overwrite_upload_says_migrate_waits(
+        self, world: World, mocker: Any, forced: bool
+    ) -> None:
+        """Review (SEC2 round 1): an overwrite upload is imported into a temporary
+        project, so the target path still shows the project it replaces, and the
+        line said migrate imports again; migrate first waits for the upload."""
+        from gitbit import migrate
+
+        self._failed_at_parity(world)
+        world.src_refs["refs/heads/main"] = "e" * 40
+        world.archive.repo_refs = dict(world.src_refs)
+        world.ctx.force_overwrite = forced
+        still = mocker.patch("gitbit.migrate.await_import", side_effect=migrate._StillRunning("x"))
+        assert not world.run().success
+        mocker.stop(still)
+        world.ctx.force_overwrite = False
+        listed = mocker.patch("gitbit.migrate._destination_refs")
+        assert [m for m in messages(run(world), "info") if "g/app " in m[:6]] == [
+            "g/app may still be importing gitbit's earlier upload; migrate waits for it"
+        ]
+        assert listed.call_count == 0
+
     def test_destination_change_with_an_unchanged_source_is_left_to_the_resume_check(
         self, world: World, mocker: Any
     ) -> None:

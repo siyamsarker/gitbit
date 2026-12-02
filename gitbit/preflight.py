@@ -637,8 +637,10 @@ def _existing_data_finding(
     """The destination holds data, or is gitbit's own unfinished import
     (_own_unfinished), and --force-overwrite was not given.
 
-    Fine (info) when the project's journal shows it is gitbit's own,
-    unfinished import: migrate resumes it, and stops before the parity push if
+    Info when gitbit's upload may still be importing (the project at the target
+    path is that upload, or gitbit's own import an overwrite upload replaces):
+    migrate waits for it first. Fine (info) when the project's journal shows it
+    is gitbit's own, unfinished import: migrate resumes it, and stops before the parity push if
     the destination's refs changed since the import. When the import finished
     and the source changed since, migrate exports and imports again instead,
     after checking the destination (_reimport_finding, the only case that
@@ -657,7 +659,14 @@ def _existing_data_finding(
         "destination's data with the source project's"
     )
     journal = load_journal(ctx.work_dir, project.name)
-    if journal is not None and plan.dest is not None and int(plan.dest["id"]) in journal.uploads:
+    # An overwrite upload is imported into a temporary project, so the target path
+    # still shows the project it replaces (gitbit's own): migrate waits for it first.
+    if (
+        journal is not None
+        and plan.dest is not None
+        and journal.uploads
+        and (int(plan.dest["id"]) in journal.uploads or journal.owns(plan.dest))
+    ):
         return Finding(
             "info",
             project.name,
