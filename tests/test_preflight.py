@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -270,12 +271,23 @@ class TestProject:
         run(world)  # migrated: refused, nothing to resume
         assert spy.call_count == 0
 
-    def test_guard_warning_when_the_source_cannot_be_read(self, world: World, mocker: Any) -> None:
+    def test_guard_warning_when_the_source_cannot_be_read(
+        self, world: World, mocker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from gitbit.exceptions import GitOperationError
 
         self._journal_without_recorded_refs(world)
-        mocker.patch("gitbit.preflight.snapshot", side_effect=GitOperationError("timed out"))
-        assert len(self._own(world, "warning")) == 1
+        spy = mocker.patch("gitbit.preflight.snapshot", side_effect=GitOperationError("timed out"))
+        with caplog.at_level(logging.WARNING):
+            warnings = self._own(world, "warning")
+        assert spy.call_count == 1  # the source was read, and could not be
+        assert [w.split("; migrate ")[1] for w in warnings] == [
+            "resumes it at the git parity step, but the journal has no record of the "
+            "destination's refs after gitbit's import: the push keeps the deletion guard, "
+            "which can still delete or reset a few branches or tags changed on the "
+            "destination since then"
+        ]
+        assert "[g__app] Cannot take the source snapshot: timed out" in caplog.text
 
     def test_an_interruption_while_reading_the_source_stops_preflight(
         self, world: World, mocker: Any
