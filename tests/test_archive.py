@@ -373,7 +373,6 @@ class TestTarMetadataHeaders:
             tarfile.GNUTYPE_LONGNAME,
             tarfile.GNUTYPE_LONGLINK,
             tarfile.XHDTYPE,
-            tarfile.XGLTYPE,
             tarfile.SOLARIS_XHDTYPE,
         ],
     )
@@ -388,12 +387,28 @@ class TestTarMetadataHeaders:
         with pytest.raises(MigrationError, match=f"tar metadata header of {2**40} bytes"):
             check_archive(path)
 
+    @pytest.mark.parametrize("size", [20, 2**20])
+    def test_global_pax_header_refused(self, tmp_path: Path, size: int) -> None:
+        """Review (SEC1 round 1): global pax headers merge into one dict tarfile
+        keeps for the whole archive, so many small ones between members still
+        grow it without limit. GitLab exports have none."""
+        record = _record("comment", "x" * (size - 11)) if size < 512 else b"\0" * size
+        member = _block("f", tarfile.REGTYPE, 1) + _padded(b"x")
+        path = _write(tmp_path, (_pax(record, tarfile.XGLTYPE) + member) * 3)
+        with pytest.raises(MigrationError, match=r"is not a GitLab export \(global pax header\)$"):
+            check_archive(path)
+
+    def test_refusals_say_the_archive_is_not_a_gitlab_export(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, _block("sparse", tarfile.GNUTYPE_SPARSE, 0))
+        with pytest.raises(MigrationError) as error:
+            check_archive(path)
+        assert str(error.value) == (f"Export archive {path} is not a GitLab export (sparse member)")
+
     def test_metadata_within_the_limit_is_read(self, tmp_path: Path) -> None:
         long_name = ("d/" * 200 + "file").encode()
         path = _write(
             tmp_path,
             _pax(_record("comment", "x" * 1000))
-            + _pax(_record("comment", "global"), tarfile.XGLTYPE)
             + _block("././@LongLink", tarfile.GNUTYPE_LONGNAME, len(long_name) + 1)
             + _padded(long_name + b"\0")
             + _block("short", tarfile.REGTYPE, 1)
