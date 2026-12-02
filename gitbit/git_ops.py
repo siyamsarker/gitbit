@@ -1259,6 +1259,13 @@ def _gitlab_not_found(stderr_lower: str) -> bool:
     return False
 
 
+def is_gitlab_not_found(error: GitOperationError) -> bool:
+    """True if a failed git command's error (_command_error) shows GitLab's
+    ambiguous not-found answer (_gitlab_not_found) in its stderr part.
+    RemoteNotFoundError is git's own, unambiguous not-found; callers check it apart."""
+    return _gitlab_not_found(str(error).partition("\nstderr: ")[2].lower())
+
+
 def _check_fetch_deletions(
     mirror: dict[str, str], source: dict[str, str], exclude_refs: Sequence[str], url: str
 ) -> None:

@@ -3280,6 +3280,53 @@ class TestResumeKeepsDestinationChanges:
         assert world.run().success
         assert self._allow_deletions() == [True]
 
+    def test_gitlab_not_found_answer_for_the_destination_wiki_is_no_refs(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC1 round 1): GitLab's ambiguous not-found answer (a
+        GitOperationError, not RemoteNotFoundError) for a destination wiki that
+        does not exist yet failed the project at the parity step."""
+        world.src_wiki = {"refs/heads/main": "d" * 40}
+        world.archive.wiki_refs = dict(world.src_wiki)
+        listed = migrate._ls.side_effect  # World's fake
+        missing = {"now": True}
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if missing["now"] and url == f"{DST_URL}/g/app.wiki.git":
+                raise GitOperationError(
+                    "Command failed (exit 128): git ls-remote -- https://new.example.com/g/"
+                    "app.wiki.git\nstderr: remote: The project you were looking for could not "
+                    "be found or you don't have permission to view it.\nfatal: repository "
+                    "'https://new.example.com/g/app.wiki.git/' not found"
+                )
+            return listed(url, auth, timeout, **kw)
+
+        def push(repo: Any, mirrors_dir: str, **kw: Any) -> RepoResult:
+            missing["now"] = False  # the parity push creates the wiki repository
+            return RepoResult(repo.name, True, "ok")
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        world.sync.side_effect = push
+        result = world.run()
+        assert result.success, result.message
+        data = json.loads(self._journal_file().read_text())
+        assert data["dest_refs"]["wiki"] == {}
+
+    def test_other_git_errors_listing_the_destination_still_fail(
+        self, world: World, mocker: Any
+    ) -> None:
+        listed = migrate._ls.side_effect
+
+        def ls(url: str, auth: Any, timeout: int, **kw: Any) -> dict:
+            if url == f"{DST_URL}/g/app.git":
+                raise GitOperationError("Command failed (exit 128)\nstderr: fatal: timed out")
+            return listed(url, auth, timeout, **kw)
+
+        mocker.patch("gitbit.migrate._ls", side_effect=ls)
+        result = world.run()
+        assert not result.success and "timed out" in result.message
+        assert json.loads(self._journal_file().read_text())["failed_stage"] == "parity"
+
     def test_a_new_upload_forgets_the_recorded_refs(self, world: World, mocker: Any) -> None:
         self._fail_once("parity", mocker)
         world.ctx.force_overwrite = True

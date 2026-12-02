@@ -1212,7 +1212,8 @@ def _destination_refs(
     ctx: MigrationContext, project: MigrationProject, kind: str
 ) -> dict[str, str]:
     """_pushable() refs of the destination repository ('repo') or wiki ('wiki');
-    a repository that does not exist has none."""
+    a repository that does not exist (RemoteNotFoundError, or GitLab's ambiguous
+    not-found answer: git_ops.is_gitlab_not_found) has none."""
     gl, g = ctx.cfg.gitlab.dest, ctx.cfg.global_config
     try:
         refs = _ls(
@@ -1223,6 +1224,12 @@ def _destination_refs(
             follow_redirects=g.git_follow_redirects,
         )
     except RemoteNotFoundError:
+        refs = {}
+    except GitOperationError as e:
+        # GitLab's ambiguous answer for a repository it has not created yet
+        # (e.g. a wiki whose import made none): the parity push will create it.
+        if not git_ops.is_gitlab_not_found(e):
+            raise
         refs = {}
     return _pushable(ctx, refs)
 

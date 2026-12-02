@@ -1722,6 +1722,35 @@ class TestNameRegexesUseFullmatch:
         assert bool(_LFS_ENDPOINT_KEY_RE.fullmatch(key)) is endpoint
 
 
+class TestIsGitlabNotFound:
+    """migrate._destination_refs reads GitLab's ambiguous not-found answer from the
+    GitOperationError message that _command_error builds (review SEC1 round 1)."""
+
+    @pytest.mark.parametrize(
+        "stderr, expected",
+        [
+            (
+                "remote: The project you were looking for could not be found or you don't "
+                "have permission to view it.\nfatal: repository 'https://g/x.wiki.git/' not found",
+                True,
+            ),
+            (
+                "ERROR: The project you were looking for could not be found or you don't "
+                "have permission to view it.",
+                True,
+            ),
+            ("fatal: unable to access 'https://g/x.git/': timed out", False),
+        ],
+    )
+    def test_reads_the_stderr_part_of_the_message(self, stderr: str, expected: bool) -> None:
+        from gitbit import git_ops
+
+        result = subprocess.CompletedProcess(["git"], 128, "", stderr)
+        error = git_ops._command_error(result, "git ls-remote -- https://g/x.wiki.git")
+        assert type(error) is GitOperationError
+        assert git_ops.is_gitlab_not_found(error) is expected
+
+
 class TestRemoteNotFound:
     """Lab: a missing repository (wiki without pages, project without commits)
     was retried 5 times with backoff (about 40 s each) although git's answer
