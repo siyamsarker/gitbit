@@ -56,7 +56,12 @@ from typing import Any, Callable, Optional, Protocol, Sequence
 from . import cancel, git_ops
 from .auth import build_auth_env, child_env, safe_url
 from .config import DEFAULT_EXCLUDED_REFS, AuthConfig, RepoConfig
-from .exceptions import GitMirrorError, OperationCancelled, PrerequisiteError
+from .exceptions import (
+    DeletionGuardError,
+    GitMirrorError,
+    OperationCancelled,
+    PrerequisiteError,
+)
 from .fsutil import secure_mkdir
 
 logger = logging.getLogger(__name__)
@@ -106,12 +111,16 @@ class RepoResult:
                  success. The exception message (str(e)) on failure.
         interrupted: True if the run was interrupted (SIGINT / SIGTERM) before
                  this repo finished, or before it started.
+        deletion_guard: True if the deletion guard refused the fetch or push
+                 (DeletionGuardError). Its message advises --allow-deletions,
+                 which the mirroring commands have; migrate gives its own.
     """
 
     name: str
     success: bool
     message: str = ""
     interrupted: bool = False
+    deletion_guard: bool = False
 
 
 @dataclass
@@ -343,6 +352,7 @@ def import_repo(
             success=False,
             message=str(e),
             interrupted=isinstance(e, OperationCancelled),
+            deletion_guard=isinstance(e, DeletionGuardError),
         )
 
 
@@ -442,6 +452,7 @@ def export_repo(
             success=False,
             message=str(e),
             interrupted=isinstance(e, OperationCancelled),
+            deletion_guard=isinstance(e, DeletionGuardError),
         )
 
 

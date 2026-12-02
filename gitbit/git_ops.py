@@ -1280,6 +1280,11 @@ def _examples(names: Sequence[str]) -> str:
     return ", ".join(names[:_GUARD_EXAMPLES]) + (", ..." if len(names) > _GUARD_EXAMPLES else "")
 
 
+# The end of every DeletionGuardError message; migrate, which has no --allow-deletions,
+# replaces it with its own advice.
+ALLOW_DELETIONS_ADVICE = "; if these changes are intended, re-run with --allow-deletions"
+
+
 def _refuse_deletions(
     doomed: list[str],
     total: int,
@@ -1319,8 +1324,7 @@ def _refuse_deletions(
         clean(
             f"refusing to {action}: {why}it would {what}. An emptied, wrong or recreated "
             "repository would wipe the mirror and then the destination. Check the "
-            "repository and its URL; if these changes are intended, re-run with "
-            "--allow-deletions"
+            "repository and its URL" + ALLOW_DELETIONS_ADVICE
         )
     )
 

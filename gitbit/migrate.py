@@ -1241,6 +1241,11 @@ class _DestinationChanged(MigrationError):
     """A resume at the parity step found refs added or moved on the destination."""
 
 
+class _GuardRefused(MigrationError):
+    """The deletion guard refused a resumed parity push that could not be checked
+    against the import (no recorded refs); the message names --force-overwrite."""
+
+
 def _check_destination_unchanged(
     ctx: MigrationContext, project: MigrationProject, snap: Snapshot, journal: Journal
 ) -> bool:
@@ -1371,6 +1376,21 @@ def parity_sync(
         if not result.success:
             if result.interrupted:
                 raise OperationCancelled(f"git parity sync of {label}: {result.message}")
+            if result.deletion_guard:
+                # Only a guarded push can be refused: a resume whose journal has no
+                # record of the destination's refs (_check_destination_unchanged).
+                # git_ops advises --allow-deletions, which migrate does not have.
+                reason = result.message.removesuffix(git_ops.ALLOW_DELETIONS_ADVICE)
+                raise _GuardRefused(
+                    f"git parity sync of {label} stopped by the deletion guard: {reason}. "
+                    "The journal has no record of the destination's refs right after "
+                    "gitbit's import (it was written by gitbit 0.6.0 or older, or only a "
+                    "later run saw that import finish), so gitbit cannot tell whether they "
+                    "were changed on the destination since then, and the decision is yours. "
+                    "To replace the destination with the source project (this discards any "
+                    "such changes; it exports and imports again): "
+                    f"{force_overwrite_command(ctx, project.source_path)}"
+                )
             raise MigrationError(f"git parity sync of {label} failed: {result.message}")
 
 
@@ -1741,7 +1761,14 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
             ". If that import failed, the destination still holds data gitbit did not import; "
             f"then run: {force}"
         )
-    if journal.imported:
+    if journal.imported and journal.done("import") and journal.dest_refs is None:
+        # _check_destination_unchanged cannot check this destination.
+        hint += (
+            ". The destination is gitbit's own import (journal), but the journal has no "
+            "record of its refs after that import, so the rerun pushes with the deletion "
+            "guard on; if the guard stops it, the message names the --force-overwrite command"
+        )
+    elif journal.imported:
         hint += (
             ". The destination is gitbit's own import (journal), so --force-overwrite is not "
             "needed; the rerun stops before the git parity step if refs were added or moved "
@@ -1935,7 +1962,7 @@ def migrate_project(
                 and not (current is plan.dest and plan.dest_is_empty)
                 and not journal.owns(current)
             )
-            if not isinstance(e, _DestinationChanged):  # it names the command itself
+            if not isinstance(e, (_DestinationChanged, _GuardRefused)):  # they name the command
                 message += _retry_hint(ctx, journal, stage, needs_force)
         logger.error("[%s] Migration %s: %s", name, "interrupted" if interrupted else "failed", e)
         return RepoResult(name, False, message, interrupted=interrupted)

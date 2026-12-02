@@ -3297,6 +3297,61 @@ class TestResumeKeepsDestinationChanges:
             "destination since that import" in result.message
         )
 
+    def _drop_recorded_refs(self) -> None:
+        data = json.loads(self._journal_file().read_text())
+        del data["dest_refs"]  # as gitbit 0.6.0 wrote it
+        self._journal_file().write_text(json.dumps(data))
+
+    def test_retry_hint_without_recorded_refs_says_the_guard_stays_on(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC1 round 1): the hint promised the rerun stops on destination
+        changes, which it cannot check without recorded refs."""
+        self._fail_once("parity", mocker)
+        self._drop_recorded_refs()
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "boom")
+        result = world.run()
+        assert result.message == (
+            "git parity sync of g__app failed: boom; to retry: gitbit migrate -c migrate.json "
+            "--retry-failed - it resumes at the git parity step if the source is unchanged, "
+            "else exports and imports again. The destination is gitbit's own import (journal), "
+            "but the journal has no record of its refs after that import, so the rerun pushes "
+            "with the deletion guard on; if the guard stops it, the message names the "
+            "--force-overwrite command"
+        )
+
+    def test_guarded_resume_refused_names_force_overwrite_not_allow_deletions(
+        self, world: World, mocker: Any
+    ) -> None:
+        """Review (SEC1 round 1): a guarded resume stopped by the deletion guard
+        said 're-run with --allow-deletions', which migrate does not have, and
+        '--force-overwrite is not needed'."""
+        from tests.test_sync import _guard_error
+
+        self._fail_once("parity", mocker)
+        self._drop_recorded_refs()
+        refusal = str(_guard_error())
+        world.sync.side_effect = lambda repo, *a, **k: RepoResult(
+            repo.name, False, refusal, deletion_guard=True
+        )
+        expected = (
+            "git parity sync of g__app stopped by the deletion guard: "
+            + refusal.removesuffix("; if these changes are intended, re-run with --allow-deletions")
+            + ". The journal has no record of the destination's refs right after gitbit's "
+            "import (it was written by gitbit 0.6.0 or older, or only a later run saw that "
+            "import finish), so gitbit cannot tell whether they were changed on the "
+            "destination since then, and the decision is yours. To replace the destination "
+            "with the source project (this discards any such changes; it exports and imports "
+            "again): gitbit migrate -c migrate.json --only g/app --force-overwrite"
+        )
+        for _ in range(2):  # every plain --retry-failed gives the same advice
+            result = world.run()
+            assert not result.success
+            assert result.message == expected
+            assert self._allow_deletions()[-1] is False
+        data = json.loads(self._journal_file().read_text())
+        assert data["status"] == "failed" and data["failed_stage"] == "parity"
+
     @pytest.mark.parametrize(
         "bad", [["x"], {"repo": ["x"]}, {"repo": {"refs/heads/a": 1}}, "x", {"repo": None}]
     )
