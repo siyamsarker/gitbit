@@ -44,9 +44,13 @@ rerun of a failed or interrupted project resumes where it is safe: at the
 parity step when gitbit's import finished and the source is unchanged, by
 waiting for an import GitLab is still running, by re-using the export
 archive when its SHA-256 matches (and it is younger than max_archive_age),
-or by exporting again when the source changed. An upload whose import was
-not seen to end is always waited for first (_settle_uploads): a second
-import never starts while one may run. --force-overwrite restarts the
+or by exporting again when the source changed. Exporting and importing
+again over gitbit's own finished import replaces everything done on the
+destination since, so it first needs the destination's refs unchanged
+since that import (check_before_reimport; without a record it refuses). An
+upload whose import was not seen to end is always waited for first
+(_settle_uploads): a second import never starts while one may run.
+--force-overwrite restarts the
 project from the export, keeping gitbit's ownership of the destination
 recorded until a new import replaced it. Every failure message names the
 exact command to run.
@@ -1253,6 +1257,68 @@ class _GuardRefused(MigrationError):
     against the import (no recorded refs); the message names --force-overwrite."""
 
 
+class ReimportRefused(MigrationError):
+    """check_before_reimport() refused to export and import again over gitbit's own
+    import: refs changed on the destination since, or the journal has no record
+    to tell. The message names --force-overwrite."""
+
+
+def _snapshot_refs(snap: Optional[dict[str, Any]], kind: str) -> dict[str, str]:
+    """The 'repo' or 'wiki' refs of a snapshot as the journal stores it (asdict(Snapshot))."""
+    refs = (snap or {}).get("wiki_refs" if kind == "wiki" else "repo_refs")
+    return refs if isinstance(refs, dict) else {}
+
+
+def _destination_changes(
+    ctx: MigrationContext,
+    project: MigrationProject,
+    journal: Journal,
+    kinds: Iterable[str],
+    snapshots: Iterable[Optional[dict[str, Any]]],
+    *,
+    deletions: bool,
+) -> tuple[list[str], dict[str, dict[str, str]]]:
+    """Compare the destination's refs with what gitbit wrote there (the check shared
+    by _check_destination_unchanged and check_before_reimport).
+
+    For each kind ('repo', 'wiki'), every destination ref the parity push can
+    change (_destination_refs) must hold a value gitbit wrote: the recorded one
+    (journal.dest_refs) or one of the source `snapshots` (a parity push writes
+    the source's values). With `deletions`, a recorded ref missing on the
+    destination counts too, unless a snapshot has no such ref (the parity push
+    prunes refs the source no longer has).
+
+    Returns the changed refs as named in messages ('wiki ' prefix for the wiki,
+    ' (deleted)' suffix), and the destination's refs as listed, per kind.
+    """
+    snaps = list(snapshots)
+    record = journal.dest_refs or {}
+    changed: list[str] = []
+    found: dict[str, dict[str, str]] = {}
+    for kind in kinds:
+        recorded = record.get(kind) or {}
+        expected = [_pushable(ctx, _snapshot_refs(s, kind)) for s in snaps]
+        now = found[kind] = _destination_refs(ctx, project, kind)
+        prefix = "wiki " if kind == "wiki" else ""
+        changed += [
+            prefix + ref
+            for ref, sha in sorted(now.items())
+            if sha != recorded.get(ref) and all(sha != e.get(ref) for e in expected)
+        ]
+        if deletions:
+            changed += [
+                f"{prefix}{ref} (deleted)"
+                for ref in sorted(recorded)
+                if ref not in now and all(ref in e for e in expected)
+            ]
+    return changed, found
+
+
+def _shown(changed: list[str]) -> str:
+    """The first five changed refs for a message, made safe (server text)."""
+    return _server_text(", ".join(changed[:5]) + (" ..." if len(changed) > 5 else ""))
+
+
 def _check_destination_unchanged(
     ctx: MigrationContext, project: MigrationProject, snap: Snapshot, journal: Journal
 ) -> bool:
@@ -1263,8 +1329,8 @@ def _check_destination_unchanged(
     since gitbit's import and reset every one moved since. Each destination
     ref the push can change must hold a value gitbit wrote: the one recorded
     right after the import (journal.dest_refs), or the source snapshot's (a
-    parity push cut off halfway). A ref deleted on the destination is pushed
-    again, which loses nothing.
+    parity push cut off halfway) (_destination_changes). A ref deleted on the
+    destination is pushed again, which loses nothing.
 
     Returns False (keep the deletion guard) for a journal without recorded
     refs (older than this check, an import finished by a later run's wait, or a
@@ -1281,27 +1347,77 @@ def _check_destination_unchanged(
             project.name,
         )
         return False
-    changed: list[str] = []
-    for kind, source in _pushed(snap):
-        recorded = journal.dest_refs.get(kind) or {}
-        expected = _pushable(ctx, source)
-        prefix = "wiki " if kind == "wiki" else ""
-        changed += [
-            prefix + ref
-            for ref, sha in sorted(_destination_refs(ctx, project, kind).items())
-            if sha not in (recorded.get(ref), expected.get(ref))
-        ]
+    kinds = [kind for kind, _ in _pushed(snap)]
+    changed, _ = _destination_changes(ctx, project, journal, kinds, [asdict(snap)], deletions=False)
     if changed:
-        shown = ", ".join(changed[:5]) + (" ..." if len(changed) > 5 else "")
         raise _DestinationChanged(
             f"'{project.target_path}' changed on the destination since gitbit's import: "
-            f"{len(changed)} ref(s) added or moved there ({_server_text(shown)}). Resuming "
+            f"{len(changed)} ref(s) added or moved there ({_shown(changed)}). Resuming "
             "the git parity step would delete or reset them, so gitbit stops. Find out who "
             "changed the project. To replace it with the source project anyway (this "
             "discards those changes; it exports and imports again): "
             f"{force_overwrite_command(ctx, project.source_path)}"
         )
     return True
+
+
+def check_before_reimport(
+    ctx: MigrationContext, project: MigrationProject, current: Snapshot, journal: Journal
+) -> Optional[dict[str, dict[str, str]]]:
+    """Before exporting and importing again over a destination that `journal` says is
+    gitbit's own import (the caller checked journal.owns(), and that neither
+    --force-overwrite was given nor the destination is provably empty).
+
+    A new import replaces the whole project, so every change made on the
+    destination since gitbit's import would be lost. Only refs are compared
+    (_destination_changes, with deletions): issues, merge requests and other
+    data cannot be checked this way. Allowed for each ref: the value recorded
+    after the import (journal.dest_refs), the journal's snapshot's (a parity
+    push cut off halfway) or the current source's `current` (a parity push
+    that copied a newer source, after which the freeze check failed; the new
+    export writes that value too). The repository is always listed, and the
+    wiki when the project has one ('wiki': true): an empty side has no record
+    but can have gained refs.
+
+    Returns:
+        None when there is nothing to compare: no import finished (an import
+        that never did, or a forced run's continuation; the journal has no
+        refs). Otherwise the destination's refs as listed: they hold only
+        values gitbit wrote, so the caller records them (journal.dest_refs)
+        for the next run, should the new export or import not finish.
+
+    Raises:
+        ReimportRefused: A ref was added, moved or deleted on the destination,
+                         or the import finished but its refs were not recorded.
+    """
+    force = force_overwrite_command(ctx, project.source_path)
+    if journal.dest_refs is None:
+        if not journal.done("import"):
+            return None
+        raise ReimportRefused(
+            f"'{project.target_path}' is gitbit's own import, and the source changed since, "
+            "so the rerun would export and import the project again, which replaces the "
+            "destination's data. The journal has no record of the destination's refs right "
+            "after that import (for example, gitbit 0.6.0 or older wrote it, only a later run "
+            "saw that import finish, or the destination could not be listed right after it), "
+            "so gitbit cannot tell whether anyone changed the project on the destination "
+            "since then, and stops before exporting. Check the destination project. To "
+            f"replace it with the source project (this discards any changes made there): {force}"
+        )
+    kinds = ["repo", "wiki"] if project.wiki else ["repo"]
+    changed, found = _destination_changes(
+        ctx, project, journal, kinds, [journal.snapshot, asdict(current)], deletions=True
+    )
+    if changed:
+        raise ReimportRefused(
+            f"'{project.target_path}' changed on the destination since gitbit's import: "
+            f"{len(changed)} ref(s) added, moved or deleted there ({_shown(changed)}). The "
+            "source changed too, so the rerun would export and import the project again, "
+            "which replaces the destination's data, those changes included; gitbit stops "
+            "before exporting. Find out who changed the project. To replace it with the "
+            f"source project anyway (this discards those changes): {force}"
+        )
+    return found
 
 
 def parity_sync(
@@ -1770,26 +1886,56 @@ def _retry_hint(ctx: MigrationContext, journal: Journal, stage: str, needs_force
             ". If that import failed, the destination still holds data gitbit did not import; "
             f"then run: {force}"
         )
-    if (
-        journal.imported
-        and journal.dest_refs is None
-        and (journal.done("import") or journal.uploads)
-    ):
-        # _check_destination_unchanged cannot check this destination: the import is
-        # done, or an upload's import may finish before the next run sees it
-        # (_settle_uploads), which then resumes at the parity step.
-        pushes = "may push" if journal.uploads else "pushes"
+    own = ". The destination is gitbit's own import (journal)"
+    no_record = (
+        f"{own}, but the journal has no record of its refs after that import, so "
+        if journal.imported and journal.dest_refs is None
+        else ""
+    )
+    guard = (
+        "the deletion guard on (if the guard stops it, the message names the "
+        "--force-overwrite command)"
+    )
+    if no_record and journal.uploads:
+        # An upload's import may finish before the next run sees it (_settle_uploads):
+        # then neither check has a record (_check_destination_unchanged keeps the
+        # guard on; check_before_reimport refuses).
         hint += (
-            ". The destination is gitbit's own import (journal), but the journal has no "
-            f"record of its refs after that import, so the rerun {pushes} with the deletion "
-            "guard on; if the guard stops it, the message names the --force-overwrite command"
+            f"{no_record}if that import finished, the rerun may push with {guard}, or, if the "
+            "source changed, stop before exporting again and name that command"
+        )
+    elif no_record and stage == "freeze":
+        hint += (
+            f"{no_record}the rerun stops before exporting again and names the "
+            "--force-overwrite command"
+        )
+    elif no_record and journal.done("import"):
+        hint += (
+            f"{no_record}if the source is unchanged, the rerun pushes with {guard}, and if the "
+            "source changed, it stops before exporting again and names that command"
+        )
+    elif journal.imported and journal.done("import"):
+        parity = (
+            ""
+            if stage == "freeze"
+            else "before the git parity step if refs were added or moved on the destination "
+            "since that import, or "
+        )
+        hint += (
+            f"{own}, so --force-overwrite is not needed; the rerun stops {parity}before "
+            "exporting again if refs were added, moved or deleted "
+            + ("there" if parity else "on the destination since that import")
+        )
+    elif journal.imported and journal.dest_refs is not None:
+        # check_before_reimport passed, then the new export or import did not finish.
+        hint += (
+            f"{own}, so --force-overwrite is not needed; the rerun stops before exporting or "
+            "importing again if refs were added, moved or deleted on the destination since "
+            "gitbit checked them"
         )
     elif journal.imported:
-        hint += (
-            ". The destination is gitbit's own import (journal), so --force-overwrite is not "
-            "needed; the rerun stops before the git parity step if refs were added or moved "
-            "on the destination since that import"
-        )
+        # No import finished (or a forced run's did not yet): nothing to compare with.
+        hint += f"{own}, so --force-overwrite is not needed; the new import replaces its data"
     if stage == "verify" and journal.status != "interrupted":
         # A failed verification may mean the import lost data; an interruption
         # says nothing about the data, so it never points at the destructive option.
@@ -1814,7 +1960,9 @@ def migrate_project(
     destination that already holds data is overwritten only with
     --force-overwrite, or when the journal shows it is gitbit's own,
     unfinished import; the run then resumes where it is safe
-    (_resume_point). --force-overwrite keeps gitbit's ownership of the
+    (_resume_point), and exports and imports again over gitbit's own import
+    only while the destination's refs are as gitbit left them
+    (check_before_reimport). --force-overwrite keeps gitbit's ownership of the
     current destination recorded until a new import has replaced it, so a
     failed or interrupted forced run is finished by --retry-failed.
     """
@@ -1898,8 +2046,22 @@ def migrate_project(
         stage = "snapshot"
         cancel.check()
         before = snapshot(ctx, project)
-        if journal.snapshot != asdict(before):
+        changed = journal.snapshot != asdict(before)
+        checked = None
+        if owned and not plan.dest_is_empty and not ctx.force_overwrite:
+            if changed or not journal.done("import"):
+                # Export and import again over gitbit's own import: only if nothing
+                # changed on the destination since. Before restart(), so a refusal
+                # keeps the journal's record for the next run.
+                stage = "export"
+                checked = check_before_reimport(ctx, project, before, journal)
+                stage = "snapshot"
+        if changed:
             journal.restart()  # new or changed source: export again
+        if checked is not None:
+            # What the check found holds only values gitbit wrote: the next run
+            # checks against it if this run's export or import does not finish.
+            journal.dest_refs = checked
         journal.snapshot = asdict(before)
         journal.complete("snapshot")
         _save(ctx, journal)
@@ -1978,7 +2140,8 @@ def migrate_project(
                 and not (current is plan.dest and plan.dest_is_empty)
                 and not journal.owns(current)
             )
-            if not isinstance(e, (_DestinationChanged, _GuardRefused)):  # they name the command
+            # These name the --force-overwrite command and say what a rerun does.
+            if not isinstance(e, (_DestinationChanged, _GuardRefused, ReimportRefused)):
                 message += _retry_hint(ctx, journal, stage, needs_force)
         logger.error("[%s] Migration %s: %s", name, "interrupted" if interrupted else "failed", e)
         return RepoResult(name, False, message, interrupted=interrupted)

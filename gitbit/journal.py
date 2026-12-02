@@ -44,10 +44,15 @@ provably gitbit's own (migrate._discard_failed_upload).
 repository ("repo") and the wiki ("wiki") the parity step pushes. A rerun
 that resumes at the parity step pushes without the deletion guard only while
 every destination ref still holds a value gitbit wrote (migrate.
-_check_destination_unchanged). None: not recorded (an upload is pending, the
+_check_destination_unchanged). A rerun that would export and import again
+over that import (the source changed) first needs the same, deleted refs
+included (migrate.check_before_reimport); once that check passed, `dest_refs`
+holds what it found, so a rerun after a new export or import that did not
+finish checks again. None: not recorded (an upload is pending, the
 import was finished by a later run's wait, listing the destination right after
-the import failed, or the journal is older than
-this field); the parity push then keeps the deletion guard.
+the import failed, or the journal is older than this field); the parity push
+then keeps the deletion guard, and a new export over a finished import is
+refused.
 
 A journal is only used for the migration it was written for: its source and
 target paths and both server URLs must match the configuration (mismatch()),
