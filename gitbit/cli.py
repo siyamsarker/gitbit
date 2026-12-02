@@ -144,6 +144,9 @@ _LOG_FILE = _LOG_DIR / "gitbit.log"
 _LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB per file before rotation
 _LOG_BACKUP_COUNT = 5  # keep 5 rotated files → up to 30 MB total
 
+# Third-party loggers that write request URLs at DEBUG; kept at INFO (_setup_logging).
+_HTTP_LOGGERS = ("urllib3", "requests")
+
 # Process umask set by main(): new files 0600, new directories 0700.
 _PRIVATE_UMASK = 0o077
 
@@ -275,6 +278,13 @@ def _setup_logging(verbose: bool, command: str = "gitbit") -> None:
     root.filters.clear()
     root.addHandler(console_handler)
     root.addHandler(file_handler)
+    # The HTTP libraries log every request target at DEBUG, query included. A
+    # redirect to object storage carries a presigned query (X-Amz-Signature=...)
+    # that RedactingFilter cannot recognise and that downloads the export without
+    # a token (see gitlab_api's module docstring). Only gitbit's own lines, which
+    # name origins, describe requests, whatever --verbose says.
+    for name in _HTTP_LOGGERS:
+        logging.getLogger(name).setLevel(logging.INFO)
 
 
 # ---------------------------------------------------------------------------

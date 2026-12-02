@@ -1596,6 +1596,80 @@ class TestClientFor:
             shared.chmod(0o700)
 
 
+class TestNoSignedUrlInVerboseLogs:
+    """Security audit (SEC1): with --verbose the root logger is at DEBUG, and
+    urllib3 logs every request target at DEBUG, query included. A redirected
+    export download put the presigned object-storage URL (X-Amz-Credential,
+    X-Amz-Signature) on stderr and into ~/.gitbit/logs/gitbit.log."""
+
+    SIGNATURE = "VERIFIERSIG0000111122223333"
+    CREDENTIAL = "AKIAVERIFIERCRED"
+
+    def test_redirected_download_under_verbose_logs_no_signed_query(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import logging
+
+        from gitbit import cli
+
+        query = (
+            f"X-Amz-Credential={self.CREDENTIAL}&X-Amz-Expires=600"
+            f"&X-Amz-Signature={self.SIGNATURE}"
+        )
+
+        def storage(h: BaseHTTPRequestHandler) -> None:
+            h.send_response(200)
+            h.send_header("Content-Length", "16")
+            h.end_headers()
+            h.wfile.write(b"0123456789abcdef")
+
+        root = logging.getLogger()
+        cli._setup_logging(True, "migrate")  # --verbose, exactly as the CLI does
+        try:
+            with http_server(storage) as (storage_port, stored):
+
+                def api(h: BaseHTTPRequestHandler) -> None:
+                    h.send_response(302)
+                    location = f"http://localhost:{storage_port}/bucket/e.tar.gz?{query}"
+                    h.send_header("Location", location)
+                    h.send_header("Content-Length", "0")
+                    h.end_headers()
+
+                with http_server(api) as (api_port, _):
+                    client = GitLabClient(
+                        f"http://127.0.0.1:{api_port}",
+                        "glpat-verbose-token",
+                        allowed_redirect_hosts=["localhost"],
+                        resolver=lambda host: ["10.20.30.40"],
+                    )
+                    assert client.download_export(1, str(tmp_path / "e.tar.gz")) == 16
+            assert stored and self.SIGNATURE in stored[0][0]  # the signed URL was used
+            for handler in root.handlers:
+                handler.flush()
+            log = cli._LOG_FILE.read_text(encoding="utf-8")
+        finally:
+            root.handlers.clear()
+            root.filters.clear()
+        stderr = capsys.readouterr().err
+        assert "DEBUG" in log and "DEBUG" in stderr  # verbose: gitbit's own debug lines
+        for text in (log, stderr):
+            assert self.SIGNATURE not in text and self.CREDENTIAL not in text
+            assert "X-Amz" not in text and "/bucket/e.tar.gz" not in text
+
+    @pytest.mark.parametrize("verbose", [True, False])
+    def test_http_library_loggers_stay_at_info(self, verbose: bool) -> None:
+        import logging
+
+        from gitbit import cli
+
+        cli._setup_logging(verbose, "migrate")
+        try:
+            for name in ("urllib3", "urllib3.connectionpool", "urllib3.util.retry", "requests"):
+                assert logging.getLogger(name).getEffectiveLevel() >= logging.INFO, name
+        finally:
+            logging.getLogger().handlers.clear()
+
+
 class TestNoSignedUrlInMessages:
     """Security review: requests' exception text embeds the full request URL. On
     a redirect hop to object storage that URL carries a signed query string
