@@ -1154,6 +1154,27 @@ def _load_migration(
         sys.exit(1)
 
 
+def _check_work_dir(ctx: MigrationContext) -> None:
+    """Check work_dir before preflight or verify read the journals in it; exit 1 if unsafe.
+
+    The journals decide findings (what may be overwritten, whether a name
+    mismatch is only a warning), so an existing work_dir is checked by
+    migrate's rule (_prepare_data_dir): one others can write, or owned by
+    someone else, is refused, never trusted. A missing one is not created
+    (both commands are read-only), and then no journal is read at all, even
+    one that appears later (ctx.read_journals): without a work_dir at the
+    check there is nothing of gitbit's to trust.
+    """
+    if not os.path.lexists(ctx.work_dir):
+        ctx.read_journals = False
+        return
+    try:
+        _prepare_data_dir(ctx.work_dir)
+    except GitMirrorError as e:
+        _echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+
 def _project_names(values: tuple[str, ...]) -> tuple[str, ...]:
     """Accept 'group/sub/app' as well as the internal 'group__sub__app' name."""
     return tuple(v.strip("/").replace("/", "__") for v in values)
@@ -1218,6 +1239,7 @@ def preflight_cmd(
     """
     _setup_logging(verbose, "preflight")
     cfg, ctx = _load_migration(config_path, force_overwrite)
+    _check_work_dir(ctx)
     selected = _select_repos(cfg.projects, _project_names(only), _project_names(exclude), False, {})
     if selected is None:
         sys.exit(1)
@@ -1265,6 +1287,7 @@ def migrate_cmd(
     with _interruptible(resume, "" if dry_run else _SAVED):  # a dry run saves nothing
         try:
             _prepare_data_dir(work_dir)
+            ctx.read_journals = True  # work_dir now exists and is checked (see _check_work_dir)
             with run_lock(work_dir):
                 path = state_path(work_dir)  # '<work_dir>/.gitbit-state.json'
                 state = load_state(path)
@@ -1349,6 +1372,7 @@ def verify_cmd(
     """
     _setup_logging(verbose, "verify")
     cfg, ctx = _load_migration(config_path, False)
+    _check_work_dir(ctx)
     selected = _select_repos(cfg.projects, _project_names(only), _project_names(exclude), False, {})
     if selected is None:
         sys.exit(1)

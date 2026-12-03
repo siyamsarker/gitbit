@@ -574,6 +574,128 @@ class TestLeftoverUploads:
         assert not any("failed GitLab import" in m for m in messages(run(world), "warning"))
 
 
+_OTHER_MIGRATION = [
+    ("source_url", "https://other-old.example.com"),
+    ("dest_url", "https://other-new.example.com"),
+    ("source_path", "g/other"),
+    ("target_path", "h/app"),
+]
+
+
+def _plant_journal(world: World, **fields: Any) -> Path:
+    """Write the project's journal (as gitbit would) with `fields` changed."""
+    import json
+
+    from tests.test_migrate import DST_URL, SRC_URL
+
+    path = Path(world.ctx.work_dir) / "journal" / "g__app.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "version": 1,
+        "name": "g__app",
+        "source_path": "g/app",
+        "target_path": "g/app",
+        "source_url": SRC_URL,
+        "dest_url": DST_URL,
+        "status": "failed",
+        "failed_stage": "parity",
+        "stages": ["snapshot"],
+        **fields,
+    }
+    path.write_text(json.dumps(data))
+    return path
+
+
+class TestForeignJournal:
+    """WP-SEC3: a journal migrate refuses (journal.mismatch(): written for other
+    paths or servers) made preflight treat foreign destination data as
+    gitbit's own unfinished import, or as an upload migrate waits for, and
+    pass; migrate then refused the project."""
+
+    @pytest.mark.parametrize("key, value", _OTHER_MIGRATION)
+    def test_a_journal_owning_the_destination_is_migrates_refusal(
+        self, world: World, key: str, value: str
+    ) -> None:
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])  # data gitbit did not import
+        path = _plant_journal(world, imported={str(dest["id"]): dest["created_at"]}, **{key: value})
+        findings = run(world)
+        errors = messages(findings, "error")
+        refusal = [m for m in errors if "belongs to another migration" in m]
+        assert len(refusal) == 1
+        assert f"the journal {path} belongs to another migration" in refusal[0]
+        assert f"{key} {value!r} (config: " in refusal[0]
+        assert "move it away to migrate g/app from scratch" in refusal[0]
+        # The destination is judged without the journal: foreign data.
+        assert any("already contains data that gitbit did not import" in m for m in errors)
+        assert not any("gitbit's own" in f.message for f in findings)
+        assert not any("resumes it" in f.message for f in findings)
+
+    def test_the_finding_is_migrates_own_message(self, world: World) -> None:
+        """migrate_project, given the same journal, refuses with the same words."""
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])
+        _plant_journal(
+            world,
+            imported={str(dest["id"]): dest["created_at"]},
+            dest_url="https://other-new.example.com",
+        )
+        refusal = next(m for m in messages(run(world), "error") if "another migration" in m)
+        result = world.run()
+        assert not result.success and result.message.startswith(refusal)
+
+    @pytest.mark.parametrize("key, value", _OTHER_MIGRATION)
+    def test_its_uploads_are_not_waited_for(self, world: World, key: str, value: str) -> None:
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])
+        left = world.dst.add_project("g/app-" + "0123456789abcdef" * 2)
+        _plant_journal(world, uploads=[dest["id"], left["id"], *range(1, 20001)], **{key: value})
+        findings = run(world)
+        assert not any("may still be importing" in m for m in messages(findings, "info"))
+        assert not any("gitbit's upload" in m for m in messages(findings, "info"))
+        assert any(
+            f"(project ID {left['id']}) looks like what a failed GitLab import leaves" in m
+            for m in messages(findings, "warning")
+        )
+        assert any("belongs to another migration" in m for m in messages(findings, "error"))
+
+    def test_an_empty_destination_it_owns_is_not_gitbits_own(self, world: World) -> None:
+        dest = world.dst.add_project("g/app", empty_repo=True)
+        _plant_journal(
+            world,
+            imported={str(dest["id"]): dest["created_at"]},
+            source_url="https://other-old.example.com",
+        )
+        findings = run(world)
+        assert any("will overwrite empty project g/app" in m for m in messages(findings, "info"))
+        assert any("belongs to another migration" in m for m in messages(findings, "error"))
+
+    def test_a_new_destination_is_refused_too(self, world: World) -> None:
+        """migrate refuses such a journal whatever the destination holds."""
+        _plant_journal(world, target_path="h/app")
+        findings = run(world)
+        assert any("will create g/app" in m for m in messages(findings, "info"))
+        assert [m for m in messages(findings, "error") if "another migration" in m]
+
+    def test_a_matching_journal_keeps_its_findings(self, world: World) -> None:
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])
+        _plant_journal(world, imported={str(dest["id"]): dest["created_at"]})
+        findings = run(world)
+        assert messages(findings, "error") == []
+        assert any("holds gitbit's own unfinished import" in m for m in messages(findings, "info"))
+
+    def test_the_journal_is_read_once_per_project(self, world: World, mocker: Any) -> None:
+        from gitbit import journal
+
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])
+        _plant_journal(world, imported={str(dest["id"]): dest["created_at"]}, uploads=[7])
+        load = mocker.spy(journal, "load_journal")
+        run(world)
+        assert load.call_count == 1
+
+
 class TestAttributesNotExported:
     """Lab: topics and ci_config_path are not in GitLab's export archive. They are
     not migrated (user decision); preflight lists the values that will be lost."""
@@ -1146,6 +1268,28 @@ class TestStopsPromptly:
         with pytest.raises(OperationCancelled, match="members"):
             run_preflight(world.ctx, world.cfg.projects, parallel=1)
         assert len(seen) <= 4
+
+    @pytest.mark.parametrize("server", ["src", "dst"])
+    def test_an_interrupted_resolve_is_no_error_finding(self, world: World, server: str) -> None:
+        """WP-SEC3: an API retry wait now ends at Ctrl-C / SIGTERM with
+        OperationCancelled. While resolving the last (here: only) project it
+        was turned into an "error" finding and preflight returned as if the
+        project had been checked."""
+        import signal
+
+        from gitbit import cancel
+        from gitbit.exceptions import OperationCancelled
+
+        world.dst.add_project("g/app", empty_repo=True)
+        client = getattr(world, server)
+
+        def interrupted(*a: Any, **k: Any) -> Any:
+            cancel.request(signal.SIGTERM)
+            raise OperationCancelled("interrupted (SIGTERM) before retrying GET /projects/g%2Fapp")
+
+        client.project = interrupted  # type: ignore[method-assign]
+        with pytest.raises(OperationCancelled, match=r"interrupted \(SIGTERM\)"):
+            run(world)
 
     def test_a_later_projects_error_stops_the_others_at_once(self, world: World) -> None:
         import threading

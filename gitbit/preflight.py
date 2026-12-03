@@ -41,9 +41,9 @@ from typing import Any, Optional
 from . import cancel, git_ops
 from .compat import check_compatibility
 from .config import MigrationProject
-from .exceptions import GitMirrorError, OperationCancelled
+from .exceptions import ForeignJournalError, GitMirrorError, OperationCancelled
 from .fsutil import size_text
-from .journal import Journal, load_journal
+from .journal import Journal
 from .migrate import (
     ARCHIVE_SUFFIX,
     MigrationContext,
@@ -52,6 +52,7 @@ from .migrate import (
     check_before_reimport,
     force_overwrite_command,
     is_upload_path,
+    project_journal,
     resolve,
     snapshot,
 )
@@ -529,7 +530,10 @@ def _issue_link_findings(
 
 
 def _leftover_findings(
-    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+    ctx: MigrationContext,
+    project: MigrationProject,
+    plan: ProjectPlan,
+    journal: Optional[Journal],
 ) -> list[Finding]:
     """Projects at '<target path>-<32 hex>' in the target namespace.
 
@@ -537,8 +541,9 @@ def _leftover_findings(
     with a full repository copy (lab, 19.1). One recorded in the project's
     journal as gitbit's upload is waited for (or, failed, deleted) by
     migrate: info. Any other is only reported: migrate never deletes it.
+    `journal` is the project's journal as _project_checks read it (None for
+    one that belongs to another migration).
     """
-    journal = load_journal(ctx.work_dir, project.name)
     uploads = set(journal.uploads) if journal is not None else set()
     out: list[Finding] = []
     for found in ctx.dst.namespace_projects(plan.dest_namespace, plan.path):
@@ -622,17 +627,19 @@ def _reimport_finding(
     )
 
 
-def _own_unfinished(ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan) -> bool:
+def _own_unfinished(journal: Optional[Journal], plan: ProjectPlan) -> bool:
     """True if the project's journal shows the destination is gitbit's own unfinished
-    import (a local file read). migrate checks such a destination before importing
-    again even when it counts as empty (migrate.check_before_reimport), so its
-    finding comes from _existing_data_finding."""
-    journal = load_journal(ctx.work_dir, project.name)
+    import. migrate checks such a destination before importing again even when
+    it counts as empty (migrate.check_before_reimport), so its finding comes
+    from _existing_data_finding."""
     return journal is not None and journal.owns(plan.dest) and journal.status != "succeeded"
 
 
 def _existing_data_finding(
-    ctx: MigrationContext, project: MigrationProject, plan: ProjectPlan
+    ctx: MigrationContext,
+    project: MigrationProject,
+    plan: ProjectPlan,
+    journal: Optional[Journal],
 ) -> Finding:
     """The destination holds data, or is gitbit's own unfinished import
     (_own_unfinished), and --force-overwrite was not given.
@@ -653,12 +660,13 @@ def _existing_data_finding(
     no import finished, info: migrate imports again. Otherwise an error naming
     the exact command that replaces the destination's data
     (migrate.force_overwrite_command, with the config path as given).
+    `journal` is the project's journal as _project_checks read it (None for
+    one that belongs to another migration, which is then its own error).
     """
     force = (
         f"run: {force_overwrite_command(ctx, project.source_path)} - this replaces the "
         "destination's data with the source project's"
     )
-    journal = load_journal(ctx.work_dir, project.name)
     # An overwrite upload is imported into a temporary project, so the target path
     # still shows the project it replaces (gitbit's own): migrate waits for it first.
     if (
@@ -733,6 +741,8 @@ def _project_checks(
     where = f"during the pre-flight checks of {project.source_path}"
     try:
         plan = resolve(ctx, project)
+    except OperationCancelled:
+        raise  # interrupted (e.g. in an API retry wait): not a finding about the project
     except GitMirrorError as e:
         return [Finding("error", project.name, str(e))], 0
     _checkpoint(where)
@@ -740,10 +750,18 @@ def _project_checks(
     stats = plan.source.get("statistics") or {}
     size = int(stats.get("storage_size") or 0)
 
+    # Read once, by migrate's rule: another migration's journal is migrate's
+    # refusal here, and never makes the destination (or an upload) gitbit's.
+    journal: Optional[Journal] = None
+    try:
+        journal = project_journal(ctx, project)
+    except ForeignJournalError as e:
+        out.append(Finding("error", project.name, str(e)))
+
     if plan.dest is None:
         out.append(Finding("info", project.name, f"will create {project.target_path}"))
         out.extend(_name_clash(ctx, project, plan))
-    elif plan.dest_is_empty and (ctx.force_overwrite or not _own_unfinished(ctx, project, plan)):
+    elif plan.dest_is_empty and (ctx.force_overwrite or not _own_unfinished(journal, plan)):
         out.append(
             Finding("info", project.name, f"will overwrite empty project {project.target_path}")
         )
@@ -756,9 +774,9 @@ def _project_checks(
             )
         )
     else:
-        out.append(_existing_data_finding(ctx, project, plan))
+        out.append(_existing_data_finding(ctx, project, plan, journal))
     _checkpoint(where)
-    out.extend(_leftover_findings(ctx, project, plan))
+    out.extend(_leftover_findings(ctx, project, plan, journal))
 
     if max_import_bytes and size > max_import_bytes:
         out.append(

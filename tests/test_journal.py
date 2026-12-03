@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from gitbit.journal import Journal, journal_path, load_journal, save_journal
+from gitbit.exceptions import ForeignJournalError, MigrationError
+from gitbit.journal import Journal, journal_path, load_journal, load_journal_for, save_journal
 
 
 def _write(tmp_path: Path, data: object) -> None:
@@ -58,6 +59,45 @@ class TestLoad:
         (tmp_path / "journal").mkdir()
         (tmp_path / "journal" / "p.json").symlink_to(target)
         assert load_journal(str(tmp_path), "p") is None
+
+
+class TestLoadFor:
+    """load_journal_for: the rule migrate, preflight and verify share."""
+
+    _THIS = {
+        "source_path": "g/p",
+        "target_path": "h/p",
+        "source_url": "https://old.example.com",
+        "dest_url": "https://new.example.com",
+    }
+
+    def test_missing_journal(self, tmp_path: Path) -> None:
+        assert load_journal_for(str(tmp_path), "p", **self._THIS) is None
+
+    def test_this_migrations_journal(self, tmp_path: Path) -> None:
+        _write(tmp_path, {"version": 1, "name": "p", **self._THIS, "uploads": [3]})
+        journal = load_journal_for(str(tmp_path), "p", **self._THIS)
+        assert journal is not None and journal.uploads == [3]
+
+    def test_another_migrations_journal_is_refused(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            {
+                "version": 1,
+                "name": "p",
+                **self._THIS,
+                "source_url": "https://elsewhere.example.com",
+                "target_path": "x/p",
+            },
+        )
+        with pytest.raises(ForeignJournalError) as exc:
+            load_journal_for(str(tmp_path), "p", **self._THIS)
+        assert str(exc.value) == (
+            f"the journal {journal_path(str(tmp_path), 'p')} belongs to another migration "
+            "(target_path 'x/p' (config: 'h/p'); source_url 'https://elsewhere.example.com' "
+            "(config: 'https://old.example.com')); move it away to migrate g/p from scratch"
+        )
+        assert isinstance(exc.value, MigrationError)
 
 
 class TestOwnership:

@@ -101,6 +101,7 @@ from .config import (
     is_gitbit_owned,
 )
 from .exceptions import (
+    ForeignJournalError,
     GitLabAPIError,
     GitMirrorError,
     GitOperationError,
@@ -111,7 +112,7 @@ from .exceptions import (
 )
 from .fsutil import remove_stale_file, restrict_file, secure_mkdir, size_text
 from .gitlab_api import MAX_SIZE, GitLabClient, Version
-from .journal import JOURNAL_DIR, Journal, journal_path, load_journal, save_journal
+from .journal import JOURNAL_DIR, Journal, load_journal_for, save_journal
 from .redact import clean, truncate
 from .sync import RepoResult, sync_repo
 from .verify import (
@@ -236,6 +237,11 @@ class MigrationContext:
     clock: Callable[[], float] = time.monotonic
     # The config file as the user named it, for the exact commands in messages.
     config_path: str = "migrate.json"
+    # False: work_dir did not exist when the command checked it (preflight and
+    # verify never create it), so no journal there is gitbit's: project_journal
+    # reads none, even one that appears later. migrate creates and checks
+    # work_dir first and keeps the default.
+    read_journals: bool = True
 
     @property
     def work_dir(self) -> str:
@@ -370,6 +376,27 @@ def dest_is_empty(ctx: MigrationContext, target: MigrationProject, project: dict
         if refs:
             return False
     return True
+
+
+def project_journal(ctx: MigrationContext, project: MigrationProject) -> Optional[Journal]:
+    """The project's journal if it was written for this migration (its paths and
+    the configured server URLs: journal.load_journal_for); None if there is none,
+    or if the command found no work_dir when it checked it (ctx.read_journals).
+
+    Raises:
+        ForeignJournalError: It belongs to another migration (migrate refuses
+                             the project; preflight reports it as an error).
+    """
+    if not ctx.read_journals:
+        return None  # no work_dir at the check: nothing in it is gitbit's
+    return load_journal_for(
+        ctx.work_dir,
+        project.name,
+        source_path=project.source_path,
+        target_path=project.target_path,
+        source_url=ctx.cfg.gitlab.source.url,
+        dest_url=ctx.cfg.gitlab.dest.url,
+    )
 
 
 def resolve(ctx: MigrationContext, project: MigrationProject) -> ProjectPlan:
@@ -1666,7 +1693,8 @@ def verify_project(
     dest_precreated: the destination project existed before gitbit imported
     into it, so GitLab kept its name; a different name is then a warning.
     None: taken from the project's journal when the destination is gitbit's
-    own import (False otherwise).
+    own import (False otherwise, also when the journal belongs to another
+    migration: project_journal).
     """
     report = VerifyReport(project.name, project.source_path, project.target_path)
     g = ctx.cfg.global_config
@@ -1677,7 +1705,16 @@ def verify_project(
         report.checks.append(Check("exists", False, f"{missing} project not found"))
         return report
     if dest_precreated is None:
-        journal = load_journal(ctx.work_dir, project.name)
+        try:
+            journal = project_journal(ctx, project)
+        except ForeignJournalError as e:
+            # Another migration's record says nothing about this one.
+            logger.warning(
+                "[%s] %s; verify does not use it",
+                project.name,
+                e,
+            )
+            journal = None
         dest_precreated = bool(journal and journal.owns(dest) and journal.dest_precreated)
 
     report.checks.append(_refs_check(ctx, project, "repo_refs", False, source))
@@ -2124,15 +2161,8 @@ def migrate_project(
         plan = resolve(ctx, project)
         current = plan.dest
         urls = (ctx.cfg.gitlab.source.url, ctx.cfg.gitlab.dest.url)
-        previous = load_journal(ctx.work_dir, name)
+        previous = project_journal(ctx, project)  # refuses another migration's journal
         if previous is not None:
-            differences = previous.mismatch(project.source_path, project.target_path, *urls)
-            if differences:
-                raise MigrationError(
-                    f"the journal {journal_path(ctx.work_dir, name)} belongs to another "
-                    f"migration ({'; '.join(differences)}); move it away to migrate "
-                    f"{project.source_path} from scratch"
-                )
             if previous.uploads and not dry_run:
                 # Never start an import while an earlier one may still run.
                 journal, stage = previous, "import"  # a failure here is recorded

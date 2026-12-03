@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import stat
+import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -15,7 +18,8 @@ import pytest
 import requests
 import responses
 
-from gitbit.exceptions import GitLabAPIError, UnsafePathError
+from gitbit import cancel
+from gitbit.exceptions import GitLabAPIError, OperationCancelled, UnsafePathError
 from gitbit.gitlab_api import GitLabClient, Version, client_for
 from tests import servers
 
@@ -2154,3 +2158,169 @@ class TestAdversarialPagination:
             url=BASE, token_env="TOK", ca_bundle=None, allowed_redirect_hosts=[]
         )
         assert client_for(server, max_pages=7)._max_pages == 7
+
+
+def _start_thread(call: Callable[[], Any]) -> tuple[threading.Thread, dict[str, BaseException]]:
+    """Run call() in a daemon thread; the dict gets the exception it raised."""
+    outcome: dict[str, BaseException] = {}
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as e:  # noqa: BLE001 # the test inspects it
+            outcome["error"] = e
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    return worker, outcome
+
+
+def _wait_for_calls(count: int) -> None:
+    """Wait until the `responses` mock has seen `count` requests."""
+    deadline = time.monotonic() + 5
+    while len(responses.calls) < count:
+        assert time.monotonic() < deadline, "the request was never sent"
+        time.sleep(0.01)
+
+
+class TestRetryInterruption:
+    """Security audit (WP-SEC3): Ctrl-C / SIGTERM during an API retry wait.
+
+    The clients migrate, preflight and verify build waited out Retry-After
+    (up to 300 s, for up to 5 attempts) with time.sleep and kept sending
+    requests after the interruption; the audit measured 14.5 s and 10 more
+    requests against a server answering 429.
+    """
+
+    @responses.activate
+    def test_build_context_clients_stop_a_retry_after_wait(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from gitbit.config import MigrationConfig
+        from gitbit.migrate import build_context
+
+        monkeypatch.setenv("OLD_T", "glpat-old-token")
+        monkeypatch.setenv("NEW_T", "glpat-new-token")
+        cfg = MigrationConfig.model_validate(
+            {
+                "global": {"work_dir": str(tmp_path / "work")},
+                "gitlab": {
+                    "source": {"url": BASE, "token_env": "OLD_T"},
+                    "dest": {"url": "https://new.example.com", "token_env": "NEW_T"},
+                },
+                "projects": [{"source_path": "g/app"}],
+            }
+        )
+        responses.get(f"{API}/version", status=429, headers={"Retry-After": "300"})
+        worker, outcome = _start_thread(lambda: build_context(cfg))
+        _wait_for_calls(1)
+        started = time.monotonic()
+        cancel.request(signal.SIGTERM)
+        worker.join(5)
+        assert not worker.is_alive(), "the retry wait ignored the interruption"
+        assert time.monotonic() - started < 5
+        assert isinstance(outcome.get("error"), OperationCancelled)
+        assert "SIGTERM" in str(outcome["error"])
+        time.sleep(0.1)
+        assert len(responses.calls) == 1  # no request after the interruption
+
+    @responses.activate
+    def test_client_for_honours_an_interruption_requested_before_the_call(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TOK", "glpat-client-for")
+        server = SimpleNamespace(
+            url=BASE, token_env="TOK", ca_bundle=None, allowed_redirect_hosts=[]
+        )
+        client = client_for(server)
+        responses.get(f"{API}/user", status=429, headers={"Retry-After": "300"})
+        cancel.request(signal.SIGINT)
+        worker, outcome = _start_thread(client.current_user)
+        worker.join(5)
+        assert not worker.is_alive(), "the retry wait ignored the interruption"
+        assert isinstance(outcome.get("error"), OperationCancelled)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_a_client_built_without_a_sleep_stops_its_wait(self) -> None:
+        """GitLabClient's own default: every client honours the interruption."""
+        client = GitLabClient(BASE, "glpat-default-sleep")
+        responses.get(f"{API}/user", status=503, headers={"Retry-After": "300"})
+        worker, outcome = _start_thread(client.current_user)
+        _wait_for_calls(1)
+        cancel.request()
+        worker.join(5)
+        assert not worker.is_alive(), "the retry wait ignored the interruption"
+        assert isinstance(outcome.get("error"), OperationCancelled)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            {"status": 429},
+            {"status": 503},
+            {"body": requests.ConnectionError("connection reset")},
+        ],
+        ids=["429", "503", "network"],
+    )
+    def test_no_next_attempt_after_an_interruption(self, failure: dict) -> None:
+        """Even when the sleep does not raise (an injected one), no further
+        request is sent once an interruption is requested."""
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            cancel.request(signal.SIGTERM)  # arrives during the wait; returns normally
+
+        client = GitLabClient(BASE, "glpat-no-retry", sleep=sleep)
+        responses.get(f"{API}/user", **failure)
+        responses.get(f"{API}/user", json={"username": "root"})
+        with pytest.raises(OperationCancelled, match=r"interrupted \(SIGTERM\) .*GET /user"):
+            client.current_user()
+        assert len(sleeps) == 1
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_a_post_429_sends_no_next_attempt_after_an_interruption(self) -> None:
+        client = GitLabClient(BASE, "glpat-no-retry", sleep=lambda seconds: cancel.request())
+        responses.post(f"{API}/projects/1/export", status=429)
+        responses.post(f"{API}/projects/1/export", status=202, json={})
+        with pytest.raises(OperationCancelled):
+            client.schedule_export(1)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_paginate_requests_no_further_page_after_an_interruption(
+        self, client: GitLabClient
+    ) -> None:
+        for page in (1, 2, 3):
+            responses.get(
+                f"{API}/users",
+                json=[{"id": page}],
+                headers={"X-Next-Page": str(page + 1)} if page < 3 else {},
+                match=[
+                    responses.matchers.query_param_matcher({"per_page": "100", "page": str(page)})
+                ],
+            )
+        items = client.paginate("/users")
+        assert next(items) == {"id": 1}
+        cancel.request(signal.SIGTERM)
+        with pytest.raises(OperationCancelled, match=r"interrupted \(SIGTERM\) .*GET /users"):
+            next(items)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_paginate_after_an_interruption_requests_nothing(self, client: GitLabClient) -> None:
+        responses.get(f"{API}/users", json=[{"id": 1}])
+        cancel.request()
+        with pytest.raises(OperationCancelled):
+            list(client.paginate("/users"))
+        assert len(responses.calls) == 0
+
+    @responses.activate
+    def test_without_an_interruption_a_default_client_retries_as_before(self) -> None:
+        responses.get(f"{API}/user", status=429, headers={"Retry-After": "0"})
+        responses.get(f"{API}/user", json={"username": "root"})
+        assert GitLabClient(BASE, "glpat-x").current_user() == {"username": "root"}
+        assert len(responses.calls) == 2

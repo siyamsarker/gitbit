@@ -31,6 +31,8 @@ Each subclass represents a distinct failure category with different handling:
   GitLabAPIError    — A GitLab REST API call failed or returned bad data.
   OperationCancelled — The run was interrupted (SIGINT / SIGTERM). NOT retried.
   MigrationError    — A GitLab project migration step failed a safety check.
+  ForeignJournalError — A project's migration journal belongs to another
+                      migration (other paths or servers). NOT retried.
 
 Exception hierarchy:
     GitMirrorError
@@ -53,6 +55,7 @@ Exception hierarchy:
     ├── GitLabAPIError
     ├── OperationCancelled
     └── MigrationError
+        └── ForeignJournalError
 """
 
 from __future__ import annotations
@@ -314,4 +317,14 @@ class MigrationError(GitMirrorError):
     Examples: the destination project is not empty and --force-overwrite was
     not given, the import finished with failed relations, or the source changed
     while the migration was running.
+    """
+
+
+class ForeignJournalError(MigrationError):
+    """Raised when a project's migration journal was written for another migration.
+
+    Its source or target path, or a server URL, differs from the configuration
+    (journal.Journal.mismatch()). migrate refuses the project, and preflight
+    reports the same refusal as an error; the journal never counts as gitbit's
+    record of this migration.
     """

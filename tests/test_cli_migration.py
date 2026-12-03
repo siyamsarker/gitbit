@@ -61,6 +61,176 @@ class TestPreflightCommand:
     def test_unknown_only(self, config: str) -> None:
         assert invoke("preflight", "-c", config, "--only", "g/missing").exit_code == 1
 
+    @pytest.mark.parametrize("planted", [False, True], ids=["no-journal", "planted-journal"])
+    @pytest.mark.parametrize("mode", [0o777, 0o775, 0o757])
+    def test_an_unsafe_work_dir_is_refused_like_migrate(
+        self, world: World, config: str, mode: int, planted: bool
+    ) -> None:
+        """WP-SEC3: preflight trusted journals in a work_dir others can write
+        (and migrate refuses): a planted journal with 20000 uploads made it
+        print "may still be importing gitbit's earlier upload" and pass."""
+        import stat
+
+        work = Path(world.cfg.global_config.work_dir)
+        (work / "journal").mkdir(parents=True)
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])  # foreign data
+        if planted:
+            (work / "journal" / "g__app.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "name": "g__app",
+                        "source_path": "g/app",
+                        "target_path": "g/app",
+                        "source_url": world.cfg.gitlab.source.url,
+                        "dest_url": world.cfg.gitlab.dest.url,
+                        "status": "failed",
+                        "uploads": list(range(1, 20001)),
+                    }
+                )
+            )
+        work.chmod(mode)
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 1, result.output
+        assert (
+            f"Error: Refusing to use {work}: it is group/world-writable (mode {mode:o})"
+            in result.output
+        )
+        assert "Pre-flight passed" not in result.output
+        assert "may still be importing" not in result.output
+        assert stat.S_IMODE(work.stat().st_mode) == mode  # refused, never chmod-ed
+        # migrate refuses it with the same message.
+        migrate = invoke("migrate", "-c", config, "--yes")
+        assert migrate.exit_code == 1
+        assert f"Error: Refusing to use {work}: it is group/world-writable" in migrate.output
+
+    def test_a_missing_work_dir_is_not_created(
+        self, world: World, config: str, mocker: Any, tmp_path: Path
+    ) -> None:
+        """preflight is read-only; without a work_dir there is no journal to trust.
+        The free-space check reads the nearest existing folder instead."""
+        work = Path(world.cfg.global_config.work_dir)
+        usage = mocker.patch(
+            "gitbit.preflight.shutil.disk_usage", return_value=mocker.Mock(free=10**12)
+        )
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 0, result.output
+        assert "Pre-flight passed." in result.output
+        assert "work_dir free space 1000.00 GB" in result.output
+        assert not work.exists()
+        usage.assert_called_once_with(str(tmp_path))
+
+    def test_a_work_dir_created_after_the_check_is_not_trusted(
+        self, world: World, config: str
+    ) -> None:
+        """WP-SEC3 review: work_dir was missing at the check, and another local
+        user (e.g. in a sticky /tmp) created it with a matching journal before
+        the project checks read it. No work_dir at the check: no journal is read."""
+        work = Path(world.cfg.global_config.work_dir)
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])  # foreign data
+        original_users = world.src.users
+
+        def plant_then_list() -> Any:  # runs after the check, before the project checks
+            (work / "journal").mkdir(parents=True, mode=0o700)
+            (work / "journal" / "g__app.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "name": "g__app",
+                        "source_path": "g/app",
+                        "target_path": "g/app",
+                        "source_url": world.cfg.gitlab.source.url,
+                        "dest_url": world.cfg.gitlab.dest.url,
+                        "status": "failed",
+                        "imported": {str(dest["id"]): dest["created_at"]},
+                        "uploads": [dest["id"]],
+                    }
+                )
+            )
+            return original_users()
+
+        world.src.users = plant_then_list  # type: ignore[method-assign]
+        result = invoke("preflight", "-c", config)
+        assert (work / "journal" / "g__app.json").exists()  # planted in time
+        assert result.exit_code == 1, result.output
+        text = " ".join(result.output.split())
+        assert "g/app already contains data that gitbit did not import" in text
+        assert "holds gitbit's own unfinished import" not in text
+        assert "may still be importing" not in text
+
+    def test_an_open_work_dir_in_gitbits_home_is_tightened(
+        self, world: World, tmp_path: Path
+    ) -> None:
+        """Like migrate: ~/.gitbit/migration (the default) is gitbit's own."""
+        import stat
+
+        work = Path.home() / ".gitbit" / "migration"
+        work.mkdir(parents=True)
+        work.chmod(0o775)
+        world.cfg.global_config.work_dir = str(work)
+        path = tmp_path / "home-work.json"
+        path.write_text(world.cfg.model_dump_json(by_alias=True))
+        result = invoke("preflight", "-c", str(path))
+        assert result.exit_code == 0, result.output
+        assert stat.S_IMODE(work.stat().st_mode) == 0o700
+
+    def test_a_file_at_the_work_dir_path_is_refused(self, world: World, config: str) -> None:
+        work = Path(world.cfg.global_config.work_dir)
+        work.write_text("not a folder")
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 1, result.output
+        assert f"Error: Refusing to use {work}: it is not a directory" in result.output
+        assert work.read_text() == "not a folder"
+
+    def test_a_safe_work_dir_passes(self, world: World, config: str) -> None:
+        work = Path(world.cfg.global_config.work_dir)
+        work.mkdir(mode=0o700)
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 0, result.output
+        assert "Pre-flight passed." in result.output
+
+    def test_another_migrations_journal_fails_preflight(self, world: World, config: str) -> None:
+        """WP-SEC3: a journal from another migration whose 'imported' matched the
+        destination made preflight report gitbit's own unfinished import and
+        pass; migrate then refused the project."""
+        work = Path(world.cfg.global_config.work_dir)
+        (work / "journal").mkdir(parents=True, mode=0o700)
+        work.chmod(0o700)
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])
+        journal = work / "journal" / "g__app.json"
+        journal.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "name": "g__app",
+                    "source_path": "g/app",
+                    "target_path": "g/app",
+                    "source_url": "https://other-old.example.com",
+                    "dest_url": world.cfg.gitlab.dest.url,
+                    "status": "failed",
+                    "imported": {str(dest["id"]): dest["created_at"]},
+                }
+            )
+        )
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 1, result.output
+        text = " ".join(result.output.split())
+        assert f"[error] the journal {journal} belongs to another migration" in text
+        assert "source_url 'https://other-old.example.com'" in text
+        assert "holds gitbit's own unfinished import" not in text
+        assert "Pre-flight passed" not in text
+        # migrate's own preflight stops before anything is changed.
+        before = journal.read_text()
+        migrate = invoke("migrate", "-c", config, "--yes")
+        assert migrate.exit_code == 1, migrate.output
+        assert "Pre-flight found blocking errors; nothing was changed." in migrate.output
+        assert "belongs to another migration" in migrate.output
+        assert world.src.calls == [] and world.dst.calls == []  # no export, import, delete
+        assert journal.read_text() == before
+
     def test_api_failure(self, world: World, config: str) -> None:
         def broken() -> Any:
             raise GitLabAPIError("HTTP 502")
@@ -113,6 +283,16 @@ class TestMigrateCommand:
         state = json.loads(_state(world).read_text())
         assert state["repos"]["g__app"]["last_sync_status"] == "success"
         assert state["repos"]["g__app"]["last_command"] == "migrate"
+
+    def test_migrate_always_reads_its_journals(self, world: World, config: str) -> None:
+        """migrate creates and checks work_dir itself, so it reads the journals even
+        if a read-only command on the same context found no work_dir (and turned
+        journal reads off)."""
+        assert invoke("preflight", "-c", config).exit_code == 0
+        assert world.ctx.read_journals is False  # no work_dir at preflight's check
+        result = invoke("migrate", "-c", config, "--yes", "--only", "g/app")
+        assert result.exit_code == 0, result.output
+        assert world.ctx.read_journals is True
 
     def test_results_are_kept_in_the_work_dir(self, world: World, config: str) -> None:
         """Audit F4: migrate's results live next to its run lock, in work_dir, never in
@@ -225,6 +405,68 @@ class TestVerifyCommand:
         assert result.exit_code == 0, result.output
         assert "[OK  ] g/app -> g/app" in result.output
         assert json.loads(report.read_text())["ok"] is True
+
+    def _precreated_and_migrated(self, world: World) -> Path:
+        """A destination the user created (and named) first: after the
+        migration its journal says dest_precreated, and the names differ."""
+        world.dst.add_project("g/app", name="Chosen", empty_repo=True)
+        self._migrated(world)
+        return Path(world.cfg.global_config.work_dir)
+
+    def test_an_unsafe_work_dir_is_refused(self, world: World, config: str, tmp_path: Path) -> None:
+        """WP-SEC3 review: with a 0777 work_dir (and the report elsewhere) a
+        planted journal with dest_precreated turned a name mismatch into [OK]."""
+        import stat
+
+        work = self._precreated_and_migrated(world)
+        report = tmp_path / "v.json"
+        ok = invoke("verify", "-c", config, "--report", str(report))
+        assert ok.exit_code == 0 and "[OK  ]" in ok.output  # its own journal: a warning
+        work.chmod(0o777)
+        result = invoke("verify", "-c", config, "--report", str(tmp_path / "v2.json"))
+        assert result.exit_code == 1, result.output
+        assert f"Error: Refusing to use {work}: it is group/world-writable" in result.output
+        assert "[OK  ]" not in result.output and not (tmp_path / "v2.json").exists()
+        assert stat.S_IMODE(work.stat().st_mode) == 0o777
+
+    def test_a_missing_work_dir_is_not_created_by_the_check(
+        self, world: World, config: str, tmp_path: Path
+    ) -> None:
+        work = Path(world.cfg.global_config.work_dir)
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 1  # nothing was migrated: destination not found
+        assert "destination project not found" in result.output
+        assert report.exists() and not work.exists()
+
+    def test_a_work_dir_created_after_the_check_is_not_trusted(
+        self, world: World, config: str, tmp_path: Path
+    ) -> None:
+        """No work_dir at the check: a journal that appears later (another
+        local user in a sticky parent) is never read."""
+        import shutil
+
+        work = self._precreated_and_migrated(world)
+        journal = (work / "journal" / "g__app.json").read_text()
+        assert json.loads(journal)["dest_precreated"] is True
+        shutil.rmtree(work)
+        original_project = world.dst.project
+
+        def plant_then_read(*a: Any, **k: Any) -> Any:  # runs after the check
+            if not work.exists():
+                (work / "journal").mkdir(parents=True, mode=0o700)
+                (work / "journal" / "g__app.json").write_text(journal)
+            return original_project(*a, **k)
+
+        world.dst.project = plant_then_read  # type: ignore[method-assign]
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert (work / "journal" / "g__app.json").exists()  # planted in time
+        assert result.exit_code == 1, result.output
+        assert "[FAIL] g/app -> g/app" in result.output
+        checks = json.loads(report.read_text())["projects"][0]["checks"]
+        name = next(c for c in checks if c["name"] == "name")
+        assert name["ok"] is False and name["severity"] == "error"
 
     def test_default_report_path(self, world: World, config: str) -> None:
         self._migrated(world)
@@ -423,6 +665,27 @@ class TestEveryGitCommandIsInterruptible:
         mocker.patch("gitbit.cli.run_preflight", side_effect=interrupted)
         result = invoke("preflight", "-c", config)
         assert result.exit_code == 143 and "Re-run with: gitbit preflight -c" in result.output
+
+    def test_preflight_interrupted_in_an_api_wait_prints_no_error_finding(
+        self, world: World, config: str
+    ) -> None:
+        """WP-SEC3: an interrupted API retry wait while resolving the only
+        project was printed as an "[error]" finding and "Pre-flight found
+        blocking errors"; it is an interruption, nothing else."""
+        import signal
+
+        from gitbit import cancel
+
+        def interrupted(*a: Any, **k: Any) -> Any:
+            cancel.request(signal.SIGTERM)
+            raise OperationCancelled("interrupted (SIGTERM) before retrying GET /projects/g%2Fapp")
+
+        world.src.project = interrupted  # type: ignore[method-assign]
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 143, result.output
+        assert "[error]" not in result.output
+        assert "blocking errors" not in result.output
+        assert "Interrupted (SIGTERM)" in result.output
 
     def test_signal_at_the_migrate_prompt_starts_nothing(
         self, world: World, config: str, mocker: Any
