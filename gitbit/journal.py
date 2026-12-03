@@ -58,7 +58,8 @@ finished import is refused.
 
 A journal is only used for the migration it was written for: its source and
 target paths and both server URLs must match the configuration (mismatch()),
-and its name is the file's, never the content's.
+and its name is the file's, never the content's. migrate, preflight and
+verify all read it through load_journal_for(), which applies that rule.
 
 Stages, in order: snapshot, export, import_started (the archive was
 uploaded), import (GitLab finished it without failed relations), parity,
@@ -75,6 +76,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from typing import Any, Optional
 
+from .exceptions import ForeignJournalError
 from .fsutil import atomic_write
 from .redact import clean
 
@@ -193,6 +195,41 @@ def load_journal(work_dir: str, name: str) -> Optional[Journal]:
     except (OSError, ValueError, TypeError) as e:
         logger.warning("Ignoring unreadable migration journal %s (%s)", path, e)
         return None
+
+
+def load_journal_for(
+    work_dir: str,
+    name: str,
+    *,
+    source_path: str,
+    target_path: str,
+    source_url: str,
+    dest_url: str,
+) -> Optional[Journal]:
+    """Read a project's journal for the migration it is about to be used for.
+
+    The one rule migrate, preflight and verify share: a journal counts only
+    for the migration it was written for (mismatch()). One written for other
+    paths or servers is never gitbit's record of this migration, whatever
+    the destination holds.
+
+    Returns:
+        The journal, or None if there is none or it cannot be read (load_journal).
+
+    Raises:
+        ForeignJournalError: The journal belongs to another migration; the
+                             message names its path and every difference.
+    """
+    journal = load_journal(work_dir, name)
+    if journal is None:
+        return None
+    differences = journal.mismatch(source_path, target_path, source_url, dest_url)
+    if differences:
+        raise ForeignJournalError(
+            f"the journal {journal_path(work_dir, name)} belongs to another migration "
+            f"({'; '.join(differences)}); move it away to migrate {source_path} from scratch"
+        )
+    return journal
 
 
 def _valid_dest_refs(value: object) -> bool:

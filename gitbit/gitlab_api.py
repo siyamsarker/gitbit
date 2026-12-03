@@ -23,6 +23,9 @@ Only the endpoints the migration needs are implemented. Every request:
     HTTP 5xx with exponential backoff, honouring Retry-After (seconds or an
     HTTP-date) up to _MAX_RETRY_AFTER seconds; a server asking for a longer
     wait fails the request instead of stalling the run,
+  - stops at Ctrl-C / SIGTERM (cancel.py): a retry wait ends at once with
+    OperationCancelled (the default sleep is cancel.sleep), and no further
+    attempt or page is requested once an interruption is requested,
   - retries non-idempotent requests (POST) only on HTTP 429, where GitLab
     guarantees the request was not processed,
   - raises GitLabAPIError with a message passed through redact.clean():
@@ -449,6 +452,8 @@ class GitLabClient:
                    every thread. Without one, each thread gets its own (see
                    _session).
         sleep:     Sleep function used between retries (tests inject a no-op).
+                   The default, cancel.sleep, ends the wait with
+                   OperationCancelled at Ctrl-C / SIGTERM.
         clock:     Current Unix time; used to turn an HTTP-date Retry-After
                    into a delay (tests inject a fixed clock).
         allowed_redirect_hosts: Hostnames a GET may be redirected to on another
@@ -466,7 +471,7 @@ class GitLabClient:
         ca_bundle: Optional[str] = None,
         timeout: int = 120,
         session: Optional[requests.Session] = None,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] = cancel.sleep,
         clock: Callable[[], float] = time.time,
         allowed_redirect_hosts: Iterable[str] = (),
         resolver: Callable[[str], list[str]] = _resolve,
@@ -543,10 +548,17 @@ class GitLabClient:
         body_factory, when given, is called before every attempt to build a
         fresh (data, headers) pair — needed for streamed uploads, which can
         only be read once.
+
+        Raises:
+            OperationCancelled: Ctrl-C / SIGTERM during a retry wait, or
+                                before a retry (no further attempt is sent).
         """
         url = f"{self.api}{path}"
         idempotent = method == "GET"
         for attempt in range(1, _MAX_ATTEMPTS + 1):
+            if attempt > 1:
+                # The sleep stops at an interruption, but an injected one may not.
+                cancel.check(f"before retrying {method} {path}")
             if body_factory is not None:
                 data, headers = body_factory()
             try:
@@ -862,12 +874,17 @@ class GitLabClient:
         disagrees with X-Total all raise GitLabAPIError (not retried; the
         message names the endpoint path, never a URL or query). A truncated
         list can therefore never make a comparison pass.
+
+        Raises:
+            OperationCancelled: Ctrl-C / SIGTERM; checked before every page,
+                                so no further page is requested.
         """
         query = dict(params or {}, per_page=100, page=1)
         listed = 0
         total: Optional[int] = None
         for _ in range(self._max_pages):
             page = query["page"]
+            cancel.check(f"while listing GET {path} (before page {page})")
             resp = self._request("GET", path, params=query)
             resp = _required(resp, f"GET {path}")
             items = resp.json()
@@ -1256,10 +1273,14 @@ def client_for(
     server: Any,
     *,
     timeout: int = 600,
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Callable[[float], None] = cancel.sleep,
     max_pages: int = 10000,
 ) -> GitLabClient:
     """Build a GitLabClient from a GitLabServerConfig, reading its token.
+
+    The client's retry waits end at Ctrl-C / SIGTERM (cancel.sleep), as do
+    those of the clients build_context makes with it for migrate, preflight
+    and verify.
 
     A configured ca_bundle must pass config.trusted_ca_bundle_path(), and the
     client gets its resolved path: requests reads the file again for every

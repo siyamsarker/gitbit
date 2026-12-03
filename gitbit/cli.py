@@ -1218,6 +1218,17 @@ def preflight_cmd(
     """
     _setup_logging(verbose, "preflight")
     cfg, ctx = _load_migration(config_path, force_overwrite)
+    work_dir = cfg.global_config.work_dir
+    if os.path.lexists(work_dir):
+        # The journals in it decide findings: checked by migrate's rule, so a
+        # work_dir others can write (which migrate refuses) is never trusted.
+        # A missing one is not created: preflight changes nothing, and
+        # without a work_dir there is no journal to trust.
+        try:
+            _prepare_data_dir(work_dir)
+        except GitMirrorError as e:
+            _echo(f"Error: {e}", err=True)
+            sys.exit(1)
     selected = _select_repos(cfg.projects, _project_names(only), _project_names(exclude), False, {})
     if selected is None:
         sys.exit(1)

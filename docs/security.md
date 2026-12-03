@@ -40,7 +40,7 @@ Gitbit handles access tokens and complete copies of your repositories. It is bui
 
 **Everything Gitbit writes is readable by you only.** Gitbit sets its file creation mask (umask) to `077` when it starts. Every file it, git or git-lfs creates can be read only by you (mode `0600` or stricter), and every folder is `0700`: mirrors, export archives, reports, the state file, logs and the lock file. Your shell's own umask does not matter.
 
-**Shared folders are refused.** Other users who can write to a mirror folder could change what Gitbit later pushes. So Gitbit refuses a `mirrors_dir`, `work_dir` or report folder that belongs to someone else or that your group or everyone can write to. Fix it with `chmod go-w <folder>`, or use a private folder. Folders inside `~/.gitbit` belong to Gitbit, so it simply tightens them. A report path such as `--report /tmp/report.json` is refused, because `/tmp` is shared; use a folder of your own.
+**Shared folders are refused.** Other users who can write to a mirror folder could change what Gitbit later pushes. So Gitbit refuses a `mirrors_dir`, `work_dir` or report folder that belongs to someone else or that your group or everyone can write to. Fix it with `chmod go-w <folder>`, or use a private folder. Folders inside `~/.gitbit` belong to Gitbit, so it simply tightens them. `preflight` checks an existing `work_dir` the same way, because the migration journals in it decide what may be overwritten; it does not create a missing one. A report path such as `--report /tmp/report.json` is refused, because `/tmp` is shared; use a folder of your own.
 
 **Debian and Ubuntu users:** these systems use umask `002` by default, so a folder you create yourself (`mkdir /srv/mirrors`) is group-writable, and Gitbit refuses it. Run `chmod g-w /srv/mirrors` once, or create the folder with umask `022`: `(umask 022 && mkdir -p /srv/mirrors)`, or set `umask 022` in your shell profile.
 
@@ -67,7 +67,7 @@ Mirroring makes the destination match the source, deletions included. That is wh
 
 ## Retries and timeouts
 
-Temporary network failures are retried, up to 5 attempts per git command. A timeout is retried only if it happened on the first attempt. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch), a missing prerequisite and a full disk on your machine (`No space left on device`). An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. If GitLab asks for a longer wait, that request fails instead of stalling the run.
+Temporary network failures are retried, up to 5 attempts per git command. A timeout is retried only if it happened on the first attempt. Failures that will not go away are not retried. These are a rejected login, a refused push (such as to a protected branch), a missing prerequisite and a full disk on your machine (`No space left on device`). An HTTP 403 refusal is not retried either: the token worked, but the server said no, for example for an archived project. When GitLab asks Gitbit to wait (`Retry-After`), it waits up to 300 seconds. If GitLab asks for a longer wait, that request fails instead of stalling the run. `Ctrl-C`, SIGTERM, SIGHUP or SIGQUIT ends such a wait at once, and no further request is sent.
 
 ## What a migration leaves behind on purpose
 

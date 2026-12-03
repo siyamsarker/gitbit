@@ -2997,6 +2997,33 @@ class TestJournalScope:
         assert not result.success and "belongs to another migration" in result.message
         assert key in result.message and "move it away" in result.message
 
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("source_url", "https://other-old.example.com"),
+            ("dest_url", "https://other-new.example.com"),
+            ("source_path", "g/other"),
+            ("target_path", "h/app"),
+        ],
+    )
+    def test_verify_ignores_another_migrations_precreated_flag(
+        self, world: World, key: str, value: str
+    ) -> None:
+        """WP-SEC3: verify read dest_precreated from any journal that owned the
+        destination, so a foreign journal turned a name mismatch into a warning."""
+        world.dst.add_project("g/app", name="Chosen", empty_repo=True)
+        assert world.run().success
+        data = json.loads(self._path(world).read_text())
+        assert data["dest_precreated"] is True
+        report = migrate.verify_project(world.ctx, world.project)
+        name = next(c for c in report.checks if c.name == "name")
+        assert name.severity == "warning"  # this migration's own journal: a warning
+        data[key] = value
+        self._path(world).write_text(json.dumps(data))
+        report = migrate.verify_project(world.ctx, world.project)
+        name = next(c for c in report.checks if c.name == "name")
+        assert not name.ok and name.severity == "error" and not report.ok
+
     def test_name_comes_from_the_file(self, world: World) -> None:
         world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
         assert not world.run().success
