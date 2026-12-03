@@ -121,6 +121,69 @@ class TestPreflightCommand:
         assert not work.exists()
         usage.assert_called_once_with(str(tmp_path))
 
+    def test_a_work_dir_created_after_the_check_is_not_trusted(
+        self, world: World, config: str
+    ) -> None:
+        """WP-SEC3 review: work_dir was missing at the check, and another local
+        user (e.g. in a sticky /tmp) created it with a matching journal before
+        the project checks read it. No work_dir at the check: no journal is read."""
+        work = Path(world.cfg.global_config.work_dir)
+        dest = world.dst.add_project("g/app")
+        world.dst.set(dest, "issues", [{}])  # foreign data
+        original_users = world.src.users
+
+        def plant_then_list() -> Any:  # runs after the check, before the project checks
+            (work / "journal").mkdir(parents=True, mode=0o700)
+            (work / "journal" / "g__app.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "name": "g__app",
+                        "source_path": "g/app",
+                        "target_path": "g/app",
+                        "source_url": world.cfg.gitlab.source.url,
+                        "dest_url": world.cfg.gitlab.dest.url,
+                        "status": "failed",
+                        "imported": {str(dest["id"]): dest["created_at"]},
+                        "uploads": [dest["id"]],
+                    }
+                )
+            )
+            return original_users()
+
+        world.src.users = plant_then_list  # type: ignore[method-assign]
+        result = invoke("preflight", "-c", config)
+        assert (work / "journal" / "g__app.json").exists()  # planted in time
+        assert result.exit_code == 1, result.output
+        text = " ".join(result.output.split())
+        assert "g/app already contains data that gitbit did not import" in text
+        assert "holds gitbit's own unfinished import" not in text
+        assert "may still be importing" not in text
+
+    def test_an_open_work_dir_in_gitbits_home_is_tightened(
+        self, world: World, tmp_path: Path
+    ) -> None:
+        """Like migrate: ~/.gitbit/migration (the default) is gitbit's own."""
+        import stat
+
+        work = Path.home() / ".gitbit" / "migration"
+        work.mkdir(parents=True)
+        work.chmod(0o775)
+        world.cfg.global_config.work_dir = str(work)
+        path = tmp_path / "home-work.json"
+        path.write_text(world.cfg.model_dump_json(by_alias=True))
+        result = invoke("preflight", "-c", str(path))
+        assert result.exit_code == 0, result.output
+        assert stat.S_IMODE(work.stat().st_mode) == 0o700
+
+    def test_a_file_at_the_work_dir_path_is_refused(self, world: World, config: str) -> None:
+        work = Path(world.cfg.global_config.work_dir)
+        work.write_text("not a folder")
+        result = invoke("preflight", "-c", config)
+        assert result.exit_code == 1, result.output
+        assert f"Error: Refusing to use {work}: it is not a directory" in result.output
+        assert work.read_text() == "not a folder"
+
     def test_a_safe_work_dir_passes(self, world: World, config: str) -> None:
         work = Path(world.cfg.global_config.work_dir)
         work.mkdir(mode=0o700)
@@ -332,6 +395,68 @@ class TestVerifyCommand:
         assert result.exit_code == 0, result.output
         assert "[OK  ] g/app -> g/app" in result.output
         assert json.loads(report.read_text())["ok"] is True
+
+    def _precreated_and_migrated(self, world: World) -> Path:
+        """A destination the user created (and named) first: after the
+        migration its journal says dest_precreated, and the names differ."""
+        world.dst.add_project("g/app", name="Chosen", empty_repo=True)
+        self._migrated(world)
+        return Path(world.cfg.global_config.work_dir)
+
+    def test_an_unsafe_work_dir_is_refused(self, world: World, config: str, tmp_path: Path) -> None:
+        """WP-SEC3 review: with a 0777 work_dir (and the report elsewhere) a
+        planted journal with dest_precreated turned a name mismatch into [OK]."""
+        import stat
+
+        work = self._precreated_and_migrated(world)
+        report = tmp_path / "v.json"
+        ok = invoke("verify", "-c", config, "--report", str(report))
+        assert ok.exit_code == 0 and "[OK  ]" in ok.output  # its own journal: a warning
+        work.chmod(0o777)
+        result = invoke("verify", "-c", config, "--report", str(tmp_path / "v2.json"))
+        assert result.exit_code == 1, result.output
+        assert f"Error: Refusing to use {work}: it is group/world-writable" in result.output
+        assert "[OK  ]" not in result.output and not (tmp_path / "v2.json").exists()
+        assert stat.S_IMODE(work.stat().st_mode) == 0o777
+
+    def test_a_missing_work_dir_is_not_created_by_the_check(
+        self, world: World, config: str, tmp_path: Path
+    ) -> None:
+        work = Path(world.cfg.global_config.work_dir)
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert result.exit_code == 1  # nothing was migrated: destination not found
+        assert "destination project not found" in result.output
+        assert report.exists() and not work.exists()
+
+    def test_a_work_dir_created_after_the_check_is_not_trusted(
+        self, world: World, config: str, tmp_path: Path
+    ) -> None:
+        """No work_dir at the check: a journal that appears later (another
+        local user in a sticky parent) is never read."""
+        import shutil
+
+        work = self._precreated_and_migrated(world)
+        journal = (work / "journal" / "g__app.json").read_text()
+        assert json.loads(journal)["dest_precreated"] is True
+        shutil.rmtree(work)
+        original_project = world.dst.project
+
+        def plant_then_read(*a: Any, **k: Any) -> Any:  # runs after the check
+            if not work.exists():
+                (work / "journal").mkdir(parents=True, mode=0o700)
+                (work / "journal" / "g__app.json").write_text(journal)
+            return original_project(*a, **k)
+
+        world.dst.project = plant_then_read  # type: ignore[method-assign]
+        report = tmp_path / "v.json"
+        result = invoke("verify", "-c", config, "--report", str(report))
+        assert (work / "journal" / "g__app.json").exists()  # planted in time
+        assert result.exit_code == 1, result.output
+        assert "[FAIL] g/app -> g/app" in result.output
+        checks = json.loads(report.read_text())["projects"][0]["checks"]
+        name = next(c for c in checks if c["name"] == "name")
+        assert name["ok"] is False and name["severity"] == "error"
 
     def test_default_report_path(self, world: World, config: str) -> None:
         self._migrated(world)

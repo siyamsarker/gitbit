@@ -237,6 +237,11 @@ class MigrationContext:
     clock: Callable[[], float] = time.monotonic
     # The config file as the user named it, for the exact commands in messages.
     config_path: str = "migrate.json"
+    # False: work_dir did not exist when the command checked it (preflight and
+    # verify never create it), so no journal there is gitbit's: project_journal
+    # reads none, even one that appears later. migrate creates and checks
+    # work_dir first and keeps the default.
+    read_journals: bool = True
 
     @property
     def work_dir(self) -> str:
@@ -375,12 +380,15 @@ def dest_is_empty(ctx: MigrationContext, target: MigrationProject, project: dict
 
 def project_journal(ctx: MigrationContext, project: MigrationProject) -> Optional[Journal]:
     """The project's journal if it was written for this migration (its paths and
-    the configured server URLs: journal.load_journal_for); None if there is none.
+    the configured server URLs: journal.load_journal_for); None if there is none,
+    or if the command found no work_dir when it checked it (ctx.read_journals).
 
     Raises:
         ForeignJournalError: It belongs to another migration (migrate refuses
                              the project; preflight reports it as an error).
     """
+    if not ctx.read_journals:
+        return None  # no work_dir at the check: nothing in it is gitbit's
     return load_journal_for(
         ctx.work_dir,
         project.name,
@@ -1699,8 +1707,14 @@ def verify_project(
     if dest_precreated is None:
         try:
             journal = project_journal(ctx, project)
-        except ForeignJournalError:
-            journal = None  # another migration's record says nothing about this one
+        except ForeignJournalError as e:
+            # Another migration's record says nothing about this one.
+            logger.warning(
+                "[%s] %s; verify does not use it",
+                project.name,
+                e,
+            )
+            journal = None
         dest_precreated = bool(journal and journal.owns(dest) and journal.dest_precreated)
 
     report.checks.append(_refs_check(ctx, project, "repo_refs", False, source))

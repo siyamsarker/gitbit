@@ -183,7 +183,7 @@ By default everything lives in `~/.gitbit` of the user running Gitbit. Everythin
 | `131` | Interrupted with SIGQUIT. |
 | `143` | Interrupted with SIGTERM. |
 
-The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `import-all`, `export-all`, `preflight`, `migrate` and `verify`. Gitbit stops its git processes, ends any wait before a GitLab API request is tried again (no further request is sent), saves what finished, and prints the command to resume with. Batch commands and `migrate` record the unfinished ones as `interrupted`; `verify` writes its report for the projects it checked.
+The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `import-all`, `export-all`, `preflight`, `migrate` and `verify`. Gitbit stops its git processes, ends any wait before a GitLab API request is tried again (that request is not tried again, and no further page of a list is read), saves what finished, and prints the command to resume with. Batch commands and `migrate` record the unfinished ones as `interrupted`; `verify` writes its report for the projects it checked.
 
 ## Common messages and what to do
 

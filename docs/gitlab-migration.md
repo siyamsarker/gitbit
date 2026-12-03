@@ -98,7 +98,7 @@ gitbit verify  -c migrate.json --report final-verification.json
 gitbit migrate -c migrate.json --retry-failed
 ```
 
-`preflight` checks several projects at once: as many as `parallel` in `migrate.json` (2 by default), or `--parallel N`. It logs a line such as `[3/40] group/app checked` as each project finishes, and prints the findings in the order of your project list. The contributor scan reads issues, merge requests and their comments one request at a time, so for large projects most of the time goes there; more parallel projects shorten the whole run but put more load on the source server. `Ctrl-C` stops `preflight` once the requests in progress have been answered. If GitLab asked Gitbit to wait before trying a request again (for example with `429 Too Many Requests`), the wait ends at once and no further request is sent. If the checks of a project fail with an error, the projects after it in your list stop too.
+`preflight` checks several projects at once: as many as `parallel` in `migrate.json` (2 by default), or `--parallel N`. It logs a line such as `[3/40] group/app checked` as each project finishes, and prints the findings in the order of your project list. The contributor scan reads issues, merge requests and their comments one request at a time, so for large projects most of the time goes there; more parallel projects shorten the whole run but put more load on the source server. `Ctrl-C` stops `preflight` once the requests in progress have been answered. If GitLab asked Gitbit to wait before trying a request again (for example with `429 Too Many Requests`), the wait ends at once: that request is not tried again, and no further page of a list is read. If the checks of a project fail with an error, the projects after it in your list stop too.
 
 `migrate` runs the full `preflight` first, with the same `--parallel`, and stops if it finds an error. It then asks for confirmation before it changes anything; `--yes` (or `-y`) skips the question, for scripts. `--dry-run` runs the checks and prints what would happen to each project, without exporting or importing anything.
 
@@ -136,9 +136,9 @@ gitbit migrate -c migrate.json --only group/app # or just one
 | The project was already migrated successfully | Refuses, because the project may already be in use. |
 | The destination now holds a project Gitbit did not import | Refuses. |
 
-Once a project has a journal, its failure message says what a retry will do and names the exact command, with your config path filled in. At the end of a run with failures, `migrate` also prints the `--retry-failed` command. A journal belongs to one migration: if its paths or server URLs differ from the config, the project fails and the message says what differs. `preflight` reports the same as an error, so `migrate` stops before it changes anything, and such a journal never makes a destination count as Gitbit's own import. Move the journal file away to start that project from scratch.
+Once a project has a journal, its failure message says what a retry will do and names the exact command, with your config path filled in. At the end of a run with failures, `migrate` also prints the `--retry-failed` command. A journal belongs to one migration: if its paths or server URLs differ from the config, `preflight` reports an error that says what differs, and such a journal never makes a destination count as Gitbit's own import. Because `migrate` runs `preflight` first, the whole run stops before anything is changed, not only that project. Move the journal file away to start that project from scratch, or leave it out with `--exclude PATH` to migrate the other projects meanwhile. `verify` does not use such a journal and logs a warning.
 
-Because the journals decide what a retry may overwrite, `preflight` checks an existing `work_dir` the same way `migrate` does: one that belongs to someone else, or that your group or everyone can write to, stops it with `Refusing to use ...` and exit code 1 (see [Security](security.md#private-files-and-folders)). `preflight` never creates a missing `work_dir`; without one there are no journals to read.
+Because the journals decide what a retry may overwrite, `preflight` and `verify` check an existing `work_dir` the same way `migrate` does: one that belongs to someone else, or that your group or everyone can write to, stops them with `Refusing to use ...` and exit code 1 (see [Security](security.md#private-files-and-folders)). Neither creates a missing `work_dir` for this check, and then neither reads any journal, even one that appears in the meantime. (`verify` still creates `<work_dir>/reports` for its report unless you give `--report FILE`.)
 
 ## Export archives
 
@@ -160,7 +160,7 @@ You can stop `migrate` safely with `Ctrl-C`, SIGTERM, a closed terminal or ssh s
 
 - no new project starts,
 - a running project stops at its next step or status check,
-- a wait before Gitbit tries a GitLab API request again (for example after `429 Too Many Requests`) ends at once, and no further request is sent,
+- a wait before Gitbit tries a GitLab API request again (for example after `429 Too Many Requests`) ends at once: that request is not tried again, and no further page of a list is read,
 - git and git-lfs processes are stopped (forcefully after 5 seconds),
 - finished projects are saved as usual and the rest are recorded as `interrupted`,
 - Gitbit exits with 130, 143, 129 or 131 (for SIGINT, SIGTERM, SIGHUP, SIGQUIT).

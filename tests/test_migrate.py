@@ -3007,7 +3007,7 @@ class TestJournalScope:
         ],
     )
     def test_verify_ignores_another_migrations_precreated_flag(
-        self, world: World, key: str, value: str
+        self, world: World, key: str, value: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         """WP-SEC3: verify read dest_precreated from any journal that owned the
         destination, so a foreign journal turned a name mismatch into a warning."""
@@ -3020,9 +3020,17 @@ class TestJournalScope:
         assert name.severity == "warning"  # this migration's own journal: a warning
         data[key] = value
         self._path(world).write_text(json.dumps(data))
-        report = migrate.verify_project(world.ctx, world.project)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="gitbit.migrate"):
+            report = migrate.verify_project(world.ctx, world.project)
         name = next(c for c in report.checks if c.name == "name")
         assert not name.ok and name.severity == "error" and not report.ok
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            f"the journal {self._path(world)} belongs to another migration" in m
+            and f"{key} {value!r}" in m
+            for m in warnings
+        ), warnings
 
     def test_name_comes_from_the_file(self, world: World) -> None:
         world.sync.side_effect = lambda repo, *a, **k: RepoResult(repo.name, False, "rejected")
