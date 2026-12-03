@@ -205,6 +205,14 @@ The interrupt codes apply to the commands that run git: `sync`, `sync-all`, `imp
 | `Insufficient disk space at ...` | Gitbit needs at least 1 GB free before it clones a new mirror. Free some space or move `mirrors_dir`. Gitbit shows sizes in decimal units: 1 MB is 1,000,000 bytes and 1 GB is 1,000,000,000 bytes. |
 | `No space left on device on this machine` | The disk holding the mirrors is full. Free some space, then run `--retry-failed`. |
 
+## Upgrading from 0.6.1
+
+These changes came in 0.6.2. They apply when you move from 0.6.1 to 0.6.2:
+
+- **`preflight` and `verify` refuse a shared `work_dir`.** Like `migrate`, they now stop with `Refusing to use ...` and exit code 1 when an existing `work_dir` belongs to someone else or your group or everyone can write to it. A `work_dir` inside `~/.gitbit` is tightened instead. Fix it with `chmod go-w <folder>`, or use a private folder. Neither command creates a missing `work_dir` for this check. See [Retrying](gitlab-migration.md#retrying).
+- **A journal from another migration stops `preflight`, and so the whole `migrate` run.** If a project's journal names other paths or server URLs than the config, `preflight` now reports an error that says what differs, and `migrate` stops before anything is changed. 0.6.1 let `preflight` pass and then failed that project. Move the journal file away, or leave the project out with `--exclude PATH`.
+- **Ctrl-C ends a wait for the GitLab server.** When a server asks Gitbit to wait and retry (for example HTTP 429 with `Retry-After`), `migrate`, `preflight` and `verify` now stop at once on Ctrl-C or SIGTERM instead of waiting out the delay. That request is not tried again, and no further page of a list is read. See [Interrupting a migration](gitlab-migration.md#interrupting-a-migration).
+
 ## Upgrading from 0.6.0
 
 These changes came in 0.6.1. They apply when you move from 0.6.0 to 0.6.1:
