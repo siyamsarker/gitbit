@@ -1287,6 +1287,7 @@ def migrate_cmd(
     with _interruptible(resume, "" if dry_run else _SAVED):  # a dry run saves nothing
         try:
             _prepare_data_dir(work_dir)
+            ctx.read_journals = True  # work_dir now exists and is checked (see _check_work_dir)
             with run_lock(work_dir):
                 path = state_path(work_dir)  # '<work_dir>/.gitbit-state.json'
                 state = load_state(path)

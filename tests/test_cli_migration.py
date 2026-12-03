@@ -284,6 +284,16 @@ class TestMigrateCommand:
         assert state["repos"]["g__app"]["last_sync_status"] == "success"
         assert state["repos"]["g__app"]["last_command"] == "migrate"
 
+    def test_migrate_always_reads_its_journals(self, world: World, config: str) -> None:
+        """migrate creates and checks work_dir itself, so it reads the journals even
+        if a read-only command on the same context found no work_dir (and turned
+        journal reads off)."""
+        assert invoke("preflight", "-c", config).exit_code == 0
+        assert world.ctx.read_journals is False  # no work_dir at preflight's check
+        result = invoke("migrate", "-c", config, "--yes", "--only", "g/app")
+        assert result.exit_code == 0, result.output
+        assert world.ctx.read_journals is True
+
     def test_results_are_kept_in_the_work_dir(self, world: World, config: str) -> None:
         """Audit F4: migrate's results live next to its run lock, in work_dir, never in
         a file other configs or sync-all share (~/.gitbit/state.json until 0.5.0)."""
